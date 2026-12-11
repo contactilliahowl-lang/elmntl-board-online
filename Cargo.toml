@@ -1,6 +1,6 @@
 [package]
 name = "elmntl-board-online"
-version = "0.4.1"
+version = "0.4.2"
 default-run = "elmntl-board-online"
 edition = "2024"
 description = "Infinite moodboard with lots of media playing at once"
