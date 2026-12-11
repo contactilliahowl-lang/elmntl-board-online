@@ -1,6 +1,4 @@
 /target
 /dist
 /vendor/ffmpeg/ffmpeg*
-/secrets/*
-!/secrets/README.txt
 *.zip

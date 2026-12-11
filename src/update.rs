@@ -1,7 +1,7 @@
 //! Updates from GitHub Releases (Windows).
 //!
-//! The repo is private; a read-only token is built into the app from
-//! `secrets/update-token.txt` (build.rs; never committed). Without it, updates are off.
+//! The repo is public: no token needed (the API allows 60 calls an hour per PC; we check
+//! every 6 hours).
 //! A check runs a few seconds after start and every 6 hours. When a newer release has the
 //! portable zip, the HUD shows "Update to Vx"; clicking it downloads the zip (curl),
 //! unpacks it (tar), swaps the exe (the running exe is renamed to .old, which Windows
@@ -19,7 +19,6 @@ use crossbeam_channel::Receiver;
 pub const REPO: &str = "contactilliahowl-lang/elmntl-board-online";
 pub const ASSET: &str = "ELMNTL-Board-Online-win64.zip";
 const EXE_NAME: &str = "ELMNTL Board Online.exe";
-const TOKEN: Option<&str> = option_env!("ELMNTL_UPDATE_TOKEN");
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 const FIRST_CHECK: Duration = Duration::from_secs(4);
 
@@ -50,9 +49,7 @@ pub struct Updater {
 }
 
 pub fn enabled() -> bool {
-    cfg!(windows)
-        && TOKEN.is_some_and(|t| !t.trim().is_empty())
-        && (!is_dev_build() || std::env::var("ELMNTL_UPDATE_TEST").is_ok())
+    cfg!(windows) && (!is_dev_build() || std::env::var("ELMNTL_UPDATE_TEST").is_ok())
 }
 
 fn is_dev_build() -> bool {
@@ -149,8 +146,7 @@ fn curl() -> Command {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    c.args(["-sS", "-f", "-L", "--connect-timeout", "15", "-H"])
-        .arg(format!("Authorization: Bearer {}", TOKEN.unwrap_or("").trim()))
+    c.args(["-sS", "-f", "-L", "--connect-timeout", "15"])
         .args(["-H", "X-GitHub-Api-Version: 2022-11-28", "-A", "elmntl-board-online"]);
     c
 }
@@ -215,7 +211,7 @@ fn find_file(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
 fn install(url: &str, dir: &Path, zip: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    // Private release assets: the API url + octet-stream redirects to the file.
+    // The asset's API url + octet-stream redirects to the file.
     let mut c = curl();
     c.args(["-H", "Accept: application/octet-stream", "-o"]).arg(zip).arg(url);
     run(c).map_err(|e| format!("download failed: {e}"))?;
