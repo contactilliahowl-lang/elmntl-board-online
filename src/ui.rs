@@ -119,6 +119,7 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     draw_cursors(app, &ctx);
     draw_online_bar(app, &ctx, &mut actions);
     draw_join(app, &ctx, &mut actions);
+    draw_save_prompt(app, &ctx, &mut actions);
     draw_note_editor(app, &ctx, ppp, &mut actions);
 
     if app.show_help {
@@ -1583,7 +1584,12 @@ fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
     let Some(on) = app.online_here() else { return };
     let tex = backdrop(app, true);
     let time = ctx.input(|i| i.time) as f32;
+    let reconnecting = on.auto && on.link != crate::app::Link::Live;
     let (dot, label) = match &on.link {
+        _ if reconnecting => {
+            ctx.request_repaint();
+            (theme::LILAC.gamma_multiply(0.45 + 0.4 * (time * 3.0).sin().abs()), "Reconnecting…".to_string())
+        }
         crate::app::Link::Live if on.is_host() => (theme::LILAC, "Sharing".to_string()),
         crate::app::Link::Live => (theme::LILAC, "Live".to_string()),
         crate::app::Link::Connecting => {
@@ -1607,7 +1613,7 @@ fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
     let peers: Vec<(String, Color32)> = on.peers.values().map(|p| (p.name.clone(), p.color)).collect();
     let is_host = on.is_host();
     let live = on.link == crate::app::Link::Live;
-    let offline = reason.is_some();
+    let offline = reason.is_some() && !reconnecting;
     let invites: Vec<(&'static str, String)> = on.invites().to_vec();
     let my_invite = on.invite();
 
@@ -1637,20 +1643,21 @@ fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
                 }
                 ui.add_space(4.0);
                 if is_host {
-                    let tip = invites.iter().map(|(l, i)| format!("{l}: {i}")).collect::<Vec<_>>().join("\n");
-                    if bar_button(ui, "Copy invite", true).on_hover_text(tip).clicked()
-                        && let Some((_, i)) = invites.first()
+                    if let Some((_, i)) = invites.first()
+                        && bar_button(ui, "Copy invite", true)
+                            .on_hover_text(format!("{i}\n(one link: internet + same network; the app tries every address)"))
+                            .clicked()
                     {
                         actions.copy_invite = Some(i.clone());
                     }
-                    if invites.len() > 1 {
-                        for (l, i) in invites.iter().skip(1) {
-                            if bar_button(ui, l, false).on_hover_text(format!("Copy {i}")).clicked() {
-                                actions.copy_invite = Some(i.clone());
-                            }
-                        }
+                    if bar_button(ui, "Stop sharing", false).on_hover_text("Disconnects everyone").clicked() {
+                        actions.leave_online = true;
                     }
-                    if bar_button(ui, "Stop", false).on_hover_text("Stop sharing (disconnects everyone)").clicked() {
+                } else if reconnecting {
+                    if bar_button(ui, "Disconnect", false)
+                        .on_hover_text("Stop reconnecting and keep working on your own copy (push your changes later)")
+                        .clicked()
+                    {
                         actions.leave_online = true;
                     }
                 } else if offline {
@@ -1670,8 +1677,8 @@ fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
                     if live && bar_button(ui, "Copy invite", false).on_hover_text(my_invite.clone()).clicked() {
                         actions.copy_invite = Some(my_invite.clone());
                     }
-                    if bar_button(ui, "Go offline", false)
-                        .on_hover_text("Keep working on your own copy; push your changes to the host later")
+                    if bar_button(ui, "Disconnect", false)
+                        .on_hover_text("Leave the live board: your copy stays on this PC, push your changes to the host later")
                         .clicked()
                     {
                         actions.leave_online = true;
@@ -1681,6 +1688,42 @@ fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
         });
         ui.painter().set(bg, glass(ctx, &tex, frame.response.rect, 12.0, theme::FILE_PANEL));
     });
+}
+
+/// Right after joining a board: save a copy on this PC now, or later (File > Save a copy).
+fn draw_save_prompt(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
+    let Some(board) = app.save_prompt.clone() else { return };
+    let frame = egui::Frame::NONE
+        .fill(Color32::from_rgb(0x12, 0x13, 0x16))
+        .stroke(Stroke::new(1.0, theme::ZOOM_BORDER))
+        .corner_radius(20.0)
+        .inner_margin(egui::Margin::same(24));
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::unique("save-joined")).backdrop_color(Color32::from_black_alpha(150)).frame(frame);
+    let resp = modal.show(ctx, |ui| {
+        ui.set_width(420.0);
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        ui.label(egui::RichText::new(format!("Joined \"{board}\"")).font(theme::rubik(18.0)).color(theme::WHITE));
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new("Save it as a board file on this PC now? You can also do it later with File > Save a copy. Live changes keep coming in either way.")
+                .font(theme::rubik(14.0))
+                .color(theme::GREY),
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if bar_button(ui, "Save now", true).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                actions.save_local_copy = true;
+                close = true;
+            }
+            if bar_button(ui, "Later", false).clicked() {
+                close = true;
+            }
+        });
+    });
+    if close || resp.should_close() {
+        app.save_prompt = None;
+    }
 }
 
 /// File > Join online board: paste an invite link, or open a team copy saved on this PC.

@@ -19,6 +19,9 @@ use crossbeam_channel::{Receiver, Sender};
 use super::proto::{self, CHUNK, Frame, ItemRec, LocalSrc, MediaInfo, Msg, PeerInfo};
 use super::{Outbox, outbox, spawn_writer};
 
+/// No word from a connection for this long (heartbeats come every 4 s) = it's gone.
+pub const SILENT: Duration = Duration::from_secs(20);
+
 pub struct Server {
     pub port: u16,
     /// Proves a connection is the host's own app (it may point at local files).
@@ -37,7 +40,22 @@ impl Drop for Server {
 pub fn start(board: String, media_dir: PathBuf, code: String) -> io::Result<Server> {
     let mut listener = None;
     let mut last_err = None;
-    for port in proto::DEFAULT_PORT..proto::DEFAULT_PORT + 20 {
+    // The usual port first (the one forwarded on the router); it may take a moment to be
+    // free again right after sharing stopped.
+    for _ in 0..15 {
+        match TcpListener::bind(("0.0.0.0", proto::DEFAULT_PORT)) {
+            Ok(l) => {
+                listener = Some(l);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for port in proto::DEFAULT_PORT + 1..proto::DEFAULT_PORT + 20 {
+        if listener.is_some() {
+            break;
+        }
         match TcpListener::bind(("0.0.0.0", port)) {
             Ok(l) => {
                 listener = Some(l);
@@ -117,7 +135,7 @@ fn handle(mut stream: TcpStream, tx: Sender<Ev>, code: &str, token: &str) {
         return;
     }
     let local = local_token.as_deref() == Some(token) && stream.peer_addr().is_ok_and(|a| a.ip().is_loopback());
-    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_read_timeout(Some(SILENT));
     let (Ok(w), Ok(keep)) = (stream.try_clone(), stream.try_clone()) else { return };
     let (out, out_rx) = outbox();
     spawn_writer(w, out_rx);
