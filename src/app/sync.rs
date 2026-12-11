@@ -114,6 +114,8 @@ pub struct Online {
     pub changes: usize,
     changes_at: Instant,
     tick_at: Instant,
+    /// Host: is the board reachable from the internet? (public ip, reachable), checked once.
+    public_rx: Option<Receiver<Option<(String, bool)>>>,
 }
 
 enum HashSrc {
@@ -178,6 +180,7 @@ impl Online {
             changes: 0,
             changes_at: now,
             tick_at: now,
+            public_rx: None,
         }
     }
 
@@ -363,7 +366,19 @@ impl App {
         );
         on.connect(&self.profile.name, Some(token), self.waker());
         self.online = Some(on);
-        let copied = arboard::Clipboard::new().and_then(|mut c| c.set_text(first.clone())).is_ok();
+        // From outside (a forwarded port on the router): ask a public service to try
+        // connecting back to us; if it can, an "Internet" invite link is added.
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let wake = self.waker();
+        std::thread::spawn(move || {
+            let _ = tx.send(check_public(port));
+            wake();
+        });
+        if let Some(on) = self.online.as_mut() {
+            on.public_rx = Some(rx);
+        }
+        let copied = std::env::var("ELMNTL_HOST").is_err() // test hook: leave the clipboard alone
+            && arboard::Clipboard::new().and_then(|mut c| c.set_text(first.clone())).is_ok();
         self.set_status(if copied {
             format!("Sharing \"{name}\" - invite link copied: {first}")
         } else {
@@ -551,6 +566,33 @@ impl App {
     }
 
     fn sync_tick(&mut self, on: &mut Online) {
+        if let Some(rx) = &on.public_rx
+            && let Ok(result) = rx.try_recv()
+        {
+            on.public_rx = None;
+            let port = on.addr.rsplit(':').next().unwrap_or("").to_string();
+            match result {
+                Some((ip, true)) => {
+                    let link = proto::invite(&format!("{ip}:{port}"), &on.code);
+                    if let Role::Host { invites, .. } = &mut on.role {
+                        invites.insert(0, ("Internet", link.clone()));
+                    }
+                    let copied = std::env::var("ELMNTL_HOST").is_err()
+                        && arboard::Clipboard::new().and_then(|mut c| c.set_text(link.clone())).is_ok();
+                    self.set_status(format!(
+                        "Reachable from the internet{}: {link}",
+                        if copied { " - invite link copied" } else { "" }
+                    ));
+                }
+                Some((ip, false)) => {
+                    log::info!("online: {ip}:{port} isn't reachable from outside");
+                    self.set_status(format!(
+                        "Not reachable from the internet ({ip}:{port} is closed): same network / Tailscale only"
+                    ));
+                }
+                None => {}
+            }
+        }
         while let Ok((mid, h)) = on.hash_rx.try_recv() {
             on.hashing.remove(&mid);
             if let (Some(h), Some(m)) = (h, self.media.map.get_mut(&mid)) {
@@ -1123,4 +1165,20 @@ impl Online {
 
 fn new_peer(id: u32, name: String) -> Peer {
     Peer { name, color: PEER_COLORS[(id as usize) % PEER_COLORS.len()], cursor: None, shown: DVec2::ZERO }
+}
+
+/// Ask ifconfig.co to connect back to us on `port` (it sees our public address; nothing
+/// else is sent). (public ip, reachable), None if the check itself failed.
+fn check_public(port: u16) -> Option<(String, bool)> {
+    let mut c = std::process::Command::new("curl.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c.args(["-sS", "-f", "-m", "20", "-H", "Accept: application/json", "-A", "elmntl-board-online"])
+        .arg(format!("https://ifconfig.co/port/{port}"));
+    let out = c.output().ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    Some((v["ip"].as_str()?.to_string(), v["reachable"].as_bool()?))
 }
