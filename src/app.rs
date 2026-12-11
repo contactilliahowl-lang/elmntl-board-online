@@ -643,6 +643,10 @@ impl App {
         if self.updater.busy() {
             self.animating = true;
         }
+        // ELMNTL_UPDATE_AUTO=1: install a found update without clicking (for testing).
+        if matches!(self.updater.state, crate::update::State::Available { .. }) && std::env::var("ELMNTL_UPDATE_AUTO").is_ok() {
+            self.updater.start_install();
+        }
         self.update_animations(&visible);
         self.update_videos(&visible);
         self.update_fades();
