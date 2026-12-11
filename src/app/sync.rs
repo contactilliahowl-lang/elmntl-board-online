@@ -114,8 +114,14 @@ pub struct Online {
     pub changes: usize,
     changes_at: Instant,
     tick_at: Instant,
-    /// Host: is the board reachable from the internet? (public ip, reachable), checked once.
-    public_rx: Option<Receiver<Option<(String, bool)>>>,
+    /// Host: public address and whether it's reachable from the internet, checked once.
+    public_rx: Option<Receiver<(Option<String>, Option<bool>)>>,
+    /// Host: this PC's network addresses ("ip:port") for the invite link.
+    lan: Vec<String>,
+    /// The connection dropped by itself: connect again (stops on Disconnect / refusal).
+    pub auto: bool,
+    retry_at: Option<Instant>,
+    retries: u32,
 }
 
 enum HashSrc {
@@ -181,6 +187,10 @@ impl Online {
             changes_at: now,
             tick_at: now,
             public_rx: None,
+            lan: Vec::new(),
+            auto: false,
+            retry_at: None,
+            retries: 0,
         }
     }
 
@@ -349,12 +359,9 @@ impl App {
             }
         };
         let port = server.port;
-        let invites: Vec<(&'static str, String)> = crate::online::reachable_addresses()
-            .into_iter()
-            .map(|(label, ip)| (label, proto::invite(&format!("{ip}:{port}"), &code)))
-            .collect();
+        let lan: Vec<String> = crate::online::reachable_addresses().into_iter().map(|(_, ip)| format!("{ip}:{port}")).collect();
+        let invites = vec![("Invite", proto::invite(&lan.join(","), &code))];
         let token = server.token.clone();
-        let first = invites[0].1.clone();
         let mut on = Online::new(
             self.media.owner,
             Role::Host { server, invites },
@@ -365,25 +372,45 @@ impl App {
             self.waker(),
         );
         on.connect(&self.profile.name, Some(token), self.waker());
-        self.online = Some(on);
-        // From outside (a forwarded port on the router): ask a public service to try
-        // connecting back to us; if it can, an "Internet" invite link is added.
+        on.lan = lan;
+        // The invite link gets the public address too (teammates elsewhere) once we know it
+        // and that it's reachable (a forwarded port on the router); then it's copied.
         let (tx, rx) = crossbeam_channel::bounded(1);
         let wake = self.waker();
         std::thread::spawn(move || {
             let _ = tx.send(check_public(port));
             wake();
         });
-        if let Some(on) = self.online.as_mut() {
-            on.public_rx = Some(rx);
+        on.public_rx = Some(rx);
+        self.online = Some(on);
+        self.set_status(format!("Sharing \"{name}\" - checking if teammates can reach you from the internet..."));
+    }
+
+    /// The internet check is back: build the invite link (internet + network addresses;
+    /// the app joining tries them all) and copy it.
+    fn finish_invite(&mut self, on: &mut Online, ip: Option<String>, reachable: Option<bool>) {
+        let port = on.addr.rsplit(':').next().unwrap_or("").to_string();
+        let mut addrs = on.lan.clone();
+        let public = ip.clone().filter(|_| reachable != Some(false));
+        if let Some(ip) = &public {
+            addrs.insert(0, format!("{ip}:{port}"));
+        }
+        let link = proto::invite(&addrs.join(","), &on.code);
+        if let Role::Host { invites, .. } = &mut on.role {
+            *invites = vec![("Invite", link.clone())];
         }
         let copied = std::env::var("ELMNTL_HOST").is_err() // test hook: leave the clipboard alone
-            && arboard::Clipboard::new().and_then(|mut c| c.set_text(first.clone())).is_ok();
-        self.set_status(if copied {
-            format!("Sharing \"{name}\" - invite link copied: {first}")
-        } else {
-            format!("Sharing \"{name}\" - invite: {first}")
-        });
+            && arboard::Clipboard::new().and_then(|mut c| c.set_text(link.clone())).is_ok();
+        let what = if copied { "invite link copied" } else { "invite link ready (Copy invite)" };
+        let busy = if port != proto::DEFAULT_PORT.to_string() { format!(" (port {} was busy, so {port} is used)", proto::DEFAULT_PORT) } else { String::new() };
+        let reach = match (&public, reachable) {
+            (Some(_), Some(true)) => "works over the internet and on your network".to_string(),
+            (Some(_), _) => "couldn't test internet access".to_string(),
+            (None, Some(false)) => format!("same network only: {}:{port} isn't reachable from the internet{busy}", ip.unwrap_or_default()),
+            (None, _) => "same network only".to_string(),
+        };
+        log::info!("online: invite {link} ({reach})");
+        self.set_status(format!("Sharing \"{}\" - {what}: {reach}", on.board_name));
     }
 
     /// Join dialog's Join: open the host's board in a new tab, live.
@@ -484,6 +511,8 @@ impl App {
             self.set_status(format!("Stopped sharing \"{}\"", on.board_name));
             return; // dropping the server disconnects everyone
         }
+        on.auto = false;
+        on.retry_at = None;
         on.conn = None;
         on.peers.clear();
         on.link = Link::Offline("Offline copy".into());
@@ -491,7 +520,7 @@ impl App {
             self.save_team(&mut on);
         }
         self.online = Some(on);
-        self.set_status("Offline: your changes stay in your copy until you push them");
+        self.set_status("Disconnected: your changes stay in your copy until you push them");
     }
 
     /// The board `doc` is being closed or emptied: end its online session (a guest's team
@@ -567,31 +596,21 @@ impl App {
 
     fn sync_tick(&mut self, on: &mut Online) {
         if let Some(rx) = &on.public_rx
-            && let Ok(result) = rx.try_recv()
+            && let Ok((ip, reachable)) = rx.try_recv()
         {
             on.public_rx = None;
-            let port = on.addr.rsplit(':').next().unwrap_or("").to_string();
-            match result {
-                Some((ip, true)) => {
-                    let link = proto::invite(&format!("{ip}:{port}"), &on.code);
-                    if let Role::Host { invites, .. } = &mut on.role {
-                        invites.insert(0, ("Internet", link.clone()));
-                    }
-                    let copied = std::env::var("ELMNTL_HOST").is_err()
-                        && arboard::Clipboard::new().and_then(|mut c| c.set_text(link.clone())).is_ok();
-                    self.set_status(format!(
-                        "Reachable from the internet{}: {link}",
-                        if copied { " - invite link copied" } else { "" }
-                    ));
-                }
-                Some((ip, false)) => {
-                    log::info!("online: {ip}:{port} isn't reachable from outside");
-                    self.set_status(format!(
-                        "Not reachable from the internet ({ip}:{port} is closed): same network / Tailscale only"
-                    ));
-                }
-                None => {}
-            }
+            self.finish_invite(on, ip, reachable);
+        }
+        // Dropped by itself: connect again when it's time (guests add what they did
+        // meanwhile on top of the host's board, like Push).
+        if on.auto && on.conn.is_none() && on.retry_at.is_some_and(|t| Instant::now() >= t) {
+            on.retry_at = None;
+            let token = match &on.role {
+                Role::Host { server, .. } => Some(server.token.clone()),
+                Role::Guest => None,
+            };
+            on.pushing = token.is_none();
+            on.connect(&self.profile.name.clone(), token, self.waker());
         }
         while let Ok((mid, h)) = on.hash_rx.try_recv() {
             on.hashing.remove(&mid);
@@ -729,6 +748,36 @@ impl App {
                 log::warn!("online: download of {key} failed: {reason}");
                 self.set_status(format!("Couldn't get a file from the host: {reason}"));
             }
+            Event::Refused(reason) => {
+                on.auto = false;
+                on.retry_at = None;
+                self.on_event(on, Event::Closed(reason));
+            }
+            Event::Closed(reason) if on.auto => {
+                // Lost by itself (host restarted, network hiccup, PC slept): try again soon.
+                let was_live = on.welcomed;
+                on.conn = None;
+                on.peers.clear();
+                on.in_flight.clear();
+                on.want.clear();
+                on.pushing = false;
+                on.retries += 1;
+                let delay = Duration::from_secs([2, 3, 5, 8, 13].get(on.retries as usize - 1).copied().unwrap_or(15));
+                on.retry_at = Some(Instant::now() + delay);
+                let wake = self.waker();
+                std::thread::spawn(move || {
+                    std::thread::sleep(delay);
+                    wake();
+                });
+                if on.retries == 1 {
+                    self.set_status(format!("{reason} - reconnecting..."));
+                }
+                log::info!("online: {reason}; reconnecting in {}s (try {})", delay.as_secs(), on.retries);
+                on.link = Link::Offline(reason);
+                if was_live && !on.is_host() {
+                    self.save_team(on);
+                }
+            }
             Event::Closed(reason) => {
                 on.conn = None;
                 on.peers.clear();
@@ -830,6 +879,12 @@ impl App {
     fn on_welcome(&mut self, on: &mut Online, board: String, peers: Vec<proto::PeerInfo>, items: Vec<ItemRec>, media: Vec<MediaInfo>) {
         on.link = Link::Live;
         on.welcomed = true;
+        on.auto = true;
+        let back = std::mem::take(&mut on.retries) > 0;
+        on.retry_at = None;
+        if back {
+            log::info!("online: reconnected");
+        }
         on.peers = peers.into_iter().map(|p| (p.id, new_peer(p.id, p.name))).collect();
         on.seq = 1;
         on.acked = 0;
@@ -840,6 +895,9 @@ impl App {
             // The server starts empty: our first diff sends the whole board.
             on.base.clear();
             on.base_order.clear();
+            if back {
+                self.set_status("Sharing again");
+            }
             return;
         }
         let fresh = on.board_name.is_empty();
@@ -878,6 +936,9 @@ impl App {
             self.saved_revision = self.board.revision;
             self.fit_view();
             self.set_status(format!("Joined \"{board}\""));
+            self.save_prompt = Some(board.clone());
+        } else if back {
+            self.set_status(if pushed > 0 { format!("Back online - sent {pushed} change(s) made meanwhile") } else { "Back online".to_string() });
         } else if on.pushing {
             self.set_status(if pushed > 0 { format!("Pushed {pushed} change(s) to \"{board}\"") } else { format!("Up to date with \"{board}\"") });
         }
@@ -1167,18 +1228,73 @@ fn new_peer(id: u32, name: String) -> Peer {
     Peer { name, color: PEER_COLORS[(id as usize) % PEER_COLORS.len()], cursor: None, shown: DVec2::ZERO }
 }
 
-/// Ask ifconfig.co to connect back to us on `port` (it sees our public address; nothing
-/// else is sent). (public ip, reachable), None if the check itself failed.
-fn check_public(port: u16) -> Option<(String, bool)> {
-    let mut c = std::process::Command::new("curl.exe");
-    #[cfg(windows)]
+/// Our public address, and whether `port` is reachable on it from the internet: ifconfig.co
+/// tries to connect back to us (it only sees our address; nothing else is sent). If that
+/// service is down, the address alone comes from api.ipify.org (reachable = unknown).
+fn check_public(port: u16) -> (Option<String>, Option<bool>) {
+    let curl = |url: &str, json: bool| -> Option<Vec<u8>> {
+        let mut c = std::process::Command::new("curl.exe");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        c.args(["-sS", "-f", "-m", "12", "-A", "elmntl-board-online"]);
+        if json {
+            c.args(["-H", "Accept: application/json"]);
+        }
+        let out = c.arg(url).output().ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    if let Some(b) = curl(&format!("https://ifconfig.co/port/{port}"), true)
+        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b)
+        && let Some(ip) = v["ip"].as_str()
     {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        return (Some(ip.to_string()), v["reachable"].as_bool());
     }
-    c.args(["-sS", "-f", "-m", "20", "-H", "Accept: application/json", "-A", "elmntl-board-online"])
-        .arg(format!("https://ifconfig.co/port/{port}"));
-    let out = c.output().ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    Some((v["ip"].as_str()?.to_string(), v["reachable"].as_bool()?))
+    let ip = curl("https://api.ipify.org", false)
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.parse::<std::net::IpAddr>().is_ok());
+    (ip, None)
+}
+
+impl App {
+    /// On quit: remember the board this PC was sharing, so it's shared again next launch
+    /// (teammates' apps reconnect by themselves).
+    pub(super) fn remember_sharing(&self) {
+        let file = crate::ffmpeg::app_dir().join("sharing.json");
+        let path = self.online.as_ref().filter(|o| o.is_host()).and_then(|o| {
+            if o.doc == self.media.owner {
+                self.current_file.clone()
+            } else {
+                self.tabs.iter().flatten().find(|d| d.id == o.doc).and_then(|d| d.current_file.clone())
+            }
+        });
+        match path {
+            Some(p) => {
+                let _ = std::fs::write(&file, serde_json::json!({ "path": p }).to_string());
+            }
+            None => {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
+    }
+
+    /// On launch, after the tabs are back: share the board that was shared at quit.
+    pub(super) fn resume_sharing(&mut self) {
+        let file = crate::ffmpeg::app_dir().join("sharing.json");
+        let Some(path) = std::fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v["path"].as_str().map(PathBuf::from))
+        else {
+            return;
+        };
+        let _ = std::fs::remove_file(&file);
+        if self.current_file.as_deref().is_some_and(|p| crate::recent::same(p, &path)) && self.online.is_none() {
+            log::info!("online: sharing {} again (it was shared at quit)", path.display());
+            self.host_online();
+        }
+    }
 }

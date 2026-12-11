@@ -55,6 +55,8 @@ pub fn spawn_writer(stream: TcpStream, rx: OutboxRx) {
                         crossbeam_channel::select! {
                             recv(rx.ctrl) -> f => match f { Ok(f) => f, Err(_) => break },
                             recv(rx.bulk) -> f => match f { Ok(f) => f, Err(_) => break },
+                            // Heartbeat: the other side drops us after 20 s of silence.
+                            default(std::time::Duration::from_secs(4)) => proto::encode_msg(&proto::Msg::Ping),
                         }
                     }
                 },

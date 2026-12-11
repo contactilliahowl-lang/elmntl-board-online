@@ -294,6 +294,8 @@ pub struct App {
     /// The showing board is a teammate's online board (see `Doc::team`).
     pub team: bool,
     pub join: Option<JoinDialog>,
+    /// After joining a board: "Save it on this PC now?" (board name).
+    pub save_prompt: Option<String>,
     pub profile: crate::online::Profile,
     /// App updates from GitHub Releases.
     pub updater: crate::update::Updater,
@@ -442,12 +444,14 @@ impl App {
             online: None,
             team: false,
             join: None,
+            save_prompt: None,
             profile,
             updater: crate::update::Updater::new(),
         };
 
         // Reopen the boards that were open when the app was last closed.
         app.restore_session();
+        app.resume_sharing();
 
         // Files passed on the command line: double-clicked .elmb, or media dragged onto the .exe.
         let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -460,7 +464,7 @@ impl App {
 
     /// A popup (crop editor, join dialog) has the input: the board gets no clicks/keys.
     fn modal_open(&self) -> bool {
-        self.crop.is_some() || self.join.is_some()
+        self.crop.is_some() || self.join.is_some() || self.save_prompt.is_some()
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
@@ -2799,6 +2803,7 @@ impl App {
             }
         self.pump_parked_saves(true);
         crate::session::store(&self.session_now()); // with each board's current view
+        self.remember_sharing();
         self.exit_requested = true;
     }
 

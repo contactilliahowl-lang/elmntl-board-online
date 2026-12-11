@@ -13,7 +13,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 /// Bumped when the messages change in a way older apps can't read.
-pub const VERSION: u32 = 1;
+/// 2: heartbeat (`Ping`), invite links with several addresses.
+pub const VERSION: u32 = 2;
 pub const DEFAULT_PORT: u16 = 47800;
 /// Media files travel in pieces this big (keeps memory flat however big the clip is).
 pub const CHUNK: usize = 256 * 1024;
@@ -100,6 +101,8 @@ pub enum Msg {
     HostReady,
     GetMedia { key: String },
     Cursor { pos: Option<[f64; 2]> },
+    /// Both ways, every few seconds when nothing else is said (a silent link = gone).
+    Ping,
 
     // ---- host -> app
     Welcome { peer: u32, board: String, peers: Vec<PeerInfo>, items: Vec<ItemRec>, media: Vec<MediaInfo> },
@@ -215,12 +218,20 @@ pub fn apply_ops(items: &mut Vec<ItemRec>, upserts: &[ItemRec], removes: &[u64],
 /// Invite link: `elmntl://<host>:<port>/<code>` (also accepted without the scheme).
 pub fn parse_invite(s: &str) -> Option<(String, String)> {
     let s = s.trim().trim_start_matches("elmntl://").trim_end_matches('/');
-    let (addr, code) = s.rsplit_once('/')?;
-    let addr = if addr.contains(':') { addr.to_string() } else { format!("{addr}:{DEFAULT_PORT}") };
-    if addr.is_empty() || code.is_empty() || addr.contains(char::is_whitespace) {
+    let (addrs, code) = s.rsplit_once('/')?;
+    // Several addresses (internet, same network, Tailscale), comma separated: the app tries
+    // them all at once and uses the first that answers.
+    let mut list = Vec::new();
+    for a in addrs.split(',').map(str::trim).filter(|a| !a.is_empty()) {
+        if a.contains(char::is_whitespace) {
+            return None;
+        }
+        list.push(if a.contains(':') { a.to_string() } else { format!("{a}:{DEFAULT_PORT}") });
+    }
+    if list.is_empty() || code.is_empty() || code.contains(char::is_whitespace) {
         return None;
     }
-    Some((addr, code.to_string()))
+    Some((list.join(","), code.to_string()))
 }
 
 pub fn invite(addr: &str, code: &str) -> String {
@@ -254,5 +265,9 @@ mod tests {
         assert_eq!(parse_invite("elmntl://192.168.1.5:47801/K7Q2"), Some(("192.168.1.5:47801".into(), "K7Q2".into())));
         assert_eq!(parse_invite(" 100.64.0.3/AB12 "), Some(("100.64.0.3:47800".into(), "AB12".into())));
         assert_eq!(parse_invite("hello"), None);
+        assert_eq!(
+            parse_invite("elmntl://178.54.1.2:47800,192.168.0.5/K7Q2X"),
+            Some(("178.54.1.2:47800,192.168.0.5:47800".into(), "K7Q2X".into()))
+        );
     }
 }
