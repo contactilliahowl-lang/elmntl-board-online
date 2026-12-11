@@ -1,0 +1,500 @@
+//! Look of the HUD, from Illia's Figma "Base workspace" design: colours, fonts, gradients,
+//! and SVG icons (logo, tab close "x") rasterized into egui textures.
+
+use std::sync::Arc;
+
+use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Mesh, Painter, Pos2, Rect, Shadow, Stroke};
+
+// Figma colour variables.
+pub const WHITE: Color32 = Color32::from_rgb(0xd7, 0xd7, 0xd7); // --white
+pub const GREY: Color32 = Color32::from_rgb(0x82, 0x87, 0x8c); // --grey
+pub const DARK_GREY: Color32 = Color32::from_rgb(0x43, 0x49, 0x50); // --darker-grey
+pub const LILAC: Color32 = Color32::from_rgb(0xc2, 0xbc, 0xff); // active tab
+/// Canvas background (#0d0d0d in the design).
+pub const BG: u32 = 0x0d0d0d;
+pub const BG32: Color32 = Color32::from_rgb(0x0d, 0x0d, 0x0d);
+/// rgba(67,73,80,0.15) over the canvas: the File menu panel. Made opaque so it stays
+/// readable over media.
+pub const MENU_BG: Color32 = Color32::from_rgb(0x15, 0x16, 0x17);
+/// rgba(67,73,80,0.25) over the canvas: active button / hovered menu row.
+pub const BUTTON_ACTIVE_BG: Color32 = Color32::from_rgb(0x1b, 0x1c, 0x1e);
+
+/// Hovered widget background (egui widgets: help window, sliders).
+pub const TAB_BOTTOM: Color32 = Color32::from_rgb(0x25, 0x29, 0x2f);
+
+// v0.4 design ("ELMNTL Board" Figma file): frosted-glass panels. These tints go over the
+// blurred canvas (`ui::glass`), alpha as in the design.
+const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied_const(r, g, b, (a * 255.0 + 0.5) as u8)
+}
+/// File menu panel (Illia: black, not the design's blue-grey). Rounded 10.
+pub const FILE_PANEL: Color32 = rgba(0, 0, 0, 0.5);
+/// Active button / hovered menu row.
+pub const BUTTON_FILL: Color32 = rgba(67, 73, 80, 0.25);
+/// Tabs container (top right). Rounded 25.
+pub const TABS_PANEL: Color32 = rgba(0x1e, 0x1f, 0x20, 0.65);
+/// Tab "default" variant (other boards): flat dark.
+pub const TAB_DEFAULT: Color32 = rgba(7, 6, 9, 0.42);
+/// Tab "active" variant (the showing board): dark at the top to #2e313b at the bottom.
+pub const TAB_ACTIVE_TOP: Color32 = rgba(7, 6, 9, 0.54);
+pub const TAB_ACTIVE_BOTTOM: Color32 = Color32::from_rgb(0x2e, 0x31, 0x3b);
+/// Zoom pill border.
+pub const ZOOM_BORDER: Color32 = rgba(130, 135, 140, 0.25);
+/// Height of the bottom darkening strip.
+pub const STRIP_H: f32 = 181.0;
+/// Bottom darkening, resting (sampled from the design's "Downloading" component, Default
+/// variant, top to bottom): neutral dark.
+pub const STRIP_DARK: [(f32, Color32); 5] = [
+    (0.0, rgba(0, 0, 0, 0.0)),
+    (0.25, rgba(4, 4, 4, 0.25)),
+    (0.5, rgba(10, 10, 10, 0.5)),
+    (0.75, rgba(16, 16, 16, 0.75)),
+    (1.0, rgba(22, 22, 22, 0.98)),
+];
+/// While downloading (Variant2): a slightly bluish dark, with `STRIP_PURPLE` on top.
+pub const STRIP_DOWNLOADING: [(f32, Color32); 5] = [
+    (0.0, rgba(12, 12, 12, 0.0)),
+    (0.25, rgba(12, 10, 14, 0.25)),
+    (0.5, rgba(14, 14, 18, 0.5)),
+    (0.75, rgba(16, 17, 23, 0.75)),
+    (1.0, rgba(19, 21, 27, 0.98)),
+];
+/// Purple glow laid over the darkening while downloading (variant 2).
+pub const STRIP_PURPLE: [(f32, Color32); 5] = [
+    (0.0, rgba(0, 0, 0, 0.0)),
+    (0.25, rgba(30, 20, 50, 0.05)),
+    (0.5, rgba(61, 31, 92, 0.1)),
+    (0.75, rgba(93, 53, 139, 0.15)),
+    (1.0, rgba(122, 71, 194, 0.2)),
+];
+/// Buttons and tabs.
+pub const BTN_H: f32 = 40.0;
+
+pub const BAR_H: f32 = 30.0;
+
+pub fn rubik(size: f32) -> FontId {
+    FontId::proportional(size) // Rubik is the first proportional font
+}
+
+pub fn guaruja(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("guaruja".into()))
+}
+
+/// Guaruja Neue's line box has a tall descender, so text centered by its box sits high.
+/// Shift it down by this much (per px of font size) to center the capitals like Figma does.
+pub const GUARUJA_NUDGE: f32 = 0.2;
+
+pub const RUBIK_TTF: &[u8] = include_bytes!("../assets/fonts/Rubik-Regular.ttf");
+
+/// Font family of notes: Rubik, the same font `notes.rs` rasterizes with, so the note
+/// editor matches the finished note exactly.
+pub fn note_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("note".into()))
+}
+
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert("Rubik".into(), Arc::new(FontData::from_static(RUBIK_TTF)));
+    fonts.font_data.insert(
+        "Guaruja".into(),
+        Arc::new(FontData::from_static(include_bytes!("../assets/fonts/GuarujaNeue-Medium.ttf"))),
+    );
+    let default_prop = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let mut prop = vec!["Rubik".to_string()];
+    prop.extend(default_prop.iter().cloned());
+    // Notes use Rubik too (same file `notes.rs` rasterizes with).
+    fonts.families.insert(FontFamily::Name("note".into()), prop.clone());
+    fonts.families.insert(FontFamily::Proportional, prop);
+    let mut g = vec!["Guaruja".to_string(), "Rubik".to_string()];
+    g.extend(default_prop);
+    fonts.families.insert(FontFamily::Name("guaruja".into()), g);
+    ctx.set_fonts(fonts);
+
+    ctx.all_styles_mut(|s| {
+        use egui::TextStyle::*;
+        s.text_styles.insert(Body, rubik(14.0));
+        s.text_styles.insert(Button, rubik(14.0));
+        s.text_styles.insert(Small, rubik(11.0));
+        s.text_styles.insert(Heading, rubik(18.0));
+        s.text_styles.insert(Monospace, FontId::monospace(13.0));
+        s.visuals = visuals();
+    });
+}
+
+pub fn visuals() -> egui::Visuals {
+    let mut v = egui::Visuals::dark();
+    let square = CornerRadius::ZERO;
+    v.window_corner_radius = square;
+    v.menu_corner_radius = square;
+    v.panel_fill = MENU_BG;
+    v.window_fill = MENU_BG;
+    v.window_stroke = Stroke::new(1.0, DARK_GREY);
+    v.window_shadow = Shadow::NONE;
+    v.popup_shadow = Shadow::NONE;
+    v.extreme_bg_color = BG32;
+    v.faint_bg_color = BUTTON_ACTIVE_BG;
+    v.weak_text_color = Some(GREY);
+    v.hyperlink_color = LILAC;
+    v.selection.bg_fill = LILAC.gamma_multiply(0.35);
+    v.selection.stroke = Stroke::new(1.0, LILAC);
+
+    let w = &mut v.widgets;
+    w.noninteractive.fg_stroke = Stroke::new(1.0, WHITE);
+    w.noninteractive.bg_stroke = Stroke::new(1.0, DARK_GREY);
+    w.noninteractive.bg_fill = MENU_BG;
+    w.noninteractive.weak_bg_fill = MENU_BG;
+    w.inactive.fg_stroke = Stroke::new(1.0, WHITE);
+    w.inactive.bg_fill = DARK_GREY;
+    w.inactive.weak_bg_fill = BUTTON_ACTIVE_BG;
+    w.inactive.bg_stroke = Stroke::NONE;
+    w.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+    w.hovered.bg_fill = GREY;
+    w.hovered.weak_bg_fill = TAB_BOTTOM;
+    w.hovered.bg_stroke = Stroke::new(1.0, GREY);
+    w.active.fg_stroke = Stroke::new(1.5, LILAC);
+    w.active.bg_fill = LILAC;
+    w.active.weak_bg_fill = Color32::from_rgb(54, 41, 90);
+    w.active.bg_stroke = Stroke::new(1.0, LILAC);
+    w.open = w.active;
+    for wv in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+        wv.corner_radius = square;
+        wv.expansion = 0.0;
+    }
+    v
+}
+
+/// Vertical gradient over `rect`. `stops` are (0 = top .. 1 = bottom, colour), in order.
+pub fn vgradient(painter: &Painter, rect: Rect, stops: &[(f32, Color32)]) {
+    let mut mesh = Mesh::default();
+    for (i, (t, c)) in stops.iter().enumerate() {
+        let y = rect.top() + rect.height() * t;
+        mesh.colored_vertex(Pos2::new(rect.left(), y), *c);
+        mesh.colored_vertex(Pos2::new(rect.right(), y), *c);
+        if i > 0 {
+            let b = (i as u32) * 2;
+            mesh.add_triangle(b - 2, b - 1, b);
+            mesh.add_triangle(b - 1, b + 1, b);
+        }
+    }
+    painter.add(mesh);
+}
+
+/// Rounded rectangle (convex) filled with a vertical gradient from `top` to `bottom`.
+pub fn rounded_vgradient(painter: &Painter, rect: Rect, radius: f32, top: Color32, bottom: Color32) {
+    painter.add(rounded_mesh(rect, radius, |y| {
+        let t = ((y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        lerp_color(top, bottom, t)
+    }));
+}
+
+/// Colour of a vertical gradient (`stops` as in `vgradient`) at `t` (0 = top .. 1 = bottom).
+pub fn gradient_at(stops: &[(f32, Color32)], t: f32) -> Color32 {
+    let Some(&(_, first)) = stops.first() else { return Color32::TRANSPARENT };
+    if t <= stops[0].0 {
+        return first;
+    }
+    for w in stops.windows(2) {
+        let ((t0, a), (t1, b)) = (w[0], w[1]);
+        if t <= t1 {
+            return lerp_color(a, b, ((t - t0) / (t1 - t0).max(1e-6)).clamp(0.0, 1.0));
+        }
+    }
+    stops[stops.len() - 1].1
+}
+
+/// Rounded rectangle (convex) whose colour depends on the screen y (`color_at(y)`).
+pub fn rounded_mesh(rect: Rect, radius: f32, color_at: impl Fn(f32) -> Color32) -> Mesh {
+    let r = radius.min(rect.height() * 0.5).min(rect.width() * 0.5);
+    let mut mesh = Mesh::default();
+    let c = rect.center();
+    mesh.colored_vertex(c, color_at(c.y));
+    const SEG: usize = 10;
+    let corners = [
+        (Pos2::new(rect.right() - r, rect.bottom() - r), 0.0f32),
+        (Pos2::new(rect.left() + r, rect.bottom() - r), 90.0),
+        (Pos2::new(rect.left() + r, rect.top() + r), 180.0),
+        (Pos2::new(rect.right() - r, rect.top() + r), 270.0),
+    ];
+    for (center, start) in corners {
+        for i in 0..=SEG {
+            let a = (start + 90.0 * i as f32 / SEG as f32).to_radians();
+            let p = center + egui::vec2(a.cos(), a.sin()) * r;
+            mesh.colored_vertex(p, color_at(p.y));
+        }
+    }
+    let n = mesh.vertices.len() as u32;
+    for i in 1..n {
+        let next = if i + 1 < n { i + 1 } else { 1 };
+        mesh.add_triangle(0, i, next);
+    }
+    mesh
+}
+
+/// Blend two colours (Color32 stores premultiplied alpha, so this blends premultiplied).
+pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
+}
+
+
+// ---------------------------------------------------------------------------
+// SVG icons
+// ---------------------------------------------------------------------------
+
+pub const LOGO_SVG: &str = include_str!("../assets/ui/logo.svg");
+pub const X_SVG: &str = include_str!("../assets/ui/tab-x.svg");
+
+/// Icons rasterized for the current display scale. Drawn white; tint when painting.
+pub struct Icons {
+    pub ppp: f32,
+    pub logo: egui::TextureHandle,
+    pub x: egui::TextureHandle,
+}
+
+pub const LOGO_SIZE: egui::Vec2 = egui::vec2(153.0, 23.0);
+pub const X_SIZE: egui::Vec2 = egui::vec2(7.96875, 8.0);
+
+impl Icons {
+    pub fn get<'a>(slot: &'a mut Option<Icons>, ctx: &egui::Context) -> &'a Icons {
+        let ppp = ctx.pixels_per_point();
+        if slot.as_ref().is_none_or(|i| i.ppp != ppp) {
+            let tex = |name: &str, svg: &str, size: egui::Vec2| {
+                let w = (size.x * ppp).round().max(1.0) as usize;
+                let h = (size.y * ppp).round().max(1.0) as usize;
+                ctx.load_texture(name, svg_mask(svg, w, h), egui::TextureOptions::LINEAR)
+            };
+            *slot = Some(Icons { ppp, logo: tex("logo", LOGO_SVG, LOGO_SIZE), x: tex("tab-x", X_SVG, X_SIZE) });
+        }
+        slot.as_ref().expect("just set")
+    }
+}
+
+/// Paint a white mask texture into `rect`, tinted.
+pub fn paint_icon(painter: &Painter, tex: &egui::TextureHandle, rect: Rect, tint: Color32) {
+    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    painter.image(tex.id(), rect, uv, tint);
+}
+
+/// Fill the `<path d="...">` shapes of a simple SVG (absolute M/L/H/V/Z commands, which is
+/// what Figma exports for these icons) into a white alpha mask of `w` x `h` pixels,
+/// stretched to the viewBox like `preserveAspectRatio="none"`.
+pub fn svg_mask(svg: &str, w: usize, h: usize) -> egui::ColorImage {
+    let (vbw, vbh) = view_box(svg).unwrap_or((w as f32, h as f32));
+    let (sx, sy) = (w as f32 / vbw, h as f32 / vbh);
+    let mut edges: Vec<(f32, f32, f32, f32)> = Vec::new(); // x0 y0 x1 y1 in pixels
+    for d in path_data(svg) {
+        for poly in parse_path(d) {
+            for i in 0..poly.len() {
+                let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                edges.push((a.0 * sx, a.1 * sy, b.0 * sx, b.1 * sy));
+            }
+        }
+    }
+
+    // Scanline fill, non-zero winding, 4 sub-rows per pixel with exact horizontal coverage.
+    const SUB: usize = 4;
+    let mut cover = vec![0f32; w * h];
+    let mut xs: Vec<(f32, i32)> = Vec::new();
+    for py in 0..h {
+        for s in 0..SUB {
+            let y = py as f32 + (s as f32 + 0.5) / SUB as f32;
+            xs.clear();
+            for &(x0, y0, x1, y1) in &edges {
+                if (y0 <= y) != (y1 <= y) {
+                    let t = (y - y0) / (y1 - y0);
+                    xs.push((x0 + (x1 - x0) * t, if y1 > y0 { 1 } else { -1 }));
+                }
+            }
+            xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut wind = 0;
+            for i in 0..xs.len() {
+                let before = wind;
+                wind += xs[i].1;
+                if before == 0 && wind != 0 {
+                    // span starts; find where winding returns to 0
+                    let start = xs[i].0;
+                    let mut wnd = wind;
+                    let mut end = start;
+                    for x in xs.iter().skip(i + 1) {
+                        wnd += x.1;
+                        if wnd == 0 {
+                            end = x.0;
+                            break;
+                        }
+                    }
+                    add_span(&mut cover[py * w..(py + 1) * w], start, end, 1.0 / SUB as f32);
+                }
+            }
+        }
+    }
+    let rgba: Vec<u8> = cover.iter().flat_map(|c| [255, 255, 255, (c.clamp(0.0, 1.0) * 255.0).round() as u8]).collect();
+    egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba)
+}
+
+fn add_span(row: &mut [f32], x0: f32, x1: f32, weight: f32) {
+    let x0 = x0.max(0.0);
+    let x1 = x1.min(row.len() as f32);
+    if x1 <= x0 {
+        return;
+    }
+    let (i0, i1) = (x0.floor() as usize, x1.floor() as usize);
+    if i0 == i1 {
+        row[i0.min(row.len() - 1)] += (x1 - x0) * weight;
+        return;
+    }
+    row[i0] += (i0 as f32 + 1.0 - x0) * weight;
+    for c in row.iter_mut().take(i1).skip(i0 + 1) {
+        *c += weight;
+    }
+    if i1 < row.len() {
+        row[i1] += (x1 - i1 as f32) * weight;
+    }
+}
+
+fn view_box(svg: &str) -> Option<(f32, f32)> {
+    let v = attr(svg, "viewBox")?;
+    let n: Vec<f32> = v.split([' ', ',']).filter_map(|s| s.parse().ok()).collect();
+    (n.len() == 4).then(|| (n[2], n[3]))
+}
+
+fn attr<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+    let key = format!("{name}=\"");
+    let start = s.find(&key)? + key.len();
+    let end = s[start..].find('"')?;
+    Some(&s[start..start + end])
+}
+
+/// `d` attributes of all `<path>` elements.
+fn path_data(svg: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = svg;
+    while let Some(i) = rest.find("<path") {
+        rest = &rest[i + 5..];
+        let tag_end = rest.find('>').unwrap_or(rest.len());
+        if let Some(d) = attr(&rest[..tag_end], " d") {
+            out.push(d);
+        }
+        rest = &rest[tag_end..];
+    }
+    out
+}
+
+/// Polygons of an absolute M/L/H/V/Z path. Other commands end the current polygon.
+fn parse_path(d: &str) -> Vec<Vec<(f32, f32)>> {
+    let mut polys = Vec::new();
+    let mut cur: Vec<(f32, f32)> = Vec::new();
+    let mut pos = (0f32, 0f32);
+    let mut cmd = 'M';
+    let mut nums: Vec<f32> = Vec::new();
+    let flush = |cmd: char, nums: &mut Vec<f32>, cur: &mut Vec<(f32, f32)>, polys: &mut Vec<Vec<(f32, f32)>>, pos: &mut (f32, f32)| {
+        let mut i = 0;
+        match cmd {
+            'M' | 'L' => {
+                while i + 1 < nums.len() {
+                    if cmd == 'M' && i == 0 && cur.len() > 2 {
+                        polys.push(std::mem::take(cur));
+                    } else if cmd == 'M' && i == 0 {
+                        cur.clear();
+                    }
+                    *pos = (nums[i], nums[i + 1]);
+                    cur.push(*pos);
+                    i += 2;
+                }
+            }
+            'H' => {
+                for &x in nums.iter() {
+                    pos.0 = x;
+                    cur.push(*pos);
+                }
+            }
+            'V' => {
+                for &y in nums.iter() {
+                    pos.1 = y;
+                    cur.push(*pos);
+                }
+            }
+            'Z' => {
+                if cur.len() > 2 {
+                    if let Some(&first) = cur.first() {
+                        *pos = first;
+                    }
+                    polys.push(std::mem::take(cur));
+                }
+            }
+            _ => cur.clear(),
+        }
+        nums.clear();
+    };
+    let chars: Vec<char> = d.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_ascii_alphabetic() && ch != 'e' && ch != 'E' {
+            flush(cmd, &mut nums, &mut cur, &mut polys, &mut pos);
+            cmd = ch;
+            if cmd == 'Z' || cmd == 'z' {
+                flush('Z', &mut nums, &mut cur, &mut polys, &mut pos);
+            }
+            i += 1;
+        } else if ch.is_ascii_digit() || ch == '.' || ch == '-' || ch == '+' {
+            let start = i;
+            i += 1;
+            let mut seen_dot = ch == '.';
+            while i < chars.len() {
+                let c = chars[i];
+                if c.is_ascii_digit() {
+                    i += 1;
+                } else if c == '.' && !seen_dot {
+                    seen_dot = true;
+                    i += 1;
+                } else if (c == 'e' || c == 'E') && i + 1 < chars.len() {
+                    i += 1;
+                    if chars[i] == '-' || chars[i] == '+' {
+                        i += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let s: String = chars[start..i].iter().collect();
+            if let Ok(n) = s.parse() {
+                nums.push(n);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    flush(cmd, &mut nums, &mut cur, &mut polys, &mut pos);
+    if cur.len() > 2 {
+        polys.push(cur);
+    }
+    polys
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logo_and_x_rasterize() {
+        for (svg, w, h) in [(LOGO_SVG, 306, 46), (X_SVG, 16, 16)] {
+            let img = svg_mask(svg, w, h);
+            let alpha: Vec<u8> = img.pixels().iter().map(|p| p.a()).collect();
+            let filled = alpha.iter().filter(|&&a| a > 128).count();
+            assert!(filled > w * h / 5 && filled < w * h * 4 / 5, "{filled} of {}", w * h);
+        }
+        // Logo: the first letter (E) fills the top-left corner.
+        let img = svg_mask(LOGO_SVG, 306, 46);
+        assert!(img.pixels()[2 * 306 + 2].a() > 200);
+        // Gap between letters is empty.
+        assert_eq!(img.pixels()[20 * 306 + 43].a(), 0);
+    }
+
+    #[test]
+    fn path_parser_handles_exponents() {
+        let p = parse_path("M1 26H0L1.1365e-06 0L1 4.37115e-08L1 26Z");
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].len(), 5);
+        assert!(p[0][2].0 < 0.001 && p[0][2].1 == 0.0);
+    }
+}

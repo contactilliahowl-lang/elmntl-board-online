@@ -1,0 +1,290 @@
+use std::ops::Range;
+
+use bytemuck::{Pod, Zeroable};
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable, Default)]
+pub struct Globals {
+    pub viewport: [f32; 2],
+    pub _pad: [f32; 2],
+    pub grid0: [f32; 4],
+    pub grid1: [f32; 4],
+    pub bg: [f32; 4],
+    pub dot: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct Instance {
+    /// x, y, w, h in screen pixels.
+    pub rect: [f32; 4],
+    /// Multiplied with the texture (linear RGBA).
+    pub color: [f32; 4],
+}
+
+pub struct GpuTexture {
+    pub texture: wgpu::Texture,
+    pub bind_group: wgpu::BindGroup,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct Renderer {
+    grid_pipeline: wgpu::RenderPipeline,
+    quad_pipeline: wgpu::RenderPipeline,
+    globals_buf: wgpu::Buffer,
+    globals_bg: wgpu::BindGroup,
+    tex_bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    instance_buf: wgpu::Buffer,
+    instance_cap: usize,
+    pub white: GpuTexture,
+}
+
+impl Renderer {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let globals_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("globals"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("media texture"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("globals"),
+            size: std::mem::size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("globals"),
+            layout: &globals_bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals_buf.as_entire_binding() }],
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("media sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
+        let grid_shader = device.create_shader_module(wgpu::include_wgsl!("shaders/grid.wgsl"));
+        let quad_shader = device.create_shader_module(wgpu::include_wgsl!("shaders/quad.wgsl"));
+
+        let grid_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("grid"),
+            bind_group_layouts: &[Some(&globals_bgl)],
+            immediate_size: 0,
+        });
+        let quad_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("quad"),
+            bind_group_layouts: &[Some(&globals_bgl), Some(&tex_bgl)],
+            immediate_size: 0,
+        });
+
+        let grid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("grid"),
+            layout: Some(&grid_layout),
+            vertex: wgpu::VertexState {
+                module: &grid_shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &grid_shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let instance_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
+        let quad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("quad"),
+            layout: Some(&quad_layout),
+            vertex: wgpu::VertexState {
+                module: &quad_shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Instance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &instance_attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &quad_shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let instance_cap = 1024;
+        let instance_buf = Self::make_instance_buffer(device, instance_cap);
+
+        let white = build_texture(device, queue, &tex_bgl, &sampler, &[(1, 1, &[255, 255, 255, 255])]);
+
+        Self { grid_pipeline, quad_pipeline, globals_buf, globals_bg, tex_bgl, sampler, instance_buf, instance_cap, white }
+    }
+
+    fn make_instance_buffer(device: &wgpu::Device, cap: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("instances"),
+            size: (cap * std::mem::size_of::<Instance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Create a texture from a mip chain: `levels[0]` is full size, each next level half.
+    pub fn create_texture(&self, device: &wgpu::Device, queue: &wgpu::Queue, levels: &[(u32, u32, &[u8])]) -> GpuTexture {
+        build_texture(device, queue, &self.tex_bgl, &self.sampler, levels)
+    }
+
+    /// Replace the pixels of a single-level texture (used for animation frames).
+    pub fn update_texture(&self, queue: &wgpu::Queue, tex: &GpuTexture, data: &[u8]) {
+        write_level(queue, &tex.texture, 0, tex.width, tex.height, data);
+    }
+
+    /// Upload per-frame data. Call before the render pass begins.
+    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, globals: &Globals, instances: &[Instance]) {
+        queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(globals));
+        if instances.len() > self.instance_cap {
+            self.instance_cap = instances.len().next_power_of_two();
+            self.instance_buf = Self::make_instance_buffer(device, self.instance_cap);
+        }
+        if !instances.is_empty() {
+            queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(instances));
+        }
+    }
+
+    /// Draw the grid, then the media quads in batches that share a texture.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, batches: &[(&wgpu::BindGroup, Range<u32>)]) {
+        pass.set_bind_group(0, &self.globals_bg, &[]);
+        pass.set_pipeline(&self.grid_pipeline);
+        pass.draw(0..3, 0..1);
+
+        if batches.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.quad_pipeline);
+        pass.set_vertex_buffer(0, self.instance_buf.slice(..));
+        for (bind_group, range) in batches {
+            pass.set_bind_group(1, *bind_group, &[]);
+            pass.draw(0..6, range.clone());
+        }
+    }
+}
+
+fn build_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    levels: &[(u32, u32, &[u8])],
+) -> GpuTexture {
+    let (width, height, _) = levels[0];
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("media"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: levels.len() as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (level, (w, h, data)) in levels.iter().enumerate() {
+        write_level(queue, &texture, level as u32, *w, *h, data);
+    }
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("media"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+        ],
+    });
+    GpuTexture { texture, bind_group, width, height }
+}
+
+fn write_level(queue: &wgpu::Queue, texture: &wgpu::Texture, level: u32, w: u32, h: u32, data: &[u8]) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: level,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+}
+
+/// sRGB (0..1) -> linear, for colors written into an sRGB render target.
+pub fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+pub fn rgb_hex(hex: u32, linear: bool) -> [f32; 4] {
+    let f = |v: u32| {
+        let c = v as f32 / 255.0;
+        if linear { srgb_to_linear(c) } else { c }
+    };
+    [f((hex >> 16) & 0xff), f((hex >> 8) & 0xff), f(hex & 0xff), 1.0]
+}

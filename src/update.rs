@@ -1,0 +1,281 @@
+//! Updates from GitHub Releases (Windows).
+//!
+//! The repo is private; a read-only token is built into the app from
+//! `secrets/update-token.txt` (build.rs; never committed). Without it, updates are off.
+//! A check runs a few seconds after start and every 6 hours. When a newer release has the
+//! portable zip, the HUD shows "Update to Vx"; clicking it downloads the zip (curl),
+//! unpacks it (tar), swaps the exe (the running exe is renamed to .old, which Windows
+//! allows; the new one is copied in its place) and restarts the app through the normal
+//! quit flow (Save questions first). Dev builds (running from target\) don't update
+//! themselves unless ELMNTL_UPDATE_TEST=1.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::Receiver;
+
+pub const REPO: &str = "contactilliahowl-lang/elmntl-board-online";
+pub const ASSET: &str = "ELMNTL-Board-Online-win64.zip";
+const EXE_NAME: &str = "ELMNTL Board Online.exe";
+const TOKEN: Option<&str> = option_env!("ELMNTL_UPDATE_TOKEN");
+const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+const FIRST_CHECK: Duration = Duration::from_secs(4);
+
+/// Set when the app should start its new version once it has closed (main.rs).
+pub static RESTART: AtomicBool = AtomicBool::new(false);
+/// The app's exe path from before the update (Windows may report the renamed .old one).
+static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[derive(Clone)]
+pub enum State {
+    Idle,
+    Available { version: String, url: String, size: u64 },
+    /// Downloading: (the release, to try again if it fails), its size, where it's going.
+    Downloading { retry: Box<State>, size: u64, zip: PathBuf },
+    /// Installed; the app restarts into it.
+    Installed,
+}
+
+enum Done {
+    Checked(Result<Option<(String, String, u64)>, String>),
+    Installed(Result<String, String>),
+}
+
+pub struct Updater {
+    pub state: State,
+    rx: Option<Receiver<Done>>,
+    next_check: Option<Instant>,
+}
+
+pub fn enabled() -> bool {
+    cfg!(windows)
+        && TOKEN.is_some_and(|t| !t.trim().is_empty())
+        && (!is_dev_build() || std::env::var("ELMNTL_UPDATE_TEST").is_ok())
+}
+
+fn is_dev_build() -> bool {
+    std::env::current_exe().is_ok_and(|p| p.components().any(|c| c.as_os_str() == "target"))
+}
+
+fn work_dir() -> PathBuf {
+    crate::ffmpeg::app_dir().join("update")
+}
+
+impl Updater {
+    pub fn new() -> Updater {
+        // Leftovers of the last update.
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::fs::remove_file(old_path(&exe));
+        }
+        let _ = std::fs::remove_dir_all(work_dir());
+        Updater { state: State::Idle, rx: None, next_check: enabled().then(|| Instant::now() + FIRST_CHECK) }
+    }
+
+    /// Call every frame. Returns a message for the user when something happened.
+    pub fn poll(&mut self) -> Option<String> {
+        if let Some(t) = self.next_check
+            && Instant::now() >= t
+            && self.rx.is_none()
+            && matches!(self.state, State::Idle | State::Available { .. })
+        {
+            self.next_check = Some(Instant::now() + CHECK_EVERY);
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            std::thread::spawn(move || {
+                let _ = tx.send(Done::Checked(check()));
+            });
+            self.rx = Some(rx);
+        }
+        let done = self.rx.as_ref()?.try_recv().ok()?;
+        self.rx = None;
+        match done {
+            Done::Checked(Ok(Some((version, url, size)))) => {
+                let new = !matches!(&self.state, State::Available { version: v, .. } if *v == version);
+                self.state = State::Available { version: version.clone(), url, size };
+                new.then(|| format!("Update V{version} is available - click \"Update\" (bottom right)"))
+            }
+            Done::Checked(Ok(None)) => None,
+            Done::Checked(Err(e)) => {
+                log::warn!("update check failed: {e}");
+                None // quiet: no internet etc.
+            }
+            Done::Installed(Ok(version)) => {
+                self.state = State::Installed;
+                Some(format!("Updated to V{version} - restarting"))
+            }
+            Done::Installed(Err(e)) => {
+                if let State::Downloading { retry, .. } = std::mem::replace(&mut self.state, State::Idle) {
+                    self.state = *retry; // the Update button comes back
+                }
+                Some(format!("Update failed: {e}"))
+            }
+        }
+    }
+
+    /// "Update" clicked: download + install in the background.
+    pub fn start_install(&mut self) {
+        let State::Available { version, url, size } = self.state.clone() else { return };
+        let dir = work_dir();
+        let zip = dir.join("update.zip");
+        self.state = State::Downloading { retry: Box::new(self.state.clone()), size, zip: zip.clone() };
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(Done::Installed(install(&url, &dir, &zip).map(|_| version)));
+        });
+        self.rx = Some(rx);
+    }
+
+    /// 0..1 while downloading.
+    pub fn progress(&self) -> Option<f32> {
+        match &self.state {
+            State::Downloading { size, zip, .. } => {
+                let got = std::fs::metadata(zip).map_or(0, |m| m.len());
+                Some(if *size > 0 { (got as f32 / *size as f32).min(1.0) } else { 0.0 })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.rx.is_some()
+    }
+}
+
+fn curl() -> Command {
+    let mut c = Command::new("curl.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c.args(["-sS", "-f", "-L", "--connect-timeout", "15", "-H"])
+        .arg(format!("Authorization: Bearer {}", TOKEN.unwrap_or("").trim()))
+        .args(["-H", "X-GitHub-Api-Version: 2022-11-28", "-A", "elmntl-board-online"]);
+    c
+}
+
+fn run(mut c: Command) -> Result<Vec<u8>, String> {
+    let out = c.output().map_err(|e| format!("couldn't run curl: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(out.stdout)
+}
+
+/// (major, minor, patch) of "v0.4.1" / "0.4.1".
+pub fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
+    let mut it = s.trim().trim_start_matches(['v', 'V']).split('.').map(|p| p.parse::<u32>().ok());
+    Some((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)))
+}
+
+/// The latest release, if it's newer than this app: (version, asset API url, size).
+fn check() -> Result<Option<(String, String, u64)>, String> {
+    let mut c = curl();
+    c.args(["-H", "Accept: application/vnd.github+json"]).arg(format!("https://api.github.com/repos/{REPO}/releases/latest"));
+    let body = run(c)?;
+    let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    let tag = v["tag_name"].as_str().ok_or("no releases yet")?;
+    let (Some(latest), Some(mine)) = (parse_version(tag), parse_version(env!("CARGO_PKG_VERSION"))) else {
+        return Err(format!("odd version {tag}"));
+    };
+    if latest <= mine {
+        return Ok(None);
+    }
+    let asset = v["assets"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(ASSET)))
+        .ok_or_else(|| format!("release {tag} has no {ASSET}"))?;
+    let url = asset["url"].as_str().ok_or("asset without url")?.to_string();
+    let size = asset["size"].as_u64().unwrap_or(0);
+    Ok(Some((tag.trim_start_matches(['v', 'V']).to_string(), url, size)))
+}
+
+fn old_path(exe: &Path) -> PathBuf {
+    let mut s = exe.as_os_str().to_owned();
+    s.push(".old");
+    PathBuf::from(s)
+}
+
+fn find_file(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = e.path();
+        if p.is_file() && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name)) {
+            return Some(p);
+        }
+        if p.is_dir() && depth > 0
+            && let Some(f) = find_file(&p, name, depth - 1)
+        {
+            return Some(f);
+        }
+    }
+    None
+}
+
+fn install(url: &str, dir: &Path, zip: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    // Private release assets: the API url + octet-stream redirects to the file.
+    let mut c = curl();
+    c.args(["-H", "Accept: application/octet-stream", "-o"]).arg(zip).arg(url);
+    run(c).map_err(|e| format!("download failed: {e}"))?;
+
+    let unpacked = dir.join("new");
+    std::fs::create_dir_all(&unpacked).map_err(|e| e.to_string())?;
+    let mut tar = Command::new("tar.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        tar.creation_flags(0x0800_0000);
+    }
+    tar.arg("-xf").arg(zip).arg("-C").arg(&unpacked);
+    run(tar).map_err(|e| format!("couldn't unpack the update: {e}"))?;
+    let new_exe = find_file(&unpacked, EXE_NAME, 2).ok_or("the update has no app in it")?;
+    let new_dir = new_exe.parent().expect("file has a folder").to_path_buf();
+
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let _ = EXE.set(exe.clone());
+    let app_dir = exe.parent().ok_or("no app folder")?.to_path_buf();
+    let old = old_path(&exe);
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(&exe, &old).map_err(|e| format!("can't replace the app (is the folder read-only?): {e}"))?;
+    if let Err(e) = std::fs::copy(&new_exe, &exe) {
+        let _ = std::fs::rename(&old, &exe); // put the old one back
+        return Err(format!("can't write the new app: {e}"));
+    }
+    // ffmpeg + small files: only what's missing (ffmpeg may be in use).
+    for name in ["ffmpeg\\ffmpeg.exe", "icon.ico", "README.txt"] {
+        let (src, dst) = (new_dir.join(name), app_dir.join(name));
+        if src.is_file() && (!dst.exists() || !name.starts_with("ffmpeg")) {
+            if let Some(d) = dst.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+    let _ = std::fs::remove_file(zip);
+    let _ = std::fs::remove_dir_all(&unpacked);
+    Ok(())
+}
+
+/// After the app closed: start the (new) exe.
+pub fn restart_if_asked() {
+    if RESTART.load(Ordering::Relaxed)
+        && let Some(exe) = EXE.get().cloned().or_else(|| std::env::current_exe().ok())
+    {
+        let _ = Command::new(&exe).current_dir(exe.parent().unwrap_or(Path::new("."))).spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare() {
+        assert_eq!(parse_version("v0.4.1"), Some((0, 4, 1)));
+        assert_eq!(parse_version("1.2"), Some((1, 2, 0)));
+        assert!(parse_version("v0.10.0") > parse_version("0.9.9"));
+        assert_eq!(parse_version("beta"), None);
+    }
+}
