@@ -1,0 +1,343 @@
+# ELMNTL Board Online — project context for Claude Code
+
+**This folder (`E:\ELMNTL_WORKS\ONLINEBOARD_EL`) is the ONLINE version**: a separate copy of
+ELMNTL Board (local version stays in `E:\ELMNTL_WORKS\BOARD WORKSPACE`, don't touch it from
+here). Differences: exe `elmntl-board-online.exe`, window/title/shortcut "ELMNTL Board
+Online", own settings folder `%LOCALAPPDATA%\ELMNTL Board Online` (`ffmpeg::app_dir()`:
+recent, session, profile, hosting codes); heavy caches (ffmpeg, proxies, crops) stay shared
+in `%LOCALAPPDATA%\ELMNTL Board` (`ffmpeg::cache_dir()`, content-hashed). `.elmb` files still
+open in the local app. dev-run.ps1 / link-dev-build.ps1 / build-portable.ps1 here use the
+online names. Everything below that says ELMNTL Board applies to both.
+
+## Online boards (this version only)
+- `src/online/`: `proto.rs` (TCP frames: u32 len + kind 0 JSON `Msg` / kind 1 media chunk;
+  `ItemRec`, `MediaInfo`, `apply_ops`, invite links `elmntl://ip:port/CODE`), `server.rs`
+  (host's server: one core thread owns the master copy (items + media list), relays changes,
+  stores guests' uploads in the board's media folder, streams media from disk in 256 KB
+  pieces; guests wait until the host's app sends `HostReady`), `client.rs` (`Conn`: connect
+  thread, reader writes downloads straight to disk as `.part`, uploads stream from disk),
+  `mod.rs` (`Outbox`: ctrl queue first, bounded bulk queue for media = flat memory;
+  `Profile` {name, tag}; stable per-board `hosting_code`; `reachable_addresses` (LAN +
+  Tailscale 100.64/10 via UDP-connect trick); `team_root` = Documents\ELMNTL Board Online).
+- `src/app/sync.rs` (child module of app.rs, sees App's private fields): `Online` session
+  (one at a time, tied to a tab id `doc`; only syncs while that tab is showing). Host's own
+  app connects over localhost with a token and points the server at its local files (no
+  copy). Each frame `pump_online` diffs the board vs `base` (what the host knows) and sends
+  `Ops` (≤30/s); remote `Remote` ops go through `Board::apply_remote` (also patches undo
+  snapshots); items with an unacked change of ours ignore the host's older view (Figma
+  style), so all copies converge. Media key = blake3 content hash (hashing thread);
+  downloads nearest-to-view first, 2 at a time. Cursors 20/s, eased.
+- Item ids are stable and saved in `.elmb` (`ItemRec.id`, `Board::insert_with_id`); every
+  app makes new ids in its own range `profile.tag << 40` (`board::set_id_tag`).
+- Guests: joined board opens as a **team tab** (`Doc.team`/`App.team`: tab without a file,
+  never "dirty", never asks to save) whose copy lives in `Documents\ELMNTL Board
+  Online\<board>\` (media files + `team.json` with base + current items, saved every 5 s,
+  on switch/quit/disconnect). Offline (host gone / "Go offline" / opened from Join dialog's
+  team copies list) they keep working; **Push update to main** reconnects, applies their
+  changes vs base on top of the host's board (last write wins per item); **Save local copy**
+  = .elmb copy (board stays a team copy).
+- UI: File menu "Share online"/"Stop sharing", "Join online board" (dialog: invite, name,
+  team copies); top-centre online bar (state, people, Copy invite / Stop / Go offline /
+  Push / Save local copy); peers' cursors; notification "getting media from the host".
+  Ctrl+V of an `elmntl://` link opens the join dialog.
+- Test hooks: `ELMNTL_PROFILE=x` (other profile), `ELMNTL_HOST=<file>` (share on start,
+  write invite), `ELMNTL_JOIN=<invite|file>`. Run two exes with these + `RUST_LOG` and
+  stderr redirected; capture both windows with PrintWindow. ELMNTL_HOST also copies the
+  invite to the clipboard.
+- Windows Firewall asks once when hosting starts (Allow on private networks). Remote
+  teammates need the same network or Tailscale.
+
+Infinite-canvas moodboard app (like PureRef/Miro) built for Illia (creative director of
+ELMNTL WORKS, a design studio doing esports/broadcast visuals). Main use: collecting
+reference with **many videos playing at once** (20–50 FHD clips), images, GIFs and notes,
+and sending a board to teammates as **one `.elmb` file**.
+
+Illia is a designer, not a Rust developer: explain changes in plain words, keep answers
+short, and give him something he can run. He tests on his own PC and reports back with
+screenshots.
+
+## Machines
+- Main: Windows 11 PC, RTX 5090, 4 monitors. Also a MacBook (secondary).
+- Project folder on his PC: `E:\ELMNTL_WORKS\BOARD WORKSPACE` (the name has a space:
+  keep paths quoted in scripts). The old `E:\ELMNTL_WORKS\ELMNTL-Board-v0.2.1` copy is
+  outdated; ignore it.
+
+## Build & run (direct workflow, since v0.3.2)
+- **After every change:** `scripts\dev-run.ps1` (add `-Test` to also run tests):
+  `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dev-run.ps1 -Test`
+  It closes the running app (Windows locks the exe), runs `cargo build --release` with the
+  right toolchain, makes sure `target\release\ffmpeg\ffmpeg.exe` exists, and starts
+  `target\release\elmntl-board.exe`. Always do this for Illia after a change.
+  Closing is **graceful** (`CloseMainWindow` = like the X button), so unsaved boards get
+  the Save / Don't Save / Cancel dialog; it waits 90 s, then stops with an error instead
+  of killing (tell Illia to save/close). `-Force` kills without asking: never use it while
+  he might have unsaved work (a force-kill once closed his open board).
+- Desktop + Start Menu "ELMNTL Board" shortcuts and the `.elmb` association point straight
+  at `target\release\elmntl-board.exe` (icon from `assets\icon.ico`). Set by
+  `scripts\link-dev-build.ps1`; re-run it if the project folder moves.
+- **Toolchain:** GNU (`stable-x86_64-pc-windows-gnu`) unless VS C++ Build Tools are present
+  (vswhere finds VC tools → MSVC). His PC: vswhere exists but no VC tools → GNU. GNU needs
+  `dlltool.exe` + `as.exe` from `%LOCALAPPDATA%\ELMNTL Board build tools\binutils` on PATH
+  (dev-run.ps1 adds it). No `windres` there, so the exe icon isn't embedded on GNU builds
+  ("could not embed icon" warning, harmless: window icon is set at runtime).
+- `Build and Install.bat` → `scripts/build-portable.ps1`: now **only** builds the portable
+  zip for teammates (`dist\ELMNTL-Board-win64.zip`) and opens it in Explorer. It no longer
+  installs to `%LOCALAPPDATA%\Programs\ELMNTL Board` or touches shortcuts (that old install
+  folder may still exist; unused).
+- Tests: `cargo test` (file format round-trip/append/crash recovery, ffmpeg probe parser,
+  note layout incl. Cyrillic, editor (egui) and note (ab_glyph) measure Rubik the same,
+  recent-boards list, session file, SVG icon rasterizer, grab link/helper-command parsing,
+  download grid/free-spot placement, crop cut length (needs `target
+eleasefmpeg`).
+  `cargo test -- --ignored helper_answers_ping` talks to the real ELMNTL Grab helper.
+- `RUST_LOG=elmntl_board=debug` logs fps once a second while drawing, plus a per-stage
+  timing breakdown for frames > 150 ms. Hovering the zoom pill (bottom centre) shows fps,
+  the slowest frame and the item count.
+- Visual check without touching his desktop: capture only the app window with Win32
+  `PrintWindow(hwnd, dc, 3)` from PowerShell (System.Drawing) and look at the PNG. Posted
+  mouse messages (PostMessage WM_LBUTTONDOWN) do NOT reach egui, so menus can't be opened
+  that way; ask him to click instead.
+- Testing note: don't drive his desktop with computer use while he's working on it (it
+  hides his other windows); he stopped it once. Ask first, or verify via logs and tell him
+  exactly what to click.
+
+## Stack
+Rust 2024 · winit 0.30 · wgpu 30 · egui/egui-wgpu/egui-winit 0.38 · rstar (R-tree) ·
+image · ab_glyph (Rubik font from assets/fonts) · arboard · rfd · blake3 (`pure`) ·
+serde_json. **ffmpeg is used as an external executable, not linked.**
+
+## Code map (src/)
+- `app.rs` — App state, window events, per-frame loop (120 fps cap), video LOD
+  (`update_videos`), notes render/edit, import, save/open, unsaved-changes dialog
+  (`ask_unsaved`), stress tests (no keys).
+- `tools.rs` — mouse/keyboard: pan, zoom, select, move, scale, double-click on notes,
+  shortcuts.
+- `recent.rs` — Recent boards list (`%LOCALAPPDATA%\ELMNTL Board\recent.json`, last 10).
+- `session.rs` — "continue where you left off": `session.json` in the same folder lists the
+  boards open in tabs (path + camera x/y/zoom) and the active tab.
+- `board.rs` — items (draw order = Vec order), R-tree, snapshot undo/redo, `revision`
+  for dirty tracking. Media id 0 = solid items, `u64::MAX` = notes.
+- `camera.rs` — f64 world coords; screen positions computed on CPU (no far-away jitter).
+- `media.rs` — background image/GIF decode, EXIF rotation, mipmaps, media store, `Origin`
+  (where original bytes live, needed for saving).
+- `video.rs` — tiers, `DecodeSession` (ffmpeg process per clip streaming raw RGBA),
+  background prep (probe + poster) and proxy jobs, seeking for paused frames.
+- `ffmpeg.rs` — find ffmpeg (next to exe, `ffmpeg/` subfolder, macOS bundle, cache,
+  Homebrew, PATH) or download it with curl/tar (Windows) / curl+unzip (mac); probe by
+  parsing `ffmpeg -i` stderr (no ffprobe — mac downloads lack it); posters; proxies.
+- `notes.rs` — note text layout + rasterization to textures (with backdrop), raster worker.
+- `project.rs` — `.elmb` format.
+- `render.rs` + `shaders/` — dot-grid + instanced textured quads.
+- `ui.rs` — egui HUD (v0.4 design): File panel top-left (grows into the menu with recent
+  boards), tabs container top-right, Pause all / Play all bottom-left, bottom darkening strip, zoom pill bottom-centre, notification area
+  (plain lilac text: status messages + background work + download progress) above it, version + logo
+  bottom-right; help, playback bar, note editor, overlays. `glass()` = frosted panel.
+- `blur.rs` + `shaders/blur.wgsl` — frosted glass: after the canvas pass the surface is
+  blurred (dual Kawase, 1/2..1/16 then back to 1/4 size) into a texture registered with
+  egui; panels draw it with UV = their screen rect, then their translucent tint. Needs a
+  non-sRGB surface with TEXTURE_BINDING (`Gpu::can_blur`); otherwise panels get a dark
+  plain fill.
+- `crop.rs` — crop editor ("Crop" button on a selected clip): `CropEditor` = popup state
+  (in/out range, playhead, own preview `DecodeSession` at 720p from the original, exact
+  frames via `spawn_seek` when paused, 10 strip thumbnails from the 360p proxy on a
+  thread, preview speed, keep-sound flag); `CutJob` runs `ffmpeg::cut_clip` (re-encode,
+  libx264 crf 16 -> mpeg4 fallback, `-progress` parsed) into
+  `%LOCALAPPDATA%\ELMNTL Board\crops\<name> a-b.mp4`; `App::add_clip_beside` puts the
+  result right of the original (same height, `free_spot`, fades in). The popup itself is
+  `ui::draw_crop` (egui `Modal`; Esc / x closes, backdrop click doesn't; Space = play).
+  While it's open the canvas gets no clicks/keys/wheel. `ELMNTL_OPEN_CROP=1` env var
+  opens it on the first ready clip (for window-capture checks without clicking).
+- `grab.rs` — download from socials: starts the ELMNTL Grab helper (`grab_host.py`, found
+  via its native-messaging manifest in `%LOCALAPPDATA%\ELMNTL Grab`, the .bat unwrapped to
+  run python directly) and speaks its protocol (4-byte LE length + JSON on stdin/stdout:
+  `download` / `cancel` / `ping`; replies `status`/`progress`/`done`/`error`). Files land in
+  `Downloads\ELMNTL Grabs\<site>` and are imported onto the board that asked.
+- `theme.rs` — the HUD look from Illia's Figma design: colour constants, fonts (Rubik for
+  UI and notes — family `note` for the note editor —, Guaruja Neue Medium for
+  version/zoom), egui visuals, gradient helpers, and a tiny SVG rasterizer (absolute M/L/H/V/Z
+  paths only) for `assets/ui/logo.svg` and `assets/ui/tab-x.svg`.
+- `build.rs` — embeds the Windows manifest (crate `embed-manifest`, pure Rust, works on GNU;
+  needed for Common Controls v6 = TaskDialog with custom buttons; without it the exe won't
+  start) and tries to embed the icon (winresource).
+
+## Key design decisions (keep these)
+- **Video LOD:** tier per clip from on-screen height: poster <48px, 180p proxy, 360p proxy,
+  "1080p" original (>420px, HW decode), "max" original up to 4K (>1300px). Budgets: 6
+  full-res total, 2 max, 12 clips decoding originals while waiting for proxies. 0.75×
+  hysteresis on the way down; old tier keeps showing until the new one has a frame.
+- Proxies (180p+360p, GOP 15, libx264 → mpeg4 fallback) cached by blake3 hash in
+  `%LOCALAPPDATA%\ELMNTL Board\proxies`. A running clip switches to its proxy once ready.
+- **Decoder processes start and stop on background threads** (doing it on the UI thread
+  caused zoom hitches on Windows). Decoders: `-threads 1` for proxies, `-hwaccel auto` for
+  originals.
+- **`.elmb`:** header `ELMBOARD` + media blobs (original bytes) + JSON + 32-byte footer.
+  Save appends (only new blobs + JSON); "Save a copy" writes compact. Loader falls back to
+  the last intact footer after a crash. Videos inside a board are extracted once to the
+  cache (by hash) for playback. Notes are stored as text in the JSON.
+- **Notes:** rasterized to textures and scaled like images (no re-layout flicker);
+  re-rendered sharper in power-of-two steps when zoomed in. The editor is an egui TextEdit
+  using egui's own text measurement (no wrapping) and the same font/size/backdrop, so
+  nothing jumps on commit. ab_glyph `PxScale` = full font height, egui size = em size →
+  `notes::px_scale` converts. Backdrop alpha is converted because egui blends in gamma
+  space and the canvas in linear space. Note font = Rubik (was Ubuntu Light until the
+  redesign); on open, each note's box is refitted to the current layout (height kept),
+  so boards from older versions don't show squashed text.
+- **HUD design source:** Figma file `H6KgQoUQRRuB4LE4ViWQe3` ("ELMNTL Board"; "Base
+  workspace" frame 1:9; components: Button 1:141, Tab 1:302, Downloading media card
+  14:105 (Default/hover/Downloading), Downloading strip 14:187 (Default/Variant2 =
+  purple), zoom pill 14:233 (Default/Hover)). v0.4 redesign: floating frosted-glass panels
+  with rounded corners (File panel 10, tabs container 25, download card 20, buttons/tabs
+  10), translucent tints from the design over the real blur (`theme::FILE_PANEL` etc.).
+  Tab variants (Figma, redone by Illia): "active" (showing board) = gradient to #2e313b,
+  grey x; "default" = flat dark, white x. Colours: white #d7d7d7, grey #82878c, darker
+  grey #434950, lilac #c2bcff (canvas selection/handles, notifications), canvas #0d0d0d.
+  Bottom darkening strip (181 px) always on; while downloading its purple variant fades
+  in (0.6 s in, 0.9 s out) and breathes while on (2.5 s cycle, 55..100 %, `BREATH_SECS`).
+  The "Download media from socials" card was removed (Illia): downloads start with
+  Ctrl+V of a link; progress shows in the notification area; Esc with nothing selected
+  cancels them.
+  Downloaded media appear one by one: hidden until their picture/first frame is ready,
+  then fade 0 -> 100 % in 350 ms, each 120 ms after the previous (`update_fades`,
+  `fade_alpha`; not selected after import, so no box around them while fading).
+  Several files from one download go in a regular grid (`layout_grid`: equal cells,
+  ~sqrt(1.3 n) columns, each item fitted and centred in its cell). Videos are placed
+  as 16:9 before their shape is known, so when `fix_aspect` learns it, `repack_grids`
+  lays the grid out again from the same top-left (skipped if the user moved an item;
+  watched for 60 s).
+  They never cover what's on the board: `import_files_beside` shifts the batch to the
+  nearest free spot around the view centre (`free_spot`: square rings, R-tree queries,
+  24 px gap); dropped/pasted files still land on the cursor as before. Fonts are embedded from
+  `assets/fonts/` (copied from his installed fonts; Guaruja Neue is the studio's licensed
+  font — fine for the team's builds, don't publish it). Guaruja text gets a small
+  downward nudge (`GUARUJA_NUDGE`) to centre its capitals like Figma's cap-height trim.
+- **Tabs (several boards open):** the showing tab's state lives directly in `App`
+  (`board`, `camera`, `selection`, `tool`, `current_file`, `untitled`, `saved_revision`,
+  `save_rx`, `last_autosave`, `note_tex`), so all drawing/tool code is unchanged; other tabs
+  are parked `Doc`s in `App::tabs` (the showing slot is `None`) and `swap_active` swaps the
+  fields on switch. Media of all tabs share one `MediaStore` (unique ids) tagged with
+  `Media::owner` = tab id (`MediaStore::owner` = showing tab), so loader/proxy results
+  always find their media; `fix_aspect` runs on every tab's board. Hidden tabs' clips stop
+  decoding automatically (not visible → Poster tier). `reset_board` frees only the showing
+  tab's media. Pause all / video counts only touch the showing tab. Note renders asked
+  for by another tab are ignored (`note_pending` is cleared on switch).
+  **Only boards with a file have a tab** (Illia's request): the untitled board you start
+  with (or get from New) shows no tab and no separator ("no project" state); its tab
+  appears once it's saved, and opening a file into a blank untitled board reuses it. The
+  untitled board is always the showing one (never parked): leaving it with content
+  (switch tab, New, Open) asks Save / Don't Save / Cancel (`AfterAsk::SwitchTo/NewBoard/
+  Open`); leaving it empty just drops it. So parked tabs always have a file.
+  Open / Recent / dropped boards open in a **new tab**; a board that's already open just
+  gets switched to. Closing a tab asks Save / Don't Save / Cancel if dirty; a tab that
+  isn't showing is closed (and saved) without switching to it (`with_parked` swaps its
+  state in temporarily). Closing the last tab leaves the empty untitled board. Quitting
+  asks for each dirty board in turn (hidden tabs by name, `QuitParked`), waits for
+  background saves, Cancel keeps the app open (`request_quit`, `quit_answered`).
+- **Session restore (like Chrome/Figma):** on launch `restore_session` reopens the boards
+  from `session.json` in their tabs, puts each camera back, re-selects the active tab, and
+  keeps the Recent order unchanged; missing files are skipped. The file is written on quit
+  (exact views, after all Save questions) and whenever the set of open files or the active
+  tab changes (`maybe_store_session`), so a crash still reopens the right boards. Only
+  boards with a file are remembered (the untitled board gets the Save question on quit).
+  Files passed on the command line open after the restored ones. **Tab switch transition:**
+  clicking a tab / Ctrl+Tab darkens the board (black 55 %, 120 ms), switches, lightens
+  (220 ms) (`switch_tab_animated`, `update_tab_fade` early in the frame, overlay painted
+  first in egui's background layer). **HUD hovers** all fade over 150 ms (`ui::hover_t`).
+  The File button is always drawn; the open menu (fades 180 ms) draws an identical
+  glass button on top, so the button never blinks. **Autosave:** boards with a
+  file (never the untitled one) save themselves 5 min after their last save if dirty
+  (`AUTOSAVE_EVERY`, `maybe_autosave`), hidden tabs too (via `with_parked`); skipped while
+  a note is being typed or something is being dragged; message "Autosaved <name>". Autosaves of hidden tabs finish in the
+  background (`pump_parked_saves`). Tabs scroll with the mouse wheel when they don't
+  fit; the last two visible tabs fade (56 % / 20 %) when more are hidden, as in the design.
+- Two render passes: canvas into an **sRGB view**, egui into the plain (non-sRGB) surface
+  view (egui wants non-sRGB).
+- No C/C++ build dependencies (so the GNU toolchain works without Visual Studio). Don't
+  add crates that need cc/cmake on Windows (that's why ffmpeg-sidecar was removed).
+- **Frame cap 120 fps** (`MAX_FPS`): `frame()` skips a redraw that comes too soon and sets
+  `redraw_deferred`; `about_to_wait` uses `ControlFlow::WaitUntil` for the next slot.
+  Present mode stays AutoVsync (his monitor is 180 Hz, so pacing alternates 1-2 vsyncs).
+- **Unsaved changes:** closing a tab or the app goes through
+  `ask_unsaved(AfterAsk::CloseTab | Quit)`: "Save / Don't Save / Cancel" (rfd `AsyncMessageDialog`, custom
+  buttons) on its **own thread**, answer polled each frame, quit via `exit_requested` in
+  main.rs. A dialog shown on the render thread stays *invisible* (Windows shows dialogs only
+  when the thread's queue goes idle; the redraw loop never lets it). File dialogs use
+  `set_parent(window)` so the board is disabled while they're open.
+- **Double-click on a note = edit**, opened on mouse *release* (`edit_on_release`). Opening
+  on the press made the release count as a click outside the brand-new editor, so egui
+  (`SurrenderFocusOn::Clicks`) dropped focus and the editor closed. Backup: the editor
+  re-requests focus for its first 3 frames (`NoteEdit::focus_frames`). Double-click on
+  empty board does nothing (T is the only way to create a note).
+
+## Gotchas learned the hard way
+- PowerShell scripts must be **ASCII-only, UTF-8 with BOM, CRLF** — Windows PowerShell 5
+  misreads UTF-8 without BOM (an em dash broke the script).
+- egui `Area`s size themselves from the previous frame → call `ui.set_max_width(...)`
+  so text editors/status messages can grow instead of wrapping.
+- egui 0.38: `Id::new` is deprecated (use `Id::unique`), `TextEdit::frame` takes a `Frame`,
+  `Margin` uses i8, textures delta must be drained (`TexturesDelta` panics if dropped).
+- wgpu 30: `queue.present(frame)`, `CurrentSurfaceTexture` enum, `Option<&BindGroupLayout>`
+  in pipeline layouts, `immediate_size`, `multiview_mask`.
+- Shortcuts use physical key codes (work with the Ukrainian layout).
+- Unsigned app → SmartScreen "More info → Run anyway".
+
+## Controls (current)
+Scroll = zoom to cursor (eased: `tools::Motion` glides to the target zoom, log-space,
+~70 ms; trackpad pinch / Ctrl+scroll stay direct) · a thrown pan (middle/right/Space drag
+released while moving) glides on and slows down (`Motion::glide`, any click stops it) · middle/right drag or Space+drag = pan · click/shift/box select ·
+corner handles = scale · Ctrl+V = paste image/files/text (text → note; a single link →
+download it) · Ctrl+C = copy the selected image (top one if several) at full original
+size with transparency (`copy_selection`: original bytes -> `media::decode_full` on a
+thread -> arboard, which writes PNG + DIBv5 on Windows; a note copies its text; clips
+can't) · T = new note or
+edit selected note · Enter or double-click = edit a note · Esc/click away = finish note ·
+P = play/pause selected clips · Shift+P = all · ←/→ = frame step · Shift+←/→ = ±1 s ·
+Home = start · Ctrl+S / Ctrl+Shift+S = save / save a copy · Ctrl+O / Ctrl+N · Ctrl+Z/Y ·
+Ctrl+A/D · Delete · ] [ = front/back · F = fit · 0 = 100% · F1 = help.
+(F7/F8/F9 stress tests were unbound: Illia has F-keys bound to other apps; the
+`stress_*` functions remain in app.rs.)
+Selected clip's control bar: play/pause · frame step · timeline · speed (1 / 0.5 /
+0.25 / 0.1x; per clip, saved in the board as `speed` on the media record; `VideoState::
+set_speed` keeps the moment, decoders pace at fps x speed). "Crop" button on the clip's
+top-right corner opens the crop editor (only play/pause, sound on/off for the new clip,
+preview speed; the board never plays sound). Clicking or dragging the
+timeline pauses at that frame and it **stays paused on release** (Illia's request; Shift+←/→
+jumps still keep a playing clip playing).
+Top left: **File** panel (New project · Open file · Save file · Save a copy · recent
+boards, folder right-aligned). Top right: board tabs (click = switch, dot = unsaved, x or
+middle-click = close → asks to save; Ctrl+W close, Ctrl+Tab / Ctrl+Shift+Tab or
+Ctrl+PgDn/PgUp switch). Bottom left: Pause all/Play all when there are clips. Downloads: Ctrl+V a post link (more links queue up; progress in the notification area;
+Esc with nothing selected = cancel). Bottom centre: zoom pill (fixed width,
+click = fit, hover = items/fps), status messages in the lilac notification box above it.
+Bottom right: version + logo. Help is F1 only.
+Closing a tab or the app with unsaved changes asks Save / Don't Save / Cancel.
+
+## Status / history
+- v0.1 canvas + images · v0.2 video, proxies, `.elmb`, installer config ·
+  v0.2.1 one-click Windows build script · v0.3 playback controls (pause all, timeline
+  scrub, frame step), notes, async decoders · v0.3.1 notes: removed double-click, editor
+  frame is the selection box, backdrop on finished notes · v0.3.2 project moved to
+  `BOARD WORKSPACE`, direct build workflow (dev-run.ps1, shortcuts → target\release),
+  double-click edits notes (fixed focus bug), Save/Don't Save/Cancel dialog (the old
+  close prompt was invisible), Recent boards menu, 120 fps cap, version/zoom/items moved
+  bottom-left and fps bottom-right, timeline scrub stays paused on release, dev-run
+  closes the app gracefully; then the HUD was redone from his Figma design (File menu,
+  board tab, logo + version, zoom pill, Rubik/Guaruja fonts, lilac accent, #0d0d0d canvas), then real tabs: several boards open at once; no tab until a board has a file; zoom pill
+at 140 % (fixed width, sized for "6400 %"); session restore on launch; Rubik notes.
+  Then the v0.4 HUD redesign (frosted glass, layout above) + download from socials via the
+  ELMNTL Grab helper (Paste pill / Ctrl+V of a link).
+- Illia's feedback on v0.3: works well; slight freeze when zooming far out/in across many
+  clips (async decoder fix shipped in 0.3 — confirm with him).
+
+## Known limitations / ideas not done yet
+- macOS: double-clicking an `.elmb` launches the app but doesn't open the board (winit has
+  no open-file event); Cmd+O / drag works. Mac build untested.
+- Audio is not played.
+- Zero-copy GPU video decode not implemented (frames go GPU→CPU→GPU); fine with proxies.
+- Double-clicking an `.elmb` while the app is running starts a second app window instead
+  of opening a tab in the running one (no single-instance handoff yet).
+- Download from socials needs the ELMNTL Grab helper installed (it comes with the
+  extension); teammates without it get a message. Logins (Instagram, X...) come from his
+  Zen profile cookies (`browser: "zen"`), not Helium (yt-dlp can't read Helium's); if he's
+  logged out there, login-only posts fail with the helper's login hint. Quality is always
+  "full" (the extension's half option isn't offered). Quitting during a download stops it.
+- Possible next features he mentioned earlier: PSD export.

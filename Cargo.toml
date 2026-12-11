@@ -1,0 +1,71 @@
+[package]
+name = "elmntl-board-online"
+version = "0.3.2"
+edition = "2024"
+description = "Infinite moodboard with lots of media playing at once"
+authors = ["ELMNTL WORKS"]
+homepage = "https://elmntl.works"
+
+[[bin]]
+name = "elmntl-board-online"
+path = "src/main.rs"
+
+[dependencies]
+winit = "0.30.13"
+wgpu = "30"
+egui = { version = "0.38", features = ["default_fonts"] }
+egui-wgpu = "0.38"
+egui-winit = "0.38"
+pollster = "1"
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.30"
+rstar = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "rayon"] }
+arboard = "3"
+rfd = { version = "0.15", features = ["common-controls-v6"] }
+crossbeam-channel = "0.5"
+log = "0.4"
+dirs = "6"
+# "pure": no C/asm build step, so the app builds with the Rust GNU toolchain alone.
+blake3 = { version = "1", features = ["pure"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ab_glyph = "0.2"
+env_logger = "0.11"
+
+[build-dependencies]
+embed-manifest = "1.5.1"
+winresource = "0.1"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+# Installers: `cargo install cargo-packager --locked`, then `cargo packager --release`.
+# See scripts/ for one-command builds that also bundle ffmpeg.
+[package.metadata.packager]
+product-name = "ELMNTL Board Online"
+identifier = "works.elmntl.board"
+publisher = "ELMNTL WORKS"
+category = "GraphicsAndDesign"
+icons = ["assets/icon.png", "assets/icon.ico"]
+before-packaging-command = "cargo build --release"
+out-dir = "dist"
+# ffmpeg binaries placed in vendor/ffmpeg by scripts/fetch-ffmpeg.* ship next to the app.
+resources = [{ src = "vendor/ffmpeg/*", target = "ffmpeg" }]
+
+[[package.metadata.packager.file-associations]]
+extensions = ["elmb"]
+name = "ELMNTL Board Online"
+description = "ELMNTL moodboard"
+mime-type = "application/x-elmntl-board"
+role = "editor"
+
+[package.metadata.packager.nsis]
+installer-icon = "assets/icon.ico"

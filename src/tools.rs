@@ -1,0 +1,524 @@
+//! Mouse and keyboard interaction: pan, zoom, select, move, scale, shortcuts.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use glam::DVec2;
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta};
+use winit::keyboard::{KeyCode, PhysicalKey};
+
+use crate::app::App;
+use crate::board::ItemId;
+
+/// Handle size in logical pixels (multiplied by the display scale factor).
+pub const HANDLE_SIZE: f64 = 10.0;
+
+pub enum Drag {
+    None,
+    Pan { last: DVec2 },
+    Move { last_world: DVec2, started: bool, press_screen: DVec2 },
+    Scale { anchor: DVec2, corner: DVec2, start: Vec<(ItemId, DVec2, DVec2)> },
+    Marquee { start: DVec2, current: DVec2, base: HashSet<ItemId> },
+}
+
+/// Two left presses this close in time and space count as a double-click
+/// (Windows defaults: 500 ms, a few pixels).
+const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(500);
+const DOUBLE_CLICK_DIST: f64 = 6.0; // logical px
+
+pub struct ToolState {
+    pub drag: Drag,
+    /// Clicked an already-selected item: on release without dragging, select only it.
+    pub click_item: Option<ItemId>,
+    /// Time, screen position and hit item of the last left press (for double-click).
+    last_press: Option<(Instant, DVec2, Option<ItemId>)>,
+    /// Second press of a double-click on a note: open its editor when the button is
+    /// released. Opening on the press made the release count as a click outside the new
+    /// editor, so egui took focus away and the editor closed right away.
+    edit_on_release: Option<ItemId>,
+}
+
+impl ToolState {
+    pub fn new() -> Self {
+        Self { drag: Drag::None, click_item: None, last_press: None, edit_on_release: None }
+    }
+}
+
+impl App {
+    fn cmd(&self) -> bool {
+        if cfg!(target_os = "macos") { self.mods.super_key() } else { self.mods.control_key() }
+    }
+
+    /// Selection bounding box corners in screen space: TL, TR, BR, BL.
+    pub fn selection_corners_screen(&self) -> Option<[DVec2; 4]> {
+        if self.selection.is_empty() {
+            return None;
+        }
+        let (min, max) = self.board.bounds(Some(&self.selection))?;
+        let c = |p: DVec2| self.camera.world_to_screen(p);
+        Some([c(min), c(DVec2::new(max.x, min.y)), c(max), c(DVec2::new(min.x, max.y))])
+    }
+
+    /// Which scale handle (0..4, TL TR BR BL) is under a screen point.
+    pub fn handle_at(&self, screen: DVec2) -> Option<usize> {
+        let corners = self.selection_corners_screen()?;
+        let r = HANDLE_SIZE * self.window.scale_factor() * 0.75;
+        corners.iter().position(|c| (screen - *c).abs().max_element() <= r)
+    }
+
+    pub fn on_mouse_button(&mut self, button: MouseButton, state: ElementState) {
+        self.window.request_redraw();
+        match (button, state) {
+            (MouseButton::Middle | MouseButton::Right, ElementState::Pressed) => {
+                self.motion.stop_glide();
+                self.tool.drag = Drag::Pan { last: self.cursor };
+            }
+            (MouseButton::Left, ElementState::Pressed) => self.on_left_press(),
+            (_, ElementState::Released) => {
+                if matches!(self.tool.drag, Drag::Pan { .. }) {
+                    self.motion.release_pan(); // keeps gliding a little if it was thrown
+                }
+                let not_dragged = matches!(self.tool.drag, Drag::Move { started: false, .. });
+                if not_dragged && let Some(id) = self.tool.click_item.take() {
+                    self.selection.clear();
+                    self.selection.insert(id);
+                }
+                self.tool.drag = Drag::None;
+                self.tool.click_item = None;
+                // Double-clicked a note (and didn't drag it): edit it now that the button is up.
+                if let Some(id) = self.tool.edit_on_release.take()
+                    && button == MouseButton::Left
+                    && not_dragged
+                {
+                    self.start_edit(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_left_press(&mut self) {
+        self.motion.stop_glide();
+        if self.space_down {
+            self.tool.drag = Drag::Pan { last: self.cursor };
+            return;
+        }
+
+        // Scale handles take priority over items.
+        if let Some(i) = self.handle_at(self.cursor)
+            && let Some((min, max)) = self.board.bounds(Some(&self.selection)) {
+                let corners = [min, DVec2::new(max.x, min.y), max, DVec2::new(min.x, max.y)];
+                self.board.checkpoint();
+                let start = self
+                    .board
+                    .items()
+                    .iter()
+                    .filter(|it| self.selection.contains(&it.id))
+                    .map(|it| (it.id, it.pos, it.size))
+                    .collect();
+                self.tool.drag = Drag::Scale { anchor: corners[(i + 2) % 4], corner: corners[i], start };
+                return;
+            }
+
+        let world = self.camera.screen_to_world(self.cursor);
+        let shift = self.mods.shift_key();
+        let hit = self.board.hit_test(world);
+
+        // Double-click on a note = edit it (opened on release, see `edit_on_release`).
+        // Double-clicking empty board does nothing: T is the only way to make a note.
+        let now = Instant::now();
+        let max_dist = DOUBLE_CLICK_DIST * self.window.scale_factor();
+        let is_double = self.tool.last_press.is_some_and(|(t, p, prev_hit)| {
+            now.duration_since(t) <= DOUBLE_CLICK_TIME && (self.cursor - p).length() <= max_dist && prev_hit == hit
+        });
+        self.tool.edit_on_release = None;
+        if is_double {
+            self.tool.last_press = None; // a third click starts a new pair
+            if !shift && let Some(id) = hit.filter(|id| self.board.get(*id).is_some_and(|it| it.is_note())) {
+                self.tool.edit_on_release = Some(id);
+            }
+        } else {
+            self.tool.last_press = Some((now, self.cursor, hit));
+        }
+
+        if let Some(id) = hit {
+            if shift {
+                if !self.selection.remove(&id) {
+                    self.selection.insert(id);
+                }
+                if !self.selection.contains(&id) {
+                    return; // shift-click deselected it; don't start a drag
+                }
+            } else if self.selection.contains(&id) {
+                self.tool.click_item = Some(id);
+            } else {
+                self.selection.clear();
+                self.selection.insert(id);
+            }
+            self.tool.drag = Drag::Move { last_world: world, started: false, press_screen: self.cursor };
+        } else {
+            let base = if shift { self.selection.clone() } else { HashSet::new() };
+            if !shift {
+                self.selection.clear();
+            }
+            self.tool.drag = Drag::Marquee { start: self.cursor, current: self.cursor, base };
+        }
+    }
+
+    pub fn on_cursor_moved(&mut self, p: DVec2) {
+        self.cursor = p;
+        self.cursor_in_window = true;
+        self.window.request_redraw();
+
+        match &mut self.tool.drag {
+            Drag::None => {}
+            Drag::Pan { last } => {
+                let d = p - *last;
+                *last = p;
+                self.camera.pan_screen(d);
+                self.motion.track_pan(d);
+            }
+            Drag::Move { last_world, started, press_screen } => {
+                if !*started {
+                    if (p - *press_screen).length() < 3.0 {
+                        return;
+                    }
+                    *started = true;
+                    self.tool.click_item = None;
+                    self.board.checkpoint();
+                }
+                let w = self.camera.screen_to_world(p);
+                let d = w - *last_world;
+                *last_world = w;
+                for id in &self.selection {
+                    if let Some(it) = self.board.get_mut(*id) {
+                        it.pos += d;
+                    }
+                }
+            }
+            Drag::Scale { anchor, corner, start } => {
+                let w = self.camera.screen_to_world(p);
+                let diag = *corner - *anchor;
+                let s = ((w - *anchor).dot(diag) / diag.length_squared().max(1e-9)).max(0.01);
+                for (id, pos, size) in start.iter() {
+                    if let Some(it) = self.board.get_mut(*id) {
+                        it.pos = *anchor + (*pos - *anchor) * s;
+                        it.size = *size * s;
+                    }
+                }
+            }
+            Drag::Marquee { start, current, base } => {
+                *current = p;
+                let a = self.camera.screen_to_world(*start);
+                let b = self.camera.screen_to_world(p);
+                let hits = self.board.query_rect(a.min(b), a.max(b));
+                self.selection = base.clone();
+                self.selection.extend(hits);
+            }
+        }
+    }
+
+    pub fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        match delta {
+            // Mouse wheel: zoom to cursor.
+            // Mouse wheel: zoom to cursor, eased (the view glides to the new zoom).
+            MouseScrollDelta::LineDelta(_, y) => {
+                let from = self.motion.zoom_target.map_or(self.camera.zoom, |(z, _)| z);
+                let to = (from * 1.2f64.powf(y as f64)).clamp(crate::camera::MIN_ZOOM, crate::camera::MAX_ZOOM);
+                self.motion.zoom_to(to, self.cursor);
+            }
+            // Trackpad: two-finger scroll pans, Ctrl/Cmd + scroll zooms.
+            MouseScrollDelta::PixelDelta(p) => {
+                if self.cmd() {
+                    self.camera.zoom_at(self.cursor, (p.y * 0.01).exp());
+                } else {
+                    self.camera.pan_screen(DVec2::new(p.x, p.y));
+                }
+            }
+        }
+        self.window.request_redraw();
+    }
+
+    pub fn on_pinch(&mut self, delta: f64) {
+        self.camera.zoom_at(self.cursor, 1.0 + delta);
+        self.window.request_redraw();
+    }
+
+    pub fn on_key(&mut self, event: &KeyEvent) {
+        let PhysicalKey::Code(code) = event.physical_key else { return };
+        let pressed = event.state == ElementState::Pressed;
+        if code == KeyCode::Space {
+            self.space_down = pressed;
+            self.window.request_redraw();
+            return;
+        }
+        if !pressed {
+            return;
+        }
+        let cmd = self.cmd();
+        let shift = self.mods.shift_key();
+        let repeat_ok = matches!(code, KeyCode::KeyZ | KeyCode::KeyY | KeyCode::ArrowLeft | KeyCode::ArrowRight);
+        if event.repeat && !repeat_ok {
+            return;
+        }
+
+        match code {
+            KeyCode::Delete | KeyCode::Backspace => self.delete_selection(),
+            KeyCode::KeyZ if cmd && shift => self.redo(),
+            KeyCode::KeyZ if cmd => self.undo(),
+            KeyCode::KeyY if cmd => self.redo(),
+            KeyCode::KeyA if cmd => self.selection = self.board.items().iter().map(|it| it.id).collect(),
+            KeyCode::KeyD if cmd => self.duplicate_selection(),
+            KeyCode::KeyV if cmd => self.paste(),
+            KeyCode::KeyC if cmd => self.copy_selection(),
+            KeyCode::KeyO if cmd => self.open_dialog(),
+            KeyCode::KeyS if cmd && shift => self.save_as(),
+            KeyCode::KeyS if cmd => self.save(),
+            KeyCode::KeyN if cmd => self.new_board(),
+            KeyCode::KeyW if cmd => self.close_tab(self.active_tab),
+            KeyCode::Tab if cmd => self.cycle_tab(if shift { -1 } else { 1 }),
+            KeyCode::PageDown if cmd => self.cycle_tab(1),
+            KeyCode::PageUp if cmd => self.cycle_tab(-1),
+            KeyCode::KeyP if !cmd && shift => {
+                let playing = self.any_video_playing();
+                self.set_all_paused(playing);
+            }
+            KeyCode::KeyP if !cmd => self.toggle_pause_selected(),
+            // T: edit the selected note, otherwise start a new note at the cursor.
+            KeyCode::KeyT if !cmd => {
+                let selected_note = (self.selection.len() == 1)
+                    .then(|| *self.selection.iter().next().expect("one selected"))
+                    .filter(|id| self.board.get(*id).is_some_and(|it| it.is_note()));
+                match selected_note {
+                    Some(id) => self.start_edit(id),
+                    None => {
+                        let world = self.camera.screen_to_world(self.cursor);
+                        self.start_new_note(world);
+                    }
+                }
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter if self.selection.len() == 1 => {
+                let id = *self.selection.iter().next().expect("one selected");
+                if self.board.get(id).is_some_and(|it| it.is_note()) {
+                    self.start_edit(id);
+                }
+            }
+            KeyCode::ArrowLeft | KeyCode::ArrowRight => {
+                if let Some((_, mid)) = self.selected_video() {
+                    let dir = if code == KeyCode::ArrowLeft { -1 } else { 1 };
+                    if shift {
+                        self.video_jump(mid, dir as f64);
+                    } else {
+                        self.video_step(mid, dir);
+                    }
+                }
+            }
+            KeyCode::Home => {
+                if let Some((_, mid)) = self.selected_video() {
+                    self.video_seek(mid, 0.0, true);
+                }
+            }
+            KeyCode::F1 => self.show_help = !self.show_help,
+            KeyCode::KeyF if !cmd => self.fit_view(),
+            KeyCode::Digit0 | KeyCode::Numpad0 if !cmd => {
+                self.motion.stop();
+                let center = self.camera.viewport * 0.5;
+                self.camera.set_zoom_at(center, 1.0);
+            }
+            KeyCode::BracketRight if !self.selection.is_empty() => {
+                self.board.checkpoint();
+                self.board.bring_to_front(&self.selection);
+            }
+            KeyCode::BracketLeft if !self.selection.is_empty() => {
+                self.board.checkpoint();
+                self.board.send_to_back(&self.selection);
+            }
+            KeyCode::Escape => {
+                if self.selection.is_empty() && self.grab.busy() {
+                    self.cancel_grabs();
+                }
+                self.selection.clear()
+            }
+            _ => {}
+        }
+        self.window.request_redraw();
+    }
+
+    fn delete_selection(&mut self) {
+        if self.selection.is_empty() {
+            return;
+        }
+        self.board.checkpoint();
+        self.board.remove(&self.selection);
+        self.selection.clear();
+    }
+
+    fn duplicate_selection(&mut self) {
+        if self.selection.is_empty() {
+            return;
+        }
+        self.board.checkpoint();
+        let offset = DVec2::splat(24.0 / self.camera.zoom);
+        let copies: Vec<_> =
+            self.board.items().iter().filter(|it| self.selection.contains(&it.id)).cloned().collect();
+        self.selection.clear();
+        for mut item in copies {
+            item.pos += offset;
+            let id = self.board.push_item(item);
+            self.selection.insert(id);
+        }
+    }
+
+    fn undo(&mut self) {
+        if self.board.undo() {
+            self.prune_selection();
+        }
+    }
+
+    fn redo(&mut self) {
+        if self.board.redo() {
+            self.prune_selection();
+        }
+    }
+
+    fn prune_selection(&mut self) {
+        let ids: Vec<ItemId> = self.selection.iter().copied().collect();
+        for id in ids {
+            if !self.board.contains_id(id) {
+                self.selection.remove(&id);
+            }
+        }
+    }
+}
+
+/// Smooth camera motion: wheel zoom eases to its target, and a thrown pan glides on.
+pub struct Motion {
+    /// (zoom to reach, screen point that stays put)
+    pub zoom_target: Option<(f64, DVec2)>,
+    /// Pan speed while dragging (screen px / s, smoothed) and when the last move was.
+    pan_vel: DVec2,
+    last_pan: Instant,
+    /// Gliding after a release (screen px / s, slowing down).
+    glide: Option<DVec2>,
+    last_tick: Instant,
+}
+
+/// How quickly wheel zoom catches up (seconds to get ~63 % of the way).
+const ZOOM_EASE: f64 = 0.07;
+/// How quickly a glide slows down (same idea).
+const GLIDE_EASE: f64 = 0.16;
+/// Slowest throw that glides (px / s), and when a glide stops.
+const GLIDE_MIN: f64 = 250.0;
+const GLIDE_STOP: f64 = 15.0;
+
+impl Motion {
+    pub fn new() -> Self {
+        let now = Instant::now();
+        Self { zoom_target: None, pan_vel: DVec2::ZERO, last_pan: now, glide: None, last_tick: now }
+    }
+
+    pub fn zoom_to(&mut self, zoom: f64, anchor: DVec2) {
+        if !self.active() {
+            self.last_tick = Instant::now(); // starting from rest: no big first step
+        }
+        self.zoom_target = Some((zoom, anchor));
+    }
+
+    pub fn stop(&mut self) {
+        self.zoom_target = None;
+        self.glide = None;
+    }
+
+    pub fn stop_glide(&mut self) {
+        self.glide = None;
+        self.pan_vel = DVec2::ZERO;
+        self.last_pan = Instant::now();
+    }
+
+    pub fn track_pan(&mut self, d: DVec2) {
+        let now = Instant::now();
+        let dt = (now - self.last_pan).as_secs_f64().max(0.001);
+        self.last_pan = now;
+        let v = d / dt;
+        // Smooth over the last few moves; a long pause means it's starting fresh.
+        self.pan_vel = if dt > 0.1 { v } else { self.pan_vel * 0.6 + v * 0.4 };
+    }
+
+    pub fn release_pan(&mut self) {
+        // Only if the mouse was still moving when let go.
+        let recent = self.last_pan.elapsed().as_secs_f64() < 0.06;
+        let v = self.pan_vel.clamp_length_max(6000.0);
+        if !self.active() {
+            self.last_tick = Instant::now();
+        }
+        self.glide = (recent && v.length() > GLIDE_MIN).then_some(v);
+        self.pan_vel = DVec2::ZERO;
+    }
+
+    pub fn active(&self) -> bool {
+        self.zoom_target.is_some() || self.glide.is_some()
+    }
+
+    /// Move the camera one step. Returns true while still moving.
+    pub fn tick(&mut self, camera: &mut crate::camera::Camera) -> bool {
+        let now = Instant::now();
+        let dt = (now - self.last_tick).as_secs_f64().min(0.05);
+        self.last_tick = now;
+        if let Some((target, anchor)) = self.zoom_target {
+            let k = 1.0 - (-dt / ZOOM_EASE).exp();
+            // Ease in log space so zooming in and out feel the same.
+            let z = (camera.zoom.ln() + (target.ln() - camera.zoom.ln()) * k).exp();
+            if (target / z - 1.0).abs() < 0.002 {
+                camera.set_zoom_at(anchor, target);
+                self.zoom_target = None;
+            } else {
+                camera.set_zoom_at(anchor, z);
+            }
+        }
+        if let Some(v) = self.glide {
+            camera.pan_screen(v * dt);
+            let v = v * (-dt / GLIDE_EASE).exp();
+            self.glide = (v.length() > GLIDE_STOP).then_some(v);
+        }
+        self.active()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::Camera;
+
+    #[test]
+    fn eased_zoom_reaches_target_and_keeps_anchor() {
+        let mut cam = Camera::new(DVec2::new(1000.0, 800.0));
+        let anchor = DVec2::new(200.0, 300.0);
+        let world = cam.screen_to_world(anchor);
+        let mut m = Motion::new();
+        m.zoom_to(4.0, anchor);
+        for _ in 0..200 {
+            m.last_tick -= Duration::from_millis(8); // pretend 8 ms passed
+            if !m.tick(&mut cam) {
+                break;
+            }
+        }
+        assert!(!m.active());
+        assert!((cam.zoom - 4.0).abs() < 1e-9);
+        assert!((cam.screen_to_world(anchor) - world).length() < 1e-6);
+    }
+
+    #[test]
+    fn glide_slows_down_and_stops() {
+        let mut cam = Camera::new(DVec2::new(1000.0, 800.0));
+        let mut m = Motion::new();
+        m.glide = Some(DVec2::new(2000.0, 0.0));
+        let mut steps = 0;
+        while m.active() && steps < 1000 {
+            m.last_tick -= Duration::from_millis(8);
+            m.tick(&mut cam);
+            steps += 1;
+        }
+        assert!(!m.active() && steps < 1000);
+        assert!(cam.center.x < -200.0); // moved against the throw (view follows the drag)
+    }
+}

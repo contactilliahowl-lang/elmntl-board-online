@@ -1,0 +1,532 @@
+//! Video playback: background prep (probe, poster, proxies) and live decode sessions
+//! with level-of-detail tiers.
+//!
+//! Tiers by on-screen height of the clip:
+//!   < 48 px       -> Poster (no decoding, last frame stays)
+//!   48..200 px    -> 180p proxy
+//!   200..420 px   -> 360p proxy
+//!   420..1300 px  -> original file decoded to max 1080p (hardware decode)
+//!   > 1300 px     -> original at full resolution (up to 4K)
+//! Full + Max together are capped at FULL_BUDGET clips (Max at MAX_BUDGET).
+//! > Switching down uses 0.75x thresholds (hysteresis) so clips don't flicker while zooming.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Instant;
+
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
+
+use crate::board::MediaId;
+use crate::ffmpeg::{self, VideoInfo};
+
+pub const FULL_BUDGET: usize = 6;
+pub const MAX_BUDGET: usize = 2;
+/// Clips without a proxy yet decode the big original (scaled down). Cap how many do
+/// that at once; the rest keep their poster for the few seconds until proxies exist.
+pub const NO_PROXY_BUDGET: usize = 12;
+pub const MAX_SPAWNS_PER_FRAME: usize = 8;
+const POSTER_MAX_H: u32 = 360;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Tier {
+    Poster = 0,
+    P180 = 1,
+    P360 = 2,
+    Full = 3,
+    Max = 4,
+}
+
+impl Tier {
+    const UP: [f64; 5] = [0.0, 48.0, 200.0, 420.0, 1300.0];
+
+    /// Pick a tier for an on-screen height (px), with hysteresis around `current`.
+    pub fn for_height(h: f64, current: Tier) -> Tier {
+        let raw = match h {
+            h if h > Self::UP[4] => Tier::Max,
+            h if h > Self::UP[3] => Tier::Full,
+            h if h > Self::UP[2] => Tier::P360,
+            h if h > Self::UP[1] => Tier::P180,
+            _ => Tier::Poster,
+        };
+        if raw < current && h > Self::UP[current as usize] * 0.75 { current } else { raw }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tier::Poster => "poster",
+            Tier::P180 => "180p",
+            Tier::P360 => "360p",
+            Tier::Full => "1080p",
+            Tier::Max => "max",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background jobs
+// ---------------------------------------------------------------------------
+
+pub enum VideoSource {
+    File(PathBuf),
+    /// Bytes inside an .elmb file; extracted once to the cache (by hash) for playback.
+    Range { path: PathBuf, offset: u64, len: u64, hash_hex: String, ext: String },
+}
+
+pub enum JobResult {
+    Prepared { id: MediaId, play_path: PathBuf, info: VideoInfo, poster: (u32, u32, Vec<u8>) },
+    Proxies { id: MediaId, hash: [u8; 32], paths: Option<[PathBuf; 2]> },
+    Failed { id: MediaId, error: String },
+    TestClips { paths: Vec<PathBuf> },
+}
+
+enum PrepJob {
+    Prepare { id: MediaId, source: VideoSource },
+    TestClips { count: usize, w: u32, h: u32 },
+}
+
+struct ProxyJob {
+    id: MediaId,
+    path: PathBuf,
+    hash: Option<[u8; 32]>,
+}
+
+pub struct VideoJobs {
+    prep_tx: Sender<PrepJob>,
+    proxy_tx: Sender<ProxyJob>,
+    result_rx: Receiver<JobResult>,
+    pub preparing: usize,
+    pub proxies_pending: usize,
+}
+
+impl VideoJobs {
+    pub fn new() -> Self {
+        let (prep_tx, prep_rx) = unbounded::<PrepJob>();
+        let (proxy_tx, proxy_rx) = unbounded::<ProxyJob>();
+        let (result_tx, result_rx) = unbounded::<JobResult>();
+
+        // Prep is quick (probe + one frame): 3 workers. Proxy encoding is heavy and
+        // multi-threaded inside ffmpeg already: 2 workers.
+        for i in 0..3 {
+            let (rx, tx) = (prep_rx.clone(), result_tx.clone());
+            thread::Builder::new()
+                .name(format!("video-prep-{i}"))
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        let res = match job {
+                            PrepJob::Prepare { id, source } => prepare(id, source),
+                            PrepJob::TestClips { count, w, h } => make_test_clips(count, w, h),
+                        };
+                        if tx.send(res).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .expect("spawn video-prep");
+        }
+        for i in 0..2 {
+            let (rx, tx) = (proxy_rx.clone(), result_tx.clone());
+            thread::Builder::new()
+                .name(format!("video-proxy-{i}"))
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        if tx.send(build_proxies(job)).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .expect("spawn video-proxy");
+        }
+        Self { prep_tx, proxy_tx, result_rx, preparing: 0, proxies_pending: 0 }
+    }
+
+    pub fn prepare(&mut self, id: MediaId, source: VideoSource) {
+        self.preparing += 1;
+        let _ = self.prep_tx.send(PrepJob::Prepare { id, source });
+    }
+
+    pub fn request_proxies(&mut self, id: MediaId, path: PathBuf, hash: Option<[u8; 32]>) {
+        self.proxies_pending += 1;
+        let _ = self.proxy_tx.send(ProxyJob { id, path, hash });
+    }
+
+    pub fn generate_test_clips(&mut self, count: usize, w: u32, h: u32) {
+        self.preparing += 1;
+        let _ = self.prep_tx.send(PrepJob::TestClips { count, w, h });
+    }
+
+    pub fn try_recv(&mut self) -> Option<JobResult> {
+        let r = self.result_rx.try_recv().ok()?;
+        match &r {
+            JobResult::Prepared { .. } | JobResult::TestClips { .. } => self.preparing = self.preparing.saturating_sub(1),
+            JobResult::Proxies { .. } => self.proxies_pending = self.proxies_pending.saturating_sub(1),
+            JobResult::Failed { .. } => self.preparing = self.preparing.saturating_sub(1),
+        }
+        Some(r)
+    }
+}
+
+fn prepare(id: MediaId, source: VideoSource) -> JobResult {
+    let fail = |error: String| JobResult::Failed { id, error };
+    let ff = match ffmpeg::wait_ready() {
+        Ok(p) => p,
+        Err(e) => return fail(format!("ffmpeg not available: {e}")),
+    };
+    let play_path = match source {
+        VideoSource::File(p) => p,
+        VideoSource::Range { path, offset, len, hash_hex, ext } => match extract_range(&path, offset, len, &hash_hex, &ext) {
+            Ok(p) => p,
+            Err(e) => return fail(e),
+        },
+    };
+    let info = match ffmpeg::probe(&ff, &play_path) {
+        Ok(i) => i,
+        Err(e) => return fail(e),
+    };
+    let (w, h) = ffmpeg::fit_even(&info, POSTER_MAX_H);
+    let at = (info.duration * 0.1).min(1.0);
+    match ffmpeg::extract_frame(&ff, &play_path, at, w, h) {
+        Ok(rgba) => JobResult::Prepared { id, play_path, info, poster: (w, h, rgba) },
+        Err(e) => fail(e),
+    }
+}
+
+fn extract_range(path: &Path, offset: u64, len: u64, hash_hex: &str, ext: &str) -> Result<PathBuf, String> {
+    use std::io::{Seek, SeekFrom};
+    let dir = ffmpeg::cache_dir().join("media");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let out = dir.join(format!("{hash_hex}.{ext}"));
+    if out.metadata().is_ok_and(|m| m.len() == len) {
+        return Ok(out);
+    }
+    let tmp = out.with_extension("part");
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    let mut w = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    std::io::copy(&mut f.take(len), &mut w).map_err(|e| e.to_string())?;
+    drop(w);
+    std::fs::rename(&tmp, &out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+pub fn hash_file(path: &Path) -> Result<[u8; 32], String> {
+    let mut hasher = blake3::Hasher::new();
+    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    hasher.update_reader(f).map_err(|e| e.to_string())?;
+    Ok(*hasher.finalize().as_bytes())
+}
+
+fn build_proxies(job: ProxyJob) -> JobResult {
+    let ProxyJob { id, path, hash } = job;
+    let hash = match hash.map(Ok).unwrap_or_else(|| hash_file(&path)) {
+        Ok(h) => h,
+        Err(error) => return JobResult::Failed { id, error },
+    };
+    let Ok(ff) = ffmpeg::wait_ready() else { return JobResult::Proxies { id, hash, paths: None } };
+    let paths = ffmpeg::proxy_paths(&blake3::Hash::from(hash).to_hex());
+    if paths.iter().all(|p| p.exists()) {
+        return JobResult::Proxies { id, hash, paths: Some(paths) };
+    }
+    match ffmpeg::make_proxies(&ff, &path, &paths) {
+        Ok(()) => JobResult::Proxies { id, hash, paths: Some(paths) },
+        Err(e) => {
+            log::warn!("proxy encode failed for {}: {e}", path.display());
+            JobResult::Proxies { id, hash, paths: None }
+        }
+    }
+}
+
+fn make_test_clips(count: usize, w: u32, h: u32) -> JobResult {
+    let Ok(ff) = ffmpeg::wait_ready() else { return JobResult::TestClips { paths: vec![] } };
+    let dir = ffmpeg::cache_dir().join("stress-clips");
+    let _ = std::fs::create_dir_all(&dir);
+    let paths: Vec<PathBuf> = (0..count).map(|i| dir.join(format!("clip_{w}x{h}_{i:02}.mp4"))).collect();
+    // Encode missing clips in parallel (they're cached for next time).
+    let todo: Vec<(usize, PathBuf)> = paths.iter().cloned().enumerate().filter(|(_, p)| !p.exists()).collect();
+    let workers = thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
+    let chunks: Vec<Vec<(usize, PathBuf)>> =
+        (0..workers).map(|k| todo.iter().filter(|(i, _)| i % workers == k).cloned().collect()).collect();
+    thread::scope(|s| {
+        for chunk in &chunks {
+            let ff = &ff;
+            s.spawn(move || {
+                for (i, p) in chunk {
+                    let tmp = p.with_extension("tmp.mp4");
+                    if ffmpeg::generate_test_clip(ff, &tmp, *i, w, h, 8).is_ok() {
+                        let _ = std::fs::rename(&tmp, p);
+                    }
+                }
+            });
+        }
+    });
+    JobResult::TestClips { paths: paths.into_iter().filter(|p| p.exists()).collect() }
+}
+
+// ---------------------------------------------------------------------------
+// Live decode sessions
+// ---------------------------------------------------------------------------
+
+pub struct Frame {
+    pub index: u64,
+    pub data: Vec<u8>,
+}
+
+/// One running ffmpeg process streaming frames for one clip at one tier.
+///
+/// The process is started *and* stopped on its own thread: launching/killing
+/// processes takes milliseconds on Windows, and doing dozens of those on the UI
+/// thread (zooming out stops many clips at once) caused visible hitches.
+pub struct DecodeSession {
+    rx: Receiver<Frame>,
+    pending: Option<Frame>,
+    first_frame_at: Option<Instant>,
+    /// Frames per second of wall time (fps x speed).
+    pace: f64,
+    pub width: u32,
+    pub height: u32,
+    pub tier: Tier,
+    /// File being decoded (lets us switch to a proxy as soon as it's ready).
+    pub path: PathBuf,
+    pub dead: bool,
+}
+
+impl DecodeSession {
+    /// Never blocks. If ffmpeg fails to start, the session reports `dead` on the next poll.
+    /// `hw`: use GPU decoding (for big sources: originals, not the tiny proxies).
+    #[allow(clippy::too_many_arguments)]
+    /// `speed`: playback speed (frames are paced at `fps * speed`).
+    pub fn spawn(ff: &Path, path: &Path, start: f64, w: u32, h: u32, fps: f64, speed: f64, tier: Tier, hw: bool) -> Self {
+        // Capacity 2: ffmpeg blocks when we're not consuming, so it never races ahead.
+        let (tx, rx) = bounded::<Frame>(2);
+        let (ff_owned, path_owned) = (ff.to_path_buf(), path.to_path_buf());
+        let frame_len = (w * h * 4) as usize;
+        let spawned = thread::Builder::new().name("decoder".into()).spawn(move || {
+            let mut child = match ffmpeg::spawn_decoder(&ff_owned, &path_owned, start, w, h, fps, hw) {
+                Ok(c) => c,
+                Err(e) => {
+                    log::warn!("decoder spawn failed: {e}");
+                    return; // dropping tx marks the session dead
+                }
+            };
+            if let Some(mut stdout) = child.stdout.take() {
+                let mut index = 0u64;
+                loop {
+                    let mut data = vec![0u8; frame_len];
+                    if stdout.read_exact(&mut data).is_err() {
+                        break;
+                    }
+                    // Fails as soon as the session is dropped -> stop.
+                    if tx.send(Frame { index, data }).is_err() {
+                        break;
+                    }
+                    index += 1;
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        if let Err(e) = spawned {
+            log::warn!("couldn't start decoder thread: {e}");
+        }
+        Self {
+            rx,
+            pending: None,
+            first_frame_at: None,
+            pace: fps * speed.max(0.01),
+            width: w,
+            height: h,
+            tier,
+            path: path.to_path_buf(),
+            dead: false,
+        }
+    }
+
+    /// The newest frame that is due now (older due frames are skipped).
+    pub fn poll(&mut self, now: Instant) -> Option<Frame> {
+        let mut latest = None;
+        loop {
+            let frame = match self.pending.take() {
+                Some(f) => f,
+                None => match self.rx.try_recv() {
+                    Ok(f) => f,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.dead = true;
+                        break;
+                    }
+                },
+            };
+            let start = *self.first_frame_at.get_or_insert(now);
+            let due = start + std::time::Duration::from_secs_f64(frame.index as f64 / self.pace);
+            if due <= now {
+                latest = Some(frame);
+            } else {
+                self.pending = Some(frame);
+                break;
+            }
+        }
+        latest
+    }
+}
+
+/// A single frame grabbed at an exact time (scrubbing / frame stepping while paused).
+pub struct SeekResult {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+pub fn spawn_seek(ff: &Path, path: &Path, t: f64, w: u32, h: u32) -> Receiver<Option<SeekResult>> {
+    let (tx, rx) = bounded(1);
+    let (ff, path) = (ff.to_path_buf(), path.to_path_buf());
+    let _ = thread::Builder::new().name("seek".into()).spawn(move || {
+        let r = ffmpeg::extract_frame_exact(&ff, &path, t, w, h).ok().map(|data| SeekResult { width: w, height: h, data });
+        let _ = tx.send(r);
+    });
+    rx
+}
+
+/// Per-video playback state.
+pub struct VideoState {
+    pub info: Option<VideoInfo>,
+    pub play_path: Option<PathBuf>,
+    pub proxies: Option<[PathBuf; 2]>,
+    pub proxies_requested: bool,
+    /// Playback clock origin: media time = (now - epoch) mod duration.
+    pub epoch: Instant,
+    pub paused: bool,
+    pub paused_at: f64,
+    pub session: Option<DecodeSession>,
+    /// A session for a new tier that's warming up; swapped in at its first frame.
+    pub next: Option<DecodeSession>,
+    pub tier: Tier,
+    /// After a decoder dies, wait before respawning (avoids a spawn loop on a broken file).
+    pub retry_at: Option<Instant>,
+    /// Paused at a new time: show that exact frame.
+    pub want_seek: bool,
+    pub seek_rx: Option<Receiver<Option<SeekResult>>>,
+    /// Playback speed (1 = normal; 0.1 / 0.25 / 0.5 for slow motion).
+    pub speed: f64,
+}
+
+impl VideoState {
+    pub fn new() -> Self {
+        Self {
+            info: None,
+            play_path: None,
+            proxies: None,
+            proxies_requested: false,
+            epoch: Instant::now(),
+            paused: false,
+            paused_at: 0.0,
+            session: None,
+            next: None,
+            tier: Tier::Poster,
+            retry_at: None,
+            want_seek: false,
+            seek_rx: None,
+            speed: 1.0,
+        }
+    }
+
+    pub fn media_time(&self, now: Instant) -> f64 {
+        let dur = self.info.map_or(1.0, |i| i.duration).max(0.04);
+        if self.paused { self.paused_at } else { ((now - self.epoch).as_secs_f64() * self.speed) % dur }
+    }
+
+    pub fn set_paused(&mut self, paused: bool, now: Instant) {
+        if paused == self.paused {
+            return;
+        }
+        if paused {
+            self.paused_at = self.media_time(now);
+        } else {
+            self.epoch = now - std::time::Duration::from_secs_f64(self.paused_at / self.speed);
+        }
+        self.paused = paused;
+    }
+
+    /// Change speed without jumping: the clip continues from the same moment.
+    pub fn set_speed(&mut self, speed: f64, now: Instant) {
+        let speed = speed.clamp(0.05, 4.0);
+        if (speed - self.speed).abs() < 1e-9 {
+            return;
+        }
+        let t = self.media_time(now);
+        self.speed = speed;
+        if !self.paused {
+            self.epoch = now - std::time::Duration::from_secs_f64(t / speed);
+            self.stop(); // decoders pace frames for one speed; restart them (last frame stays)
+        }
+    }
+
+    pub fn fps(&self) -> f64 {
+        self.info.map_or(30.0, |i| i.fps)
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.info.map_or(0.0, |i| i.duration)
+    }
+
+    pub fn frame_count(&self) -> i64 {
+        ((self.duration() * self.fps()).round() as i64).max(1)
+    }
+
+    /// Frame number at a time (frames start at 0).
+    pub fn frame_at(&self, t: f64) -> i64 {
+        ((t * self.fps()).round() as i64).clamp(0, self.frame_count() - 1)
+    }
+
+    /// Pause and show the frame at `t` (seconds).
+    pub fn seek_to(&mut self, t: f64, now: Instant) {
+        self.set_paused(true, now);
+        let last = (self.frame_count() - 1) as f64 / self.fps();
+        self.paused_at = t.clamp(0.0, last.max(0.0));
+        self.want_seek = true;
+    }
+
+    /// Pause and move by whole frames.
+    pub fn step_frames(&mut self, delta: i64, now: Instant) {
+        let current = self.frame_at(self.media_time(now));
+        let n = (current + delta).clamp(0, self.frame_count() - 1);
+        self.seek_to(n as f64 / self.fps(), now);
+    }
+
+    /// Source + size for grabbing a paused frame at good-enough quality.
+    pub fn seek_source(&self, on_screen_h: f64) -> Option<(PathBuf, u32, u32)> {
+        let tier = if on_screen_h > 420.0 { Tier::Full } else { Tier::P360 };
+        self.source_for(tier)
+    }
+
+    pub fn stop(&mut self) {
+        self.session = None;
+        self.next = None;
+    }
+
+    /// Does playing `tier` right now mean decoding the original (no proxy yet)?
+    pub fn needs_original(&self, tier: Tier) -> bool {
+        tier >= Tier::Full || (tier != Tier::Poster && self.proxies.is_none())
+    }
+
+    /// Source file and output size for a tier.
+    pub fn source_for(&self, tier: Tier) -> Option<(PathBuf, u32, u32)> {
+        let info = self.info?;
+        let play = self.play_path.clone()?;
+        let (path, max_h) = match (tier, &self.proxies) {
+            (Tier::P180, Some(p)) => (p[0].clone(), ffmpeg::PROXY_HEIGHTS[0]),
+            (Tier::P360, Some(p)) => (p[1].clone(), ffmpeg::PROXY_HEIGHTS[1]),
+            // No proxy yet: decode the original but output small frames.
+            (Tier::P180, None) => (play, ffmpeg::PROXY_HEIGHTS[0]),
+            (Tier::P360, None) => (play, ffmpeg::PROXY_HEIGHTS[1]),
+            (Tier::Full, _) => (play, 1080),
+            (Tier::Max, _) => (play, 2160),
+            (Tier::Poster, _) => return None,
+        };
+        let (w, h) = ffmpeg::fit_even(&info, max_h);
+        Some((path, w, h))
+    }
+
+    pub fn active_tier(&self) -> Option<Tier> {
+        self.session.as_ref().map(|s| s.tier)
+    }
+}
