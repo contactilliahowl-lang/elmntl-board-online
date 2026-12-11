@@ -163,7 +163,8 @@ Copy-Item (Join-Path $root "assets\icon.ico") (Join-Path $stage "icon.ico")
 @"
 ELMNTL Board
 ============
-Double-click "ELMNTL Board Online.exe". No install needed - this folder can live anywhere.
+Easiest: run ELMNTL-Board-Online-Setup.exe instead (installs it, Start menu + Settings > Apps).
+This folder also works as is: double-click "ELMNTL Board Online.exe" (it can live anywhere).
 
 - Drop images, GIFs and videos onto the board, or paste with Ctrl+V.
 - Save with Ctrl+S, send the .elmb file. Open boards with Ctrl+O or by dropping them in.
@@ -178,6 +179,23 @@ $zipOut = Join-Path $root "dist\ELMNTL-Board-Online-win64.zip"
 if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
 Compress-Archive -Path $stage -DestinationPath $zipOut
 
+# Installer: the setup program with the zip appended ([zip][length u64 LE]["ELMSETUP"]).
+$setupExe = Join-Path $root "target\release\elmntl-online-setup.exe"
+if (-not (Test-Path $setupExe)) { throw "Build finished but $setupExe is missing" }
+$setupOut = Join-Path $root "dist\ELMNTL-Board-Online-Setup.exe"
+Copy-Item $setupExe $setupOut -Force
+$zipBytes = [IO.File]::ReadAllBytes($zipOut)
+$fs = [IO.File]::Open($setupOut, [IO.FileMode]::Append)
+try {
+    $fs.Write($zipBytes, 0, $zipBytes.Length)
+    $len = [BitConverter]::GetBytes([UInt64]$zipBytes.Length)
+    $fs.Write($len, 0, 8)
+    $magic = [Text.Encoding]::ASCII.GetBytes("ELMSETUP")
+    $fs.Write($magic, 0, 8)
+} finally {
+    $fs.Dispose()
+}
+
 # --- 5. Keep the dev build runnable --------------------------------------
 # The shortcuts run target\release\elmntl-board.exe, which finds ffmpeg next to itself.
 $devFfmpeg = Join-Path $root "target\release\ffmpeg\ffmpeg.exe"
@@ -187,5 +205,6 @@ if (-not (Test-Path $devFfmpeg)) {
 }
 
 Step "Done!"
-Write-Host "For your mates: $zipOut  (unzip, double-click 'ELMNTL Board Online.exe')"
-if (-not $NoOpen) { Start-Process explorer.exe -ArgumentList "/select,`"$zipOut`"" }
+Write-Host "For your mates: $setupOut  (installs it, shows in Settings > Apps)"
+Write-Host "Portable zip (also used by in-app updates): $zipOut"
+if (-not $NoOpen) { Start-Process explorer.exe -ArgumentList "/select,`"$setupOut`"" }

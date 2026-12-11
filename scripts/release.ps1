@@ -32,6 +32,8 @@ Write-Host "Version set to $Version"
 if ($LASTEXITCODE -ne 0) { throw "Build failed" }
 $zip = Join-Path $root "dist\ELMNTL-Board-Online-win64.zip"
 if (-not (Test-Path $zip)) { throw "No zip was made" }
+$setup = Join-Path $root "dist\ELMNTL-Board-Online-Setup.exe"
+if (-not (Test-Path $setup)) { throw "No setup was made" }
 
 # 3. Commit + tag + push.
 git add -A
@@ -43,6 +45,6 @@ if ($LASTEXITCODE -ne 0) { throw "git push failed" }
 
 # 4. Release.
 if (-not $Notes) { $Notes = "ELMNTL Board Online $Version" }
-gh release create "v$Version" $zip --repo $repo --title "ELMNTL Board Online $Version" --notes $Notes
+gh release create "v$Version" $setup $zip --repo $repo --title "ELMNTL Board Online $Version" --notes $Notes
 if ($LASTEXITCODE -ne 0) { throw "Creating the release failed" }
-Write-Host "Released v$Version. Open apps will offer the update (within 6 hours, or on next start)." -ForegroundColor Green
+Write-Host "Released v$Version. Open apps will show the update popup within 10 minutes." -ForegroundColor Green

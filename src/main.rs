@@ -33,6 +33,7 @@ mod theme;
 mod render;
 mod tools;
 mod ui;
+mod install;
 mod update;
 mod video;
 
@@ -42,6 +43,14 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::WindowId;
 
 fn main() {
+    // Settings > Apps > Uninstall.
+    if std::env::args().any(|a| a == "--uninstall") {
+        install::run_uninstall();
+        return;
+    }
+    if install::running_installed() {
+        std::thread::spawn(|| install::set_version(env!("CARGO_PKG_VERSION")));
+    }
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("warn,elmntl_board_online=info"),
     )

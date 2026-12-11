@@ -53,6 +53,22 @@ online names. Everything below that says ELMNTL Board applies to both.
   (exe under `target\`) unless `ELMNTL_UPDATE_TEST=1`. Publish: `scripts\release.ps1
   -Version X.Y.Z -Notes "..."` (bumps Cargo.toml, build-portable -NoOpen, commit+tag+push,
   `gh release create`). Teammates install the zip once; updates come through the app.
+- **Update popup**: checks every 10 min (`CHECK_EVERY`); a found version opens a modal
+  "Update to Vx" (Update now / Later = ask again in 1 h, `ui::draw_update_popup`), progress
+  bar while downloading, then restart. `ELMNTL_FAKE_VERSION=0.4.0` makes a copy think it's
+  older (test the popup; use a copy outside target\ with `ELMNTL_UPDATE_TEST=1` if needed).
+- **Installer**: `src/bin/setup.rs` (bin `elmntl-online-setup`) + `src/install.rs`.
+  build-portable appends the zip to the setup exe ([zip][u64 len]["ELMSETUP"]) ->
+  `dist\ELMNTL-Board-Online-Setup.exe` (uploaded with the zip by release.ps1). Installs per
+  user into `%LOCALAPPDATA%\Programs\ELMNTL Board Online` (no admin), Start menu + Desktop
+  shortcuts, HKCU Uninstall key `ELMNTLBoardOnline` (Settings > Apps); uninstall runs
+  `exe --uninstall` (keeps boards). The app updates DisplayVersion on launch when installed.
+  `ELMNTL_SETUP_TEST_DIR=<dir>` = unpack only (for checks: this session's %LOCALAPPDATA%/HKCU
+  are virtualized, so real installs must be tested by Illia).
+- Online links hold several addresses (`ip:port,ip:port`), tried in parallel; heartbeat
+  `Ping` every 4 s, 20 s silence = gone (protocol VERSION 2); dropped sessions reconnect by
+  themselves (`Online::auto`), Disconnect stops that; a host that quits while sharing
+  shares again on next launch (`sharing.json`); joining asks to save a copy (`save_prompt`).
 - Windows Firewall asks once when hosting starts (Allow on private networks). Remote
   teammates need the same network or Tailscale.
 

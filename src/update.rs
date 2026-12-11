@@ -19,7 +19,11 @@ use crossbeam_channel::Receiver;
 pub const REPO: &str = "contactilliahowl-lang/elmntl-board-online";
 pub const ASSET: &str = "ELMNTL-Board-Online-win64.zip";
 const EXE_NAME: &str = "ELMNTL Board Online.exe";
-const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// Often enough that a release reaches everyone within minutes (GitHub allows 60 checks an
+/// hour per internet address without a token: 6 apps in one office use 36).
+const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
+/// "Later" on the update popup: ask again after this long.
+const ASK_AGAIN: Duration = Duration::from_secs(3600);
 const FIRST_CHECK: Duration = Duration::from_secs(4);
 
 /// Set when the app should start its new version once it has closed (main.rs).
@@ -46,6 +50,10 @@ pub struct Updater {
     pub state: State,
     rx: Option<Receiver<Done>>,
     next_check: Option<Instant>,
+    /// The "Update now" popup is showing.
+    pub popup: bool,
+    /// When "Later" was clicked.
+    later_at: Option<Instant>,
 }
 
 pub fn enabled() -> bool {
@@ -67,7 +75,7 @@ impl Updater {
             let _ = std::fs::remove_file(old_path(&exe));
         }
         let _ = std::fs::remove_dir_all(work_dir());
-        Updater { state: State::Idle, rx: None, next_check: enabled().then(|| Instant::now() + FIRST_CHECK) }
+        Updater { state: State::Idle, rx: None, next_check: enabled().then(|| Instant::now() + FIRST_CHECK), popup: false, later_at: None }
     }
 
     /// Call every frame. Returns a message for the user when something happened.
@@ -90,7 +98,11 @@ impl Updater {
             Done::Checked(Ok(Some((version, url, size)))) => {
                 let new = !matches!(&self.state, State::Available { version: v, .. } if *v == version);
                 self.state = State::Available { version: version.clone(), url, size };
-                new.then(|| format!("Update V{version} is available - click \"Update\" (bottom right)"))
+                if new || self.later_at.is_some_and(|t| t.elapsed() >= ASK_AGAIN) {
+                    self.popup = true;
+                    self.later_at = None;
+                }
+                new.then(|| format!("Update V{version} is available"))
             }
             Done::Checked(Ok(None)) => None,
             Done::Checked(Err(e)) => {
@@ -108,6 +120,12 @@ impl Updater {
                 Some(format!("Update failed: {e}"))
             }
         }
+    }
+
+    /// Popup's "Later": the pill stays; the popup comes back in an hour.
+    pub fn later(&mut self) {
+        self.popup = false;
+        self.later_at = Some(Instant::now());
     }
 
     /// "Update" clicked: download + install in the background.
@@ -172,7 +190,7 @@ fn check() -> Result<Option<(String, String, u64)>, String> {
     let body = run(c)?;
     let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     let tag = v["tag_name"].as_str().ok_or("no releases yet")?;
-    let (Some(latest), Some(mine)) = (parse_version(tag), parse_version(env!("CARGO_PKG_VERSION"))) else {
+    let (Some(latest), Some(mine)) = (parse_version(tag), parse_version(&current_version())) else {
         return Err(format!("odd version {tag}"));
     };
     if latest <= mine {
@@ -274,4 +292,10 @@ mod tests {
         assert!(parse_version("v0.10.0") > parse_version("0.9.9"));
         assert_eq!(parse_version("beta"), None);
     }
+}
+
+/// This app's version. ELMNTL_FAKE_VERSION=0.1.0 pretends to be older (to see the update
+/// popup in a test copy).
+fn current_version() -> String {
+    std::env::var("ELMNTL_FAKE_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string())
 }
