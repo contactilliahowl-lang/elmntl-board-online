@@ -464,7 +464,7 @@ impl App {
 
     /// A popup (crop editor, join dialog) has the input: the board gets no clicks/keys.
     fn modal_open(&self) -> bool {
-        self.crop.is_some() || self.join.is_some() || self.save_prompt.is_some()
+        self.crop.is_some() || self.join.is_some() || self.save_prompt.is_some() || self.updater.popup
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {

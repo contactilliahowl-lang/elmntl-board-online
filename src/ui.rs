@@ -120,6 +120,7 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     draw_online_bar(app, &ctx, &mut actions);
     draw_join(app, &ctx, &mut actions);
     draw_save_prompt(app, &ctx, &mut actions);
+    draw_update_popup(app, &ctx, &mut actions);
     draw_note_editor(app, &ctx, ppp, &mut actions);
 
     if app.show_help {
@@ -1688,6 +1689,69 @@ fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
         });
         ui.painter().set(bg, glass(ctx, &tex, frame.response.rect, 12.0, theme::FILE_PANEL));
     });
+}
+
+/// A new version is out: one button updates and reopens the app (Save questions first).
+fn draw_update_popup(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
+    use crate::update::State;
+    if !app.updater.popup {
+        return;
+    }
+    let version = match &app.updater.state {
+        State::Available { version, .. } => Some(version.clone()),
+        State::Downloading { .. } | State::Installed => None,
+        State::Idle => {
+            app.updater.popup = false; // failed and nothing to offer
+            return;
+        }
+    };
+    let progress = app.updater.progress();
+    let installed = matches!(app.updater.state, State::Installed);
+    let frame = egui::Frame::NONE
+        .fill(Color32::from_rgb(0x12, 0x13, 0x16))
+        .stroke(Stroke::new(1.0, theme::ZOOM_BORDER))
+        .corner_radius(20.0)
+        .inner_margin(egui::Margin::same(24));
+    let mut later = false;
+    let modal = egui::Modal::new(egui::Id::unique("update-popup")).backdrop_color(Color32::from_black_alpha(150)).frame(frame);
+    modal.show(ctx, |ui| {
+        ui.set_width(400.0);
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        let title = match &version {
+            Some(v) => format!("Update to V{v}"),
+            None if installed => "Restarting…".to_string(),
+            None => "Updating…".to_string(),
+        };
+        ui.label(egui::RichText::new(title).font(theme::rubik(18.0)).color(theme::WHITE));
+        ui.add_space(2.0);
+        if version.is_some() {
+            ui.label(
+                egui::RichText::new("A new version of ELMNTL Board Online is ready. It updates in a few seconds and reopens with your boards (you'll be asked to save unsaved ones first).")
+                    .font(theme::rubik(14.0))
+                    .color(theme::GREY),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if bar_button(ui, "Update now", true).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    actions.update = true;
+                }
+                if bar_button(ui, "Later", false).on_hover_text("Asks again in an hour (or click the pill bottom right)").clicked() {
+                    later = true;
+                }
+            });
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            let p = if installed { 1.0 } else { progress.unwrap_or(0.0) };
+            let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), egui::Sense::hover());
+            ui.painter().rect_filled(r, 3.0, theme::DARK_GREY);
+            ui.painter().rect_filled(egui::Rect::from_min_size(r.min, Vec2::new(r.width() * p, r.height())), 3.0, theme::LILAC);
+            let text = if installed { "Reopening the app…".to_string() } else { format!("Downloading {:.0}%", p * 100.0) };
+            ui.label(egui::RichText::new(text).font(theme::rubik(13.0)).color(theme::GREY));
+        }
+    });
+    if later {
+        app.updater.later();
+    }
 }
 
 /// Right after joining a board: save a copy on this PC now, or later (File > Save a copy).
