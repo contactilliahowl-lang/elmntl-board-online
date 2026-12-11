@@ -2,7 +2,7 @@
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.4.1 -Notes "What changed"
 #
-# 1. Sets the version in Cargo.toml.  2. Builds the portable zip (with the update token).
+# 1. Sets the version in Cargo.toml.  2. Builds the portable zip.
 # 3. Commits, tags vX.Y.Z and pushes to GitHub.  4. Creates the GitHub release with the zip.
 # Apps that are open check every 6 hours (and on start) and show "Update to VX.Y.Z".
 
@@ -13,9 +13,6 @@ Set-Location $root
 $repo = "contactilliahowl-lang/elmntl-board-online"
 
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Version must look like 0.4.1" }
-if (-not (Test-Path (Join-Path $root "secrets\update-token.txt"))) {
-    throw "No update token yet - run scripts\set-update-token.ps1 first (otherwise this build couldn't update itself later)."
-}
 gh release view "v$Version" --repo $repo 2>$null | Out-Null
 if ($LASTEXITCODE -eq 0) { throw "v$Version is already released - pick a higher version." }
 

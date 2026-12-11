@@ -44,6 +44,15 @@ online names. Everything below that says ELMNTL Board applies to both.
   write invite), `ELMNTL_JOIN=<invite|file>`. Run two exes with these + `RUST_LOG` and
   stderr redirected; capture both windows with PrintWindow. ELMNTL_HOST also copies the
   invite to the clipboard.
+- **App updates (GitHub)**: public repo `contactilliahowl-lang/elmntl-board-online` (Illia
+  chose public on 2026-12-11, Guaruja font included, his call). `src/update.rs`: checks
+  `releases/latest` a few s after start + every 6 h (curl, no token), "Update to Vx" lilac
+  pill left of the version (bottom right) -> downloads `ELMNTL-Board-Online-win64.zip`,
+  unpacks (tar), renames the running exe to `.old`, copies the new one in, restarts via the
+  normal quit flow (`update::RESTART`, main.rs `restart_if_asked`). Off in dev builds
+  (exe under `target\`) unless `ELMNTL_UPDATE_TEST=1`. Publish: `scripts\release.ps1
+  -Version X.Y.Z -Notes "..."` (bumps Cargo.toml, build-portable -NoOpen, commit+tag+push,
+  `gh release create`). Teammates install the zip once; updates come through the app.
 - Windows Firewall asks once when hosting starts (Allow on private networks). Remote
   teammates need the same network or Tailscale.
 
@@ -208,7 +217,7 @@ serde_json. **ffmpeg is used as an external executable, not linked.**
   nearest free spot around the view centre (`free_spot`: square rings, R-tree queries,
   24 px gap); dropped/pasted files still land on the cursor as before. Fonts are embedded from
   `assets/fonts/` (copied from his installed fonts; Guaruja Neue is the studio's licensed
-  font — fine for the team's builds, don't publish it). Guaruja text gets a small
+  font; the online repo is public with it by Illia's decision). Guaruja text gets a small
   downward nudge (`GUARUJA_NUDGE`) to centre its capitals like Figma's cap-height trim.
 - **Tabs (several boards open):** the showing tab's state lives directly in `App`
   (`board`, `camera`, `selection`, `tool`, `current_file`, `untitled`, `saved_revision`,
