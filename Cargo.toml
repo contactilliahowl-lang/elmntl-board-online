@@ -1,6 +1,6 @@
 [package]
 name = "elmntl-board-online"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 description = "Infinite moodboard with lots of media playing at once"
 authors = ["ELMNTL WORKS"]

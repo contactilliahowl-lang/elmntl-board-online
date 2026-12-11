@@ -13,8 +13,11 @@ Set-Location $root
 $repo = "contactilliahowl-lang/elmntl-board-online"
 
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Version must look like 0.4.1" }
-gh release view "v$Version" --repo $repo 2>$null | Out-Null
-if ($LASTEXITCODE -eq 0) { throw "v$Version is already released - pick a higher version." }
+# (git and gh print progress on stderr: don't let PowerShell 5 treat that as an error)
+$ErrorActionPreference = "Continue"
+$tags = gh release list --repo $repo --json tagName --jq ".[].tagName"
+if ($LASTEXITCODE -ne 0) { throw "Can't reach GitHub with gh (run 'gh auth login')" }
+if ($tags -contains "v$Version") { throw "v$Version is already released - pick a higher version." }
 
 # 1. Version.
 $toml = Join-Path $root "Cargo.toml"
@@ -33,6 +36,7 @@ if (-not (Test-Path $zip)) { throw "No zip was made" }
 # 3. Commit + tag + push.
 git add -A
 git commit -m "Release v$Version" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "git commit failed" }
 git tag "v$Version"
 git push origin HEAD --follow-tags
 if ($LASTEXITCODE -ne 0) { throw "git push failed" }
