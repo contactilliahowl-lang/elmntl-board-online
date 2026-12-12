@@ -915,6 +915,9 @@ impl App {
         if a.update {
             self.updater.start_install();
         }
+        if let Some(id) = a.go_to_peer {
+            self.go_to_peer(id);
+        }
         if let Some(link) = a.copy_link {
             self.copy_link(link);
         }

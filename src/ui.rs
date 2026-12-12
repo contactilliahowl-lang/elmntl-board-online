@@ -64,6 +64,8 @@ pub struct UiActions {
     pub push_online: bool,
     pub save_local_copy: bool,
     pub copy_link: Option<String>,
+    /// A teammate's picture in the online bar was clicked.
+    pub go_to_peer: Option<u32>,
     /// "Update to Vx" clicked.
     pub update: bool,
 }
@@ -98,6 +100,7 @@ impl UiActions {
             || self.push_online
             || self.save_local_copy
             || self.copy_link.is_some()
+            || self.go_to_peer.is_some()
             || self.update
     }
 }
@@ -1671,6 +1674,9 @@ pub(crate) fn bar_button(ui: &mut egui::Ui, label: &str, accent: bool) -> egui::
     resp
 }
 
+/// People in the online bar; more are only counted.
+const SHOWN_PEERS: usize = 10;
+
 /// Top centre while the showing board is online: state, who's here, and its actions.
 fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
     use crate::app::Link;
@@ -1702,7 +1708,7 @@ fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
     };
     // Not by choice: say why without hovering.
     let why = reason.clone().filter(|_| !on.auto && !on.by_choice);
-    let peers: Vec<(String, Color32)> = on.peers.values().map(|p| (p.name.clone(), p.color)).collect();
+    let peers: Vec<(u32, String, Color32)> = on.peers.iter().map(|(id, p)| (*id, p.name.clone(), p.color)).collect();
     let old_copy = on.old_copy();
     let link = live.then(|| (on.addr.clone(), on.code.clone()));
 
@@ -1724,15 +1730,22 @@ fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
                 }
                 if !peers.is_empty() {
                     ui.add_space(4.0);
-                    for (name, color) in peers.iter().take(5) {
-                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::hover());
+                    for (id, name, color) in peers.iter().take(SHOWN_PEERS) {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::click());
+                        let t = hover_t(ctx, &resp);
+                        if t > 0.0 {
+                            ui.painter().circle_stroke(r.center(), 12.5, Stroke::new(1.5, Color32::WHITE.gamma_multiply(t)));
+                        }
                         ui.painter().circle_filled(r.center(), 11.0, *color);
                         let initial: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
                         ui.painter().text(r.center(), Align2::CENTER_CENTER, initial, theme::rubik(12.0), Color32::from_rgb(0x14, 0x12, 0x22));
-                        resp.on_hover_text(name.as_str());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.on_hover_text(format!("{name}: click to see what they see")).clicked() {
+                            actions.go_to_peer = Some(*id);
+                        }
                     }
-                    if peers.len() > 5 {
-                        ui.label(egui::RichText::new(format!("+{}", peers.len() - 5)).font(theme::rubik(13.0)).color(theme::GREY));
+                    if peers.len() > SHOWN_PEERS {
+                        ui.label(egui::RichText::new(format!("+{}", peers.len() - SHOWN_PEERS)).font(theme::rubik(13.0)).color(theme::GREY));
                     }
                 }
                 ui.add_space(4.0);

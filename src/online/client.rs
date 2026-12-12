@@ -482,8 +482,8 @@ mod tests {
         assert_eq!(std::fs::read(p).unwrap(), pic);
         assert!(matches!(msg(&max, |m| matches!(m, Msg::MediaReady { .. })), Msg::MediaReady { path: None, .. }));
 
-        max.send(&Msg::Cursor { pos: Some([1.0, 2.0]) });
-        msg(&host, |m| matches!(m, Msg::PeerCursor { .. }));
+        max.send(&Msg::Cursor { pos: Some([1.0, 2.0]), view: Some([0.0, 0.0, 800.0, 600.0]) });
+        msg(&host, |m| matches!(m, Msg::PeerCursor { view: Some([_, _, 800.0, 600.0]), .. }));
         drop(max);
         msg(&host, |m| matches!(m, Msg::PeerLeft { .. }));
     }

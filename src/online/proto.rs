@@ -146,7 +146,12 @@ pub enum Msg {
         #[serde(default)]
         from: u64,
     },
-    Cursor { pos: Option<[f64; 2]> },
+    Cursor {
+        pos: Option<[f64; 2]>,
+        /// What they see: centre and size of their window, in board units (since 0.6.1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<[f64; 4]>,
+    },
     /// Both ways, every few seconds when nothing else is said (a silent link = gone).
     Ping,
 
@@ -191,7 +196,13 @@ pub enum Msg {
     DownloadFailed { key: String, reason: String },
     PeerJoined { peer: PeerInfo },
     PeerLeft { peer: u32 },
-    PeerCursor { peer: u32, pos: Option<[f64; 2]> },
+    PeerCursor {
+        peer: u32,
+        pos: Option<[f64; 2]>,
+        /// What they see: centre and size of their window, in board units (since 0.6.1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<[f64; 4]>,
+    },
 }
 
 pub enum Frame {
@@ -307,9 +318,23 @@ pub fn link(addr: &str, code: &str) -> String {
 mod tests {
     use super::*;
 
+    /// 0.6.0 and older don't know `view`: they still understand us, and we them.
+    #[test]
+    fn cursors_of_older_apps() {
+        let old = r#"{"t":"peer_cursor","peer":3,"pos":[1.0,2.0]}"#;
+        let new = serde_json::to_value(Msg::PeerCursor { peer: 3, pos: Some([1.0, 2.0]), view: None }).unwrap();
+        assert!(new.get("view").is_none(), "nothing new in it unless there's a view: {new}");
+        let tagged: serde_json::Value = serde_json::from_str(old).unwrap();
+        assert_eq!(new["pos"], tagged["pos"]);
+        let mut with = new.clone();
+        with["something_newer"] = true.into();
+        let got: Msg = serde_json::from_value(with).unwrap();
+        assert_eq!(got, Msg::PeerCursor { peer: 3, pos: Some([1.0, 2.0]), view: None });
+    }
+
     #[test]
     fn frames_round_trip() {
-        let m = Msg::Cursor { pos: Some([1.5, -2.0]) };
+        let m = Msg::Cursor { pos: Some([1.5, -2.0]), view: Some([1.0, 2.0, 1440.0, 900.0]) };
         let mut buf = encode_msg(&m);
         buf.extend(encode_chunk("p1-7", 42, b"hello"));
         let mut r = &buf[..];

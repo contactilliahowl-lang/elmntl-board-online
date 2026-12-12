@@ -45,6 +45,15 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
 - Item ids are stable and saved in `.elmb`; every app makes new ids in its own range
   `profile.tag << 40` (`board::set_id_tag`). `Board::edits` counts every change (team copies
   save by it), `revision` only undoable steps.
+- **Click a person's picture** in the online bar = fly to what they see (`go_to_peer`,
+  `view_of`, `Motion::fly_to`). `Cursor`/`PeerCursor` carry `view` = [centre x, y, width,
+  height] in board units, optional, so older apps and servers still work (then only their
+  cursor is known: jump there at our own zoom). Sent again when somebody joins.
+- **Illia's boards folder is `D:\ELMNTL BOARD SERVER`** (hard drive; since 2026-12-12, he
+  worried about SSD wear). Don't test on it. The old copy in `E:\ELMNTL_WORKS\Board test`
+  isn't used any more. Moving again: `scripts\move-boards.ps1 -To <folder>` (run it in his
+  own terminal; ~3 s downtime, same link, goes back to the old folder if anything fails).
+  Measured: the server writes ~0.4 MB a minute while people work.
 - Logs: `<app_dir>\logs\app.log` + `server.log` (`logfile.rs`, 2 MB + one old, no codes).
 - **Testing with real copies:** `ELMNTL_DATA_DIR=<dir>` (own settings, caches, documents;
   listens on 127.0.0.1 only, no focus stealing, no update/public checks), `ELMNTL_PORT`,

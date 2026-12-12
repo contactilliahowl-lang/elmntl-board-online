@@ -400,8 +400,32 @@ pub struct Motion {
     last_pan: Instant,
     /// Gliding after a release (screen px / s, slowing down).
     glide: Option<DVec2>,
+    fly: Option<Fly>,
     last_tick: Instant,
 }
+
+/// The view on its way to another place (centre, zoom).
+struct Fly {
+    from: (DVec2, f64),
+    to: (DVec2, f64),
+    /// 0..1
+    t: f64,
+}
+
+impl Fly {
+    fn at(&self) -> (DVec2, f64) {
+        let t = self.t.clamp(0.0, 1.0);
+        let e = t * t * (3.0 - 2.0 * t); // starts and ends slowly
+        let ((c0, z0), (c1, z1)) = (self.from, self.to);
+        let z = (z0.ln() + (z1.ln() - z0.ln()) * e).exp();
+        // Move along with the zoom, so it looks like zooming towards one point.
+        let (s0, s1) = (1.0 / z0, 1.0 / z1);
+        let k = if (z1 / z0).ln().abs() < 0.001 { e } else { (s0 - 1.0 / z) / (s0 - s1) };
+        (c0 + (c1 - c0) * k, z)
+    }
+}
+
+const FLY_SECS: f64 = 0.45;
 
 /// How quickly wheel zoom catches up (seconds to get ~63 % of the way).
 const ZOOM_EASE: f64 = 0.07;
@@ -414,23 +438,33 @@ const GLIDE_STOP: f64 = 15.0;
 impl Motion {
     pub fn new() -> Self {
         let now = Instant::now();
-        Self { zoom_target: None, pan_vel: DVec2::ZERO, last_pan: now, glide: None, last_tick: now }
+        Self { zoom_target: None, pan_vel: DVec2::ZERO, last_pan: now, glide: None, fly: None, last_tick: now }
     }
 
     pub fn zoom_to(&mut self, zoom: f64, anchor: DVec2) {
         if !self.active() {
             self.last_tick = Instant::now(); // starting from rest: no big first step
         }
+        self.fly = None;
         self.zoom_target = Some((zoom, anchor));
+    }
+
+    /// Go to another place on the board.
+    pub fn fly_to(&mut self, camera: &crate::camera::Camera, center: DVec2, zoom: f64) {
+        self.stop();
+        self.last_tick = Instant::now();
+        self.fly = Some(Fly { from: (camera.center, camera.zoom), to: (center, zoom), t: 0.0 });
     }
 
     pub fn stop(&mut self) {
         self.zoom_target = None;
         self.glide = None;
+        self.fly = None;
     }
 
     pub fn stop_glide(&mut self) {
         self.glide = None;
+        self.fly = None;
         self.pan_vel = DVec2::ZERO;
         self.last_pan = Instant::now();
     }
@@ -456,7 +490,7 @@ impl Motion {
     }
 
     pub fn active(&self) -> bool {
-        self.zoom_target.is_some() || self.glide.is_some()
+        self.zoom_target.is_some() || self.glide.is_some() || self.fly.is_some()
     }
 
     /// Move the camera one step. Returns true while still moving.
@@ -464,6 +498,13 @@ impl Motion {
         let now = Instant::now();
         let dt = (now - self.last_tick).as_secs_f64().min(0.05);
         self.last_tick = now;
+        if let Some(f) = &mut self.fly {
+            f.t += dt / FLY_SECS;
+            (camera.center, camera.zoom) = if f.t >= 1.0 { f.to } else { f.at() };
+            if f.t >= 1.0 {
+                self.fly = None;
+            }
+        }
         if let Some((target, anchor)) = self.zoom_target {
             let k = 1.0 - (-dt / ZOOM_EASE).exp();
             // Ease in log space so zooming in and out feel the same.
@@ -505,6 +546,30 @@ mod tests {
         assert!(!m.active());
         assert!((cam.zoom - 4.0).abs() < 1e-9);
         assert!((cam.screen_to_world(anchor) - world).length() < 1e-6);
+    }
+
+    #[test]
+    fn flies_to_another_view() {
+        let mut cam = Camera::new(DVec2::new(1000.0, 800.0));
+        for (to, zoom) in [(DVec2::new(5000.0, -300.0), 0.2), (DVec2::new(-40.0, 10.0), 3.0), (DVec2::new(900.0, 10.0), 3.0)] {
+            let mut m = Motion::new();
+            m.fly_to(&cam, to, zoom);
+            let mut left = (cam.center - to).length();
+            let mut steps = 0;
+            loop {
+                m.last_tick -= Duration::from_millis(8);
+                let more = m.tick(&mut cam);
+                let d = (cam.center - to).length();
+                assert!(d <= left + 1e-6, "never away from it");
+                left = d;
+                steps += 1;
+                if !more {
+                    break;
+                }
+            }
+            assert!((20..=60).contains(&steps), "{steps}");
+            assert_eq!((cam.center, cam.zoom), (to, zoom));
+        }
     }
 
     #[test]

@@ -741,7 +741,7 @@ impl Core {
                     None => p.out.send(&Msg::DownloadFailed { key, reason: "not on the server yet".into() }),
                 }
             }
-            Msg::Cursor { pos } => r.send_others(from, &Msg::PeerCursor { peer: from, pos }),
+            Msg::Cursor { pos, view } => r.send_others(from, &Msg::PeerCursor { peer: from, pos, view }),
             _ => {}
         }
     }

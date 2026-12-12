@@ -436,6 +436,8 @@ impl App {
     /// ELMNTL_TEST_MENU=file|join (open that, 3 s after the start),
     /// ELMNTL_TEST_ADD=<file> (put it on the showing live board),
     /// ELMNTL_TEST_GRAB=<link> (download it onto the showing live board),
+    /// ELMNTL_TEST_VIEW=<x>,<y>,<zoom> (look there, 3 s after the start),
+    /// ELMNTL_TEST_GOTO=<name> (click that person's picture, 6 s after the start),
     /// ELMNTL_TEST_NOTES=<ms> (a new note on the showing live board every <ms>).
     fn test_hooks(&mut self) {
         if !testing() {
@@ -453,6 +455,9 @@ impl App {
                 add: var("ELMNTL_TEST_ADD").map(PathBuf::from),
                 grab: var("ELMNTL_TEST_GRAB"),
                 notes: var("ELMNTL_TEST_NOTES").and_then(|v| v.parse().ok()).map(Duration::from_millis),
+                view: var("ELMNTL_TEST_VIEW").map(|v| v.split(',').filter_map(|n| n.parse().ok()).collect()),
+                goto: var("ELMNTL_TEST_GOTO"),
+                started: Instant::now(),
                 last: Instant::now(),
                 count: 0,
             }
@@ -483,6 +488,24 @@ impl App {
             self.file_menu_open = m == "file";
             if m == "join" {
                 self.open_join_dialog(String::new());
+            }
+            return;
+        }
+        if t.started.elapsed() > Duration::from_secs(3)
+            && let Some(v) = t.view.take()
+            && let [x, y, zoom] = v[..]
+        {
+            self.save_prompt = None;
+            self.motion.stop();
+            (self.camera.center, self.camera.zoom) = (DVec2::new(x, y), zoom);
+            return;
+        }
+        if t.started.elapsed() > Duration::from_secs(6)
+            && let Some(who) = t.goto.take()
+        {
+            self.save_prompt = None;
+            if let Some(id) = self.online.as_ref().and_then(|o| o.peers.iter().find(|(_, p)| p.name == who)).map(|(id, _)| *id) {
+                self.go_to_peer(id);
             }
             return;
         }
@@ -520,6 +543,9 @@ pub struct TestPlan {
     add: Option<PathBuf>,
     grab: Option<String>,
     notes: Option<Duration>,
+    view: Option<Vec<f64>>,
+    goto: Option<String>,
+    started: Instant,
     last: Instant,
     count: u64,
 }

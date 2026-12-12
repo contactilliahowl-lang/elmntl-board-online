@@ -62,6 +62,9 @@ pub struct Peer {
     /// Where their cursor is (world), and where we draw it (eases after it).
     pub cursor: Option<DVec2>,
     pub shown: DVec2,
+    /// What they see: centre and size of their window (world). None: their app or the
+    /// server is older than 0.6.1.
+    pub view: Option<(DVec2, DVec2)>,
 }
 
 /// Seconds until the next try, after `tries` failed ones. Never gives up.
@@ -128,7 +131,7 @@ pub struct Online {
     /// "Save a copy?" was asked for this board.
     asked: bool,
     last_send: Instant,
-    cursor_sent: Option<[f64; 2]>,
+    cursor_sent: Option<(Option<[f64; 2]>, [f64; 4])>,
     cursor_at: Instant,
     /// Something still has to go out (it was too soon).
     more: bool,
@@ -761,7 +764,9 @@ impl App {
             let w = self.camera.screen_to_world(self.cursor);
             [w.x, w.y]
         });
-        if pos == on.cursor_sent {
+        let (c, size) = (self.camera.center, self.camera.viewport / self.camera.zoom);
+        let now = Some((pos, [c.x, c.y, size.x, size.y]));
+        if now == on.cursor_sent {
             return;
         }
         if on.cursor_at.elapsed() < CURSOR_EVERY {
@@ -770,8 +775,21 @@ impl App {
             return;
         }
         on.cursor_at = Instant::now();
-        on.cursor_sent = pos;
-        on.send(&Msg::Cursor { pos });
+        on.cursor_sent = now;
+        on.send(&Msg::Cursor { pos, view: now.map(|(_, v)| v) });
+    }
+
+    /// Their picture in the online bar was clicked: look at what they look at.
+    pub fn go_to_peer(&mut self, id: u32) {
+        let Some(p) = self.online.as_ref().and_then(|o| o.peers.get(&id)) else { return };
+        let Some((center, zoom)) = view_of(p, &self.camera) else {
+            let msg = format!("Can't see where {} is yet: they or the server need the newest version", p.name);
+            self.set_status(msg);
+            return;
+        };
+        log::info!("online: going to {} ({:.1}, {:.1}, zoom {zoom:.4})", p.name, center.x, center.y);
+        self.motion.fly_to(&self.camera, center, zoom);
+        self.window.request_redraw();
     }
 
     fn on_event(&mut self, on: &mut Online, ev: Event) {
@@ -938,6 +956,7 @@ impl App {
                     self.set_status(format!("{} joined", peer.name));
                 }
                 on.peers.insert(peer.id, new_peer(peer.id, peer.name));
+                on.cursor_sent = None; // they don't know yet where we are
             }
             Msg::PeerLeft { peer } => {
                 if let Some(p) = on.peers.remove(&peer)
@@ -946,7 +965,7 @@ impl App {
                     self.set_status(format!("{} left", p.name));
                 }
             }
-            Msg::PeerCursor { peer, pos } => {
+            Msg::PeerCursor { peer, pos, view } => {
                 if let Some(p) = on.peers.get_mut(&peer) {
                     let pos = pos.map(|[x, y]| DVec2::new(x, y));
                     if p.cursor.is_none()
@@ -955,6 +974,9 @@ impl App {
                         p.shown = c; // appears where it is, no glide in from elsewhere
                     }
                     p.cursor = pos;
+                    p.view = view
+                        .filter(|v| v.iter().all(|n| n.is_finite()) && v[2] > 0.0 && v[3] > 0.0)
+                        .map(|[x, y, w, h]| (DVec2::new(x, y), DVec2::new(w, h)));
                     self.window.request_redraw();
                 }
             }
@@ -1303,12 +1325,32 @@ fn want(on: &mut Online, key: &str) {
 }
 
 fn new_peer(id: u32, name: String) -> Peer {
-    Peer { name, color: PEER_COLORS[(id as usize) % PEER_COLORS.len()], cursor: None, shown: DVec2::ZERO }
+    Peer { name, color: PEER_COLORS[(id as usize) % PEER_COLORS.len()], cursor: None, shown: DVec2::ZERO, view: None }
+}
+
+/// Where our camera goes to see what they see: all of it, as big as our window allows.
+/// Only their cursor is known (older version): there, at our own zoom.
+fn view_of(p: &Peer, camera: &crate::camera::Camera) -> Option<(DVec2, f64)> {
+    let Some((center, size)) = p.view else { return p.cursor.map(|c| (c, camera.zoom)) };
+    let zoom = (camera.viewport / size).min_element();
+    Some((center, zoom.clamp(crate::camera::MIN_ZOOM, crate::camera::MAX_ZOOM)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_of_a_teammate() {
+        let cam = crate::camera::Camera { center: DVec2::ZERO, zoom: 0.3, viewport: DVec2::new(1000.0, 800.0) };
+        let mut p = new_peer(1, "Max".into());
+        assert_eq!(view_of(&p, &cam), None);
+        p.cursor = Some(DVec2::new(5.0, 6.0));
+        assert_eq!(view_of(&p, &cam), Some((DVec2::new(5.0, 6.0), 0.3)));
+        // A wider window than ours: all of it fits.
+        p.view = Some((DVec2::new(70.0, 80.0), DVec2::new(4000.0, 1000.0)));
+        assert_eq!(view_of(&p, &cam), Some((DVec2::new(70.0, 80.0), 0.25)));
+    }
 
     fn item(id: u64, x: f64) -> Item {
         Item { id, media: SOLID_MEDIA, pos: DVec2::new(x, 0.0), size: DVec2::ONE, color: [1.0; 3], note: None }
