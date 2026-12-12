@@ -1,17 +1,20 @@
-//! App side of online boards (see `crate::online`):
-//! - Share: this PC hosts the showing board; our own app connects to it like everyone else.
-//! - Join: a teammate's board opens in its own tab ("team copy") and stays in sync live.
+//! One live board in one tab (see `crate::online`; the list of a studio's boards and sharing
+//! are in `studio.rs`).
+//! - The tab keeps its own connection to the board server (`Online`, in `App` for the showing
+//!   tab and in `Doc` for the others; hidden tabs stay in sync too).
 //! - Every frame (`pump_online`) our changes are found by comparing the board with what the
-//!   host last knew (`base`) and sent; teammates' changes are applied with
-//!   `Board::apply_remote`. While a change of ours is on its way, the host's older view of
-//!   that item is ignored (so dragging never rubber-bands); everyone ends up with the host's
-//!   order of events, so all copies agree.
-//! - Media keys are content hashes, so the same file is only sent once, and keys stay the
-//!   same between sessions.
-//! - Team copies are saved in Documents\ELMNTL Board Online\<board>\ (media files +
-//!   team.json). Offline, the teammate keeps working there; "Push update to main" reconnects
-//!   and adds their changes on top of the host's board. "Save local copy" makes a normal
-//!   .elmb.
+//!   server last knew (`base`) and sent; others' changes are applied with
+//!   `Board::apply_remote`. While a change of ours is on its way, the server's older view of
+//!   that item is ignored (so dragging never rubber-bands); everyone ends up with the
+//!   server's order of events, so all copies agree.
+//! - A change of ours counts as safe once the server says it's on its disk (`Saved`). Until
+//!   then it's kept in `unsaved`, and goes on top of the server's board after a reconnect
+//!   (`merge_offline`), like everything done while disconnected.
+//! - Media keys are content hashes, so the same file is only sent once, and transfers go on
+//!   where an earlier connection stopped.
+//! - Every live board has a team copy in Documents\ELMNTL Board Online\<board>\ (media files
+//!   + team.json), so it opens without the server. After "Disconnect" the teammate keeps
+//!   working there; "Push update to main" reconnects.
 
 use std::collections::BTreeMap;
 
@@ -19,16 +22,19 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 use crate::online::client::{Conn, Event, UploadSrc};
-use crate::online::proto::{self, ItemRec, LocalSrc, MediaInfo, Msg};
-use crate::online::server::{self, Server};
+use crate::online::proto::{self, ItemRec, LocalSrc, MediaInfo, Msg, RefuseKind};
 
 /// Our changes go out at most this often (drags send ~30 updates a second).
 const SEND_EVERY: Duration = Duration::from_millis(33);
 const CURSOR_EVERY: Duration = Duration::from_millis(50);
 /// Team copies are written to disk this often while they change.
 const TEAM_SAVE_EVERY: Duration = Duration::from_secs(5);
+/// Hidden tabs look for changes of their own this often.
+const PARKED_EVERY: Duration = Duration::from_millis(250);
 /// Media downloading at the same time.
 const PARALLEL_DOWNLOADS: usize = 2;
+/// A file that keeps arriving damaged isn't asked for more often than this per connection.
+const DOWNLOAD_TRIES: u32 = 3;
 
 /// Cursor / name colours, by peer id.
 const PEER_COLORS: [egui::Color32; 8] = [
@@ -42,17 +48,11 @@ const PEER_COLORS: [egui::Color32; 8] = [
     egui::Color32::from_rgb(0xff, 0x6e, 0x6e),
 ];
 
-#[allow(dead_code)] // the server is only held (dropping it stops sharing)
-pub enum Role {
-    Host { server: Server, invites: Vec<(&'static str, String)> },
-    Guest,
-}
-
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Link {
     Connecting,
     Live,
-    /// Not connected (why). Guests keep working on their team copy.
+    /// Not connected (why). Everyone keeps working on their copy.
     Offline(String),
 }
 
@@ -64,64 +64,79 @@ pub struct Peer {
     pub shown: DVec2,
 }
 
+/// Seconds until the next try, after `tries` failed ones. Never gives up.
+pub(super) fn retry_delay(tries: u32, local: bool) -> Duration {
+    let s = [1, 2, 3, 5, 8, 13].get(tries.saturating_sub(1) as usize).copied().unwrap_or(15);
+    Duration::from_secs(if local { s.min(2) } else { s })
+}
+
 pub struct Online {
-    /// The board tab this is about.
-    pub doc: u64,
-    pub role: Role,
+    /// The board on the server (empty: a copy from before the board server, offline only).
+    pub board_id: String,
+    pub addr: String,
+    pub code: String,
+    /// The server is on this PC.
+    pub local: bool,
     pub link: Link,
     conn: Option<Conn>,
     pub board_name: String,
-    addr: String,
-    code: String,
     pub peers: BTreeMap<u32, Peer>,
-    /// The board as the host last knew it (as far as we know).
+    /// The board as the server last knew it (as far as we know).
     base: HashMap<ItemId, Item>,
     base_order: Vec<ItemId>,
     seq: u64,
     acked: u64,
-    /// Last change of ours touching each item / the order; the host's older view of them
+    /// Last change of ours touching each item / the order; the server's older view of them
     /// is ignored until it has acknowledged that change.
     pending: HashMap<ItemId, u64>,
     pending_order: u64,
+    /// Changes we sent that aren't on the server's disk yet: number, items, order changed.
+    unsaved: Vec<(u64, Vec<ItemId>, bool)>,
+    /// The same from earlier connections: our version goes on top when we're back.
+    carry: HashSet<ItemId>,
+    carry_order: bool,
     key_of: HashMap<MediaId, String>,
     media_of: HashMap<String, MediaId>,
-    /// Media the host knows about (so it isn't announced twice).
+    /// Media in the server's list.
     announced: HashSet<String>,
-    /// Media info from the host, for media we haven't got yet.
     infos: HashMap<String, MediaInfo>,
+    /// Files of ours on their way to the server, and ones it couldn't take.
+    sending: HashSet<String>,
+    pub sent: usize,
+    failed: HashSet<String>,
     hash_tx: crossbeam_channel::Sender<(MediaId, HashSrc)>,
     hash_rx: Receiver<(MediaId, Option<[u8; 32]>)>,
     hashing: HashSet<MediaId>,
-    /// Waiting to download (the host has them), and downloading.
+    /// Waiting to download (the server has them), and downloading.
     want: Vec<String>,
     in_flight: HashSet<String>,
+    tries: HashMap<String, u32>,
     pub dl_done: usize,
     pub dl_total: usize,
-    /// Guests: the team copy folder (media + team.json). Host: where guests' media go.
+    /// The team copy's folder (media + team.json).
     pub folder: PathBuf,
-    welcomed: bool,
-    /// Host: guests may join (our whole board is on the server).
-    host_ready: bool,
-    started: Instant,
-    /// Guest coming back online with offline changes to add on top of the host's board.
-    pushing: bool,
+    /// Was connected at least once since the tab was opened.
+    pub ever_live: bool,
+    /// Keep trying to be connected (off after Disconnect, or when the server said no).
+    pub auto: bool,
+    /// The user chose Disconnect (remembered: the board reopens as an offline copy).
+    pub by_choice: bool,
+    retry_at: Option<Instant>,
+    retries: u32,
+    /// "Save a copy?" was asked for this board.
+    asked: bool,
     last_send: Instant,
     cursor_sent: Option<[f64; 2]>,
     cursor_at: Instant,
+    /// Something still has to go out (it was too soon).
+    more: bool,
     team_rev: u64,
     team_at: Instant,
-    /// Offline guests: how many items differ from the host's board (for "Push").
+    save_soon: bool,
+    /// While offline: how many items differ from the server's board (for "Push").
     pub changes: usize,
     changes_at: Instant,
     tick_at: Instant,
-    /// Host: public address and whether it's reachable from the internet, checked once.
-    public_rx: Option<Receiver<(Option<String>, Option<bool>)>>,
-    /// Host: this PC's network addresses ("ip:port") for the invite link.
-    lan: Vec<String>,
-    /// The connection dropped by itself: connect again (stops on Disconnect / refusal).
-    pub auto: bool,
-    retry_at: Option<Instant>,
-    retries: u32,
 }
 
 enum HashSrc {
@@ -130,7 +145,7 @@ enum HashSrc {
 }
 
 impl Online {
-    fn new(doc: u64, role: Role, addr: String, code: String, board_name: String, folder: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Online {
+    pub(super) fn new(board_id: String, addr: String, code: String, wake: Arc<dyn Fn() + Send + Sync>) -> Online {
         // One background thread hashes media files (content keys), one at a time.
         let (hash_tx, jobs) = crossbeam_channel::unbounded::<(MediaId, HashSrc)>();
         let (done, hash_rx) = crossbeam_channel::unbounded();
@@ -148,13 +163,13 @@ impl Online {
         });
         let now = Instant::now();
         Online {
-            doc,
-            role,
-            link: Link::Connecting,
-            conn: None,
-            board_name,
+            board_id,
             addr,
             code,
+            local: false,
+            link: Link::Connecting,
+            conn: None,
+            board_name: String::new(),
             peers: BTreeMap::new(),
             base: HashMap::new(),
             base_order: Vec::new(),
@@ -162,60 +177,42 @@ impl Online {
             acked: 0,
             pending: HashMap::new(),
             pending_order: 0,
+            unsaved: Vec::new(),
+            carry: HashSet::new(),
+            carry_order: false,
             key_of: HashMap::new(),
             media_of: HashMap::new(),
             announced: HashSet::new(),
             infos: HashMap::new(),
+            sending: HashSet::new(),
+            sent: 0,
+            failed: HashSet::new(),
             hash_tx,
             hash_rx,
             hashing: HashSet::new(),
             want: Vec::new(),
             in_flight: HashSet::new(),
+            tries: HashMap::new(),
             dl_done: 0,
             dl_total: 0,
-            folder,
-            welcomed: false,
-            host_ready: false,
-            started: now,
-            pushing: false,
+            folder: PathBuf::new(),
+            ever_live: false,
+            auto: true,
+            by_choice: false,
+            retry_at: None,
+            retries: 0,
+            asked: false,
             last_send: now,
             cursor_sent: None,
             cursor_at: now,
+            more: false,
             team_rev: u64::MAX,
             team_at: now,
+            save_soon: false,
             changes: 0,
             changes_at: now,
             tick_at: now,
-            public_rx: None,
-            lan: Vec::new(),
-            auto: false,
-            retry_at: None,
-            retries: 0,
         }
-    }
-
-    pub fn is_host(&self) -> bool {
-        matches!(self.role, Role::Host { .. })
-    }
-
-    pub fn invites(&self) -> &[(&'static str, String)] {
-        match &self.role {
-            Role::Host { invites, .. } => invites,
-            Role::Guest => &[],
-        }
-    }
-
-    pub fn invite(&self) -> String {
-        proto::invite(&self.addr, &self.code)
-    }
-
-    fn connect(&mut self, name: &str, local_token: Option<String>, wake: Arc<dyn Fn() + Send + Sync>) {
-        let hello = Msg::Hello { version: proto::VERSION, code: self.code.clone(), name: name.to_string(), local_token };
-        self.conn = Some(Conn::connect(self.addr.clone(), hello, wake));
-        self.link = Link::Connecting;
-        self.welcomed = false;
-        self.peers.clear();
-        self.started = Instant::now();
     }
 
     fn send(&self, m: &Msg) {
@@ -231,15 +228,59 @@ impl Online {
     pub fn received_bytes(&self) -> u64 {
         self.conn.as_ref().map_or(0, |c| c.received.load(std::sync::atomic::Ordering::Relaxed))
     }
-}
 
-/// Join dialog state (File > Join online board, or Ctrl+V of an invite link).
-pub struct JoinDialog {
-    pub invite: String,
-    pub name: String,
-    pub error: Option<String>,
-    /// Team copies on this PC: (board name, team.json path, has offline changes).
-    pub copies: Vec<(String, PathBuf, usize)>,
+    /// Files of ours still going to the server.
+    pub fn sending(&self) -> usize {
+        self.sending.len()
+    }
+
+    pub fn connected(&self) -> bool {
+        self.conn.is_some()
+    }
+
+    /// A copy from before the board server: nothing to connect to.
+    pub fn old_copy(&self) -> bool {
+        self.board_id.is_empty()
+    }
+
+    /// A hidden tab has something to do.
+    pub(super) fn due(&self) -> bool {
+        self.more
+            || self.conn.as_ref().is_some_and(|c| !c.events.is_empty())
+            || !self.hash_rx.is_empty()
+            || self.retry_at.is_some_and(|t| Instant::now() >= t)
+            || self.tick_at.elapsed() > PARKED_EVERY
+    }
+
+    /// The tab is being left: whatever was just changed still has to go out.
+    pub(super) fn poke(&mut self) {
+        self.more = true;
+    }
+
+    /// The connection is gone: what isn't on the server's disk is ours to bring back.
+    fn lost(&mut self) {
+        self.conn = None;
+        self.peers.clear();
+        self.in_flight.clear();
+        self.want.clear();
+        self.tries.clear();
+        self.sending.clear();
+        self.failed.clear();
+        self.cursor_sent = None;
+        for (_, ids, order) in self.unsaved.drain(..) {
+            self.carry.extend(ids);
+            self.carry_order |= order;
+        }
+    }
+
+    /// Has a team copy on disk (or will have, once it's saved).
+    fn has_copy(&self) -> bool {
+        !self.board_name.is_empty() && !self.folder.as_os_str().is_empty()
+    }
+
+    pub(super) fn team_file(&self) -> Option<PathBuf> {
+        self.has_copy().then(|| self.folder.join("team.json"))
+    }
 }
 
 /// team.json in a team copy folder.
@@ -247,12 +288,25 @@ pub struct JoinDialog {
 struct TeamFile {
     version: u32,
     board: String,
+    /// Empty in copies from before the board server.
+    #[serde(default)]
+    board_id: String,
     addr: String,
     code: String,
-    /// The board as the host last had it.
+    /// "Disconnect" was chosen: opens offline, changes wait for Push.
+    #[serde(default)]
+    offline: bool,
+    #[serde(default)]
+    asked: bool,
+    /// The board as the server last had it.
     base: Vec<ItemRec>,
     /// The board as it is in this copy.
     items: Vec<ItemRec>,
+    /// In `base`, but maybe not on the server's disk: to be sent again.
+    #[serde(default)]
+    unsaved: Vec<u64>,
+    #[serde(default)]
+    unsaved_order: bool,
     media: Vec<TeamMedia>,
 }
 
@@ -293,154 +347,146 @@ fn same_item(a: &Item, b: &Item) -> bool {
         }
 }
 
-/// Team copies on this PC (newest first).
-pub fn team_copies() -> Vec<(String, PathBuf, usize)> {
-    let mut out: Vec<(std::time::SystemTime, String, PathBuf, usize)> = Vec::new();
-    let Ok(rd) = std::fs::read_dir(crate::online::team_root()) else { return Vec::new() };
-    for e in rd.flatten() {
-        let p = e.path().join("team.json");
-        let Ok(bytes) = std::fs::read(&p) else { continue };
-        let Ok(t) = serde_json::from_slice::<TeamFile>(&bytes) else { continue };
-        let changes = count_changes(&t.base, &t.items);
-        let when = std::fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-        out.push((when, t.board, p, changes));
-    }
-    out.sort_by(|a, b| b.0.cmp(&a.0));
-    out.into_iter().map(|(_, n, p, c)| (n, p, c)).collect()
+/// What to do with our board when the server's current one arrives.
+struct Merge {
+    /// The server's items to take over, and ours to drop.
+    apply: Vec<Item>,
+    remove: HashSet<ItemId>,
+    order: Vec<ItemId>,
+    /// Changes of ours that stay on top (they're sent next).
+    mine: usize,
 }
 
-fn count_changes(base: &[ItemRec], items: &[ItemRec]) -> usize {
-    let b: HashMap<u64, &ItemRec> = base.iter().map(|r| (r.id, r)).collect();
-    let ids: HashSet<u64> = items.iter().map(|r| r.id).collect();
-    items.iter().filter(|r| b.get(&r.id).is_none_or(|x| *x != *r)).count() + base.iter().filter(|r| !ids.contains(&r.id)).count()
+/// Put what we did since `base` on top of the server's board (`main`). `carry`: items whose
+/// last change of ours may not have reached the server's disk, although `base` has it.
+fn merge_offline(
+    ours: &[Item],
+    base: &HashMap<ItemId, Item>,
+    base_order: &[ItemId],
+    carry: &HashSet<ItemId>,
+    carry_order: bool,
+    main: &[Item],
+) -> Merge {
+    let on_board: HashSet<ItemId> = ours.iter().map(|it| it.id).collect();
+    let on_main: HashMap<ItemId, &Item> = main.iter().map(|it| (it.id, it)).collect();
+    let mine: HashSet<ItemId> = ours
+        .iter()
+        .filter(|it| carry.contains(&it.id) || base.get(&it.id).is_none_or(|b| !same_item(b, it)))
+        .map(|it| it.id)
+        .collect();
+    let gone: HashSet<ItemId> = base.keys().chain(carry).filter(|id| !on_board.contains(id)).copied().collect();
+    let changed = ours.iter().filter(|it| mine.contains(&it.id) && on_main.get(&it.id).is_none_or(|m| !same_item(m, it))).count()
+        + gone.iter().filter(|id| on_main.contains_key(id)).count();
+
+    let known: Vec<ItemId> = ours.iter().map(|it| it.id).filter(|id| base.contains_key(id)).collect();
+    let was: Vec<ItemId> = base_order.iter().copied().filter(|id| on_board.contains(id)).collect();
+    let order = if carry_order || known != was {
+        // Ours, with what others added on top.
+        let added = main.iter().map(|it| it.id).filter(|id| !on_board.contains(id));
+        ours.iter().map(|it| it.id).chain(added).collect()
+    } else {
+        main.iter().map(|it| it.id).collect()
+    };
+    Merge {
+        apply: main.iter().filter(|it| !mine.contains(&it.id) && !gone.contains(&it.id)).cloned().collect(),
+        remove: on_board.iter().filter(|id| !on_main.contains_key(id) && !mine.contains(id)).copied().collect(),
+        order,
+        mine: changed,
+    }
+}
+
+pub struct TeamCopy {
+    pub board: String,
+    pub path: PathBuf,
+    pub changes: usize,
+    pub board_id: String,
+    /// Doesn't connect by itself (Disconnect was chosen, or it's from before the server).
+    pub offline: bool,
+}
+
+/// Team copies on this PC (newest first).
+pub fn team_copies() -> Vec<TeamCopy> {
+    let mut out: Vec<(std::time::SystemTime, TeamCopy)> = Vec::new();
+    let Ok(rd) = std::fs::read_dir(crate::online::team_root()) else { return Vec::new() };
+    for e in rd.flatten() {
+        let path = e.path().join("team.json");
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(t) = serde_json::from_slice::<TeamFile>(&bytes) else { continue };
+        let changes = count_changes(&t);
+        let when = std::fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        out.push((when, TeamCopy { board: t.board, path, changes, offline: t.offline || t.board_id.is_empty(), board_id: t.board_id }));
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.into_iter().map(|(_, c)| c).collect()
+}
+
+fn count_changes(t: &TeamFile) -> usize {
+    let b: HashMap<u64, &ItemRec> = t.base.iter().map(|r| (r.id, r)).collect();
+    let ids: HashSet<u64> = t.items.iter().map(|r| r.id).collect();
+    t.items.iter().filter(|r| b.get(&r.id).is_none_or(|x| *x != *r)).count() + t.base.iter().filter(|r| !ids.contains(&r.id)).count()
 }
 
 impl App {
-    fn waker(&self) -> Arc<dyn Fn() + Send + Sync> {
+    pub(super) fn waker(&self) -> Arc<dyn Fn() + Send + Sync> {
         let w = self.window.clone();
         Arc::new(move || w.request_redraw())
     }
 
-    /// The online session is about the board that's showing.
-    pub fn online_here(&self) -> Option<&Online> {
-        self.online.as_ref().filter(|o| o.doc == self.media.owner)
-    }
-
-    // -----------------------------------------------------------------------
-    // Starting / ending
-    // -----------------------------------------------------------------------
-
-    /// File > Share online: host the showing board from this PC.
-    pub fn host_online(&mut self) {
-        if let Some(o) = &self.online {
-            let msg = if o.doc == self.media.owner { "This board is already online" } else { "Another board is online: stop that first" };
-            self.set_status(msg);
-            return;
-        }
-        if self.team {
-            self.set_status("This is a teammate's board: it's already online through them");
-            return;
-        }
-        self.commit_edit();
-        let name = self.file_name();
-        let (key, folder) = match &self.current_file {
-            Some(p) => (
-                p.display().to_string(),
-                p.parent().unwrap_or(Path::new(".")).join(format!("{name} media")),
-            ),
-            None => (format!("untitled:{name}"), crate::online::team_root().join(format!("{name} media"))),
-        };
-        let code = crate::online::hosting_code(&key);
-        let server = match server::start(name.clone(), folder.clone(), code.clone()) {
-            Ok(s) => s,
-            Err(e) => {
-                self.set_status(format!("Couldn't start sharing: {e}"));
-                return;
-            }
-        };
-        let port = server.port;
-        let lan: Vec<String> = crate::online::reachable_addresses().into_iter().map(|(_, ip)| format!("{ip}:{port}")).collect();
-        let invites = vec![("Invite", proto::invite(&lan.join(","), &code))];
-        let token = server.token.clone();
-        let mut on = Online::new(
-            self.media.owner,
-            Role::Host { server, invites },
-            format!("127.0.0.1:{port}"),
-            code,
-            name.clone(),
-            folder,
-            self.waker(),
-        );
-        on.connect(&self.profile.name, Some(token), self.waker());
-        on.lan = lan;
-        // The invite link gets the public address too (teammates elsewhere) once we know it
-        // and that it's reachable (a forwarded port on the router); then it's copied.
-        let (tx, rx) = crossbeam_channel::bounded(1);
+    /// Make sure a frame runs in `d` (nothing else may wake the app until then).
+    pub(super) fn wake_in(&self, d: Duration) {
         let wake = self.waker();
         std::thread::spawn(move || {
-            let _ = tx.send(check_public(port));
+            std::thread::sleep(d + Duration::from_millis(5));
             wake();
         });
-        on.public_rx = Some(rx);
-        self.online = Some(on);
-        self.set_status(format!("Sharing \"{name}\" - checking if teammates can reach you from the internet..."));
     }
 
-    /// The internet check is back: build the invite link (internet + network addresses;
-    /// the app joining tries them all) and copy it.
-    fn finish_invite(&mut self, on: &mut Online, ip: Option<String>, reachable: Option<bool>) {
-        let port = on.addr.rsplit(':').next().unwrap_or("").to_string();
-        let mut addrs = on.lan.clone();
-        let public = ip.clone().filter(|_| reachable != Some(false));
-        if let Some(ip) = &public {
-            addrs.insert(0, format!("{ip}:{port}"));
+    /// The showing board's live session.
+    pub fn online_here(&self) -> Option<&Online> {
+        self.online.as_ref()
+    }
+
+    /// Status text about a live board; from a hidden tab it says which one.
+    fn tell(&mut self, on: &Online, msg: String) {
+        if self.in_background && !on.board_name.is_empty() {
+            self.set_status(format!("{}: {msg}", on.board_name));
+        } else {
+            self.set_status(msg);
         }
-        let link = proto::invite(&addrs.join(","), &on.code);
-        if let Role::Host { invites, .. } = &mut on.role {
-            *invites = vec![("Invite", link.clone())];
+    }
+
+    // -----------------------------------------------------------------------
+    // Opening / leaving
+    // -----------------------------------------------------------------------
+
+    /// Connect to the board (a studio that lists it knows the current address and code).
+    pub(super) fn connect_board(&mut self, on: &mut Online) {
+        if on.old_copy() {
+            on.auto = false;
+            on.link = Link::Offline("This copy is from before the studio link".into());
+            return;
         }
-        let copied = std::env::var("ELMNTL_HOST").is_err() // test hook: leave the clipboard alone
-            && arboard::Clipboard::new().and_then(|mut c| c.set_text(link.clone())).is_ok();
-        let what = if copied { "invite link copied" } else { "invite link ready (Copy invite)" };
-        let busy = if port != proto::DEFAULT_PORT.to_string() { format!(" (port {} was busy, so {port} is used)", proto::DEFAULT_PORT) } else { String::new() };
-        let reach = match (&public, reachable) {
-            (Some(_), Some(true)) => "works over the internet and on your network".to_string(),
-            (Some(_), _) => "couldn't test internet access".to_string(),
-            (None, Some(false)) => format!("same network only: {}:{port} isn't reachable from the internet{busy}", ip.unwrap_or_default()),
-            (None, _) => "same network only".to_string(),
+        if let Some(s) = self.studios.iter().find(|s| s.boards.iter().any(|b| b.id == on.board_id)) {
+            (on.addr, on.code) = (s.addr.clone(), s.code.clone());
+        }
+        let (target, token) = studio::target(&on.addr, &on.code);
+        on.local = token.is_some();
+        on.auto = true;
+        on.by_choice = false;
+        on.retry_at = None;
+        on.link = Link::Connecting;
+        let hello = Msg::Hello {
+            version: proto::VERSION,
+            code: on.code.clone(),
+            name: self.profile.name.clone(),
+            local_token: token,
+            open: Some(on.board_id.clone()),
         };
-        log::info!("online: invite {link} ({reach})");
-        self.set_status(format!("Sharing \"{}\" - {what}: {reach}", on.board_name));
+        on.conn = Some(Conn::connect(target, hello, self.waker()));
     }
 
-    /// Join dialog's Join: open the host's board in a new tab, live.
-    pub fn join_online(&mut self, invite: &str) {
-        let Some((addr, code)) = proto::parse_invite(invite) else {
-            if let Some(d) = self.join.as_mut() {
-                d.error = Some("That doesn't look like an invite link (elmntl://...)".into());
-            }
-            return;
-        };
-        if self.online.is_some() {
-            if let Some(d) = self.join.as_mut() {
-                d.error = Some("You're already in an online board: leave it first".into());
-            }
-            return;
-        }
-        if self.is_untitled_with_content() {
-            self.ask_unsaved(AfterAsk::Join(invite.to_string()));
-            return;
-        }
-        self.join = None;
-        self.open_team_tab("Joining...");
-        let mut on = Online::new(self.media.owner, Role::Guest, addr, code, String::new(), PathBuf::new(), self.waker());
-        on.connect(&self.profile.name, None, self.waker());
-        self.online = Some(on);
-        self.set_status("Connecting...");
-    }
-
-    /// A new tab for a teammate's board (or the blank board, reused).
-    fn open_team_tab(&mut self, name: &str) {
+    /// A new tab for a live board (or the blank board, reused).
+    pub(super) fn open_team_tab(&mut self, name: &str) {
         if !self.is_blank() {
             self.new_tab();
         }
@@ -451,29 +497,27 @@ impl App {
         self.camera.zoom = 1.0;
     }
 
-    /// Open a team copy saved on this PC (works without the host). Offline until "Push".
-    pub fn open_team_copy(&mut self, path: &Path) {
-        if self.online.is_some() {
-            if let Some(d) = self.join.as_mut() {
-                d.error = Some("You're already in an online board: leave it first".into());
-            }
-            return;
-        }
+    /// Open a team copy saved on this PC in a new tab. It connects by itself unless it was
+    /// disconnected on purpose.
+    pub fn open_team_copy(&mut self, path: &Path) -> bool {
         let team: TeamFile = match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
             Ok(t) => t,
             Err(e) => {
                 self.set_status(format!("Couldn't open the team copy: {e}"));
-                return;
+                return false;
             }
         };
         if self.is_untitled_with_content() {
             self.set_status("Save or clear this board first");
-            return;
+            return false;
         }
         self.join = None;
         self.open_team_tab(&team.board);
-        let folder = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let mut on = Online::new(self.media.owner, Role::Guest, team.addr, team.code, team.board.clone(), folder, self.waker());
+        let changes = count_changes(&team);
+        let mut on = Online::new(team.board_id, team.addr, team.code, self.waker());
+        on.board_name = team.board.clone();
+        on.folder = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        on.asked = team.asked;
         for m in &team.media {
             let mid = self.placeholder_media(&mut on, &m.info);
             if let Some(f) = m.file.as_ref().filter(|f| f.is_file()) {
@@ -483,65 +527,63 @@ impl App {
         let base: Vec<Item> = team.base.iter().filter_map(|r| self.item_from_rec(&on, r)).collect();
         on.base_order = base.iter().map(|it| it.id).collect();
         on.base = base.into_iter().map(|it| (it.id, it)).collect();
+        on.carry = team.unsaved.into_iter().collect();
+        on.carry_order = team.unsaved_order;
         let items: Vec<Item> = team.items.iter().filter_map(|r| self.item_from_rec(&on, r)).collect();
         self.board.apply_remote(items, &HashSet::new(), None);
         self.saved_revision = self.board.revision;
         on.team_rev = self.board.revision;
-        on.link = Link::Offline("Offline copy".into());
-        on.changes = count_changes(&team.base, &team.items);
+        on.changes = changes;
+        if team.offline || on.old_copy() {
+            on.auto = false;
+            on.by_choice = team.offline;
+            on.link = Link::Offline("Offline copy".into());
+            self.set_status(format!("Opened your copy of \"{}\" (offline)", team.board));
+        } else {
+            self.connect_board(&mut on);
+        }
         self.online = Some(on);
         self.fit_view();
-        self.set_status(format!("Opened your copy of \"{}\" (offline)", team.board));
+        true
     }
 
-    /// Offline guest: reconnect and add our changes on top of the host's board.
+    /// "Push update to main" / "Try again": connect, our changes go on top.
     pub fn push_online(&mut self) {
-        let wake = self.waker();
-        let name = self.profile.name.clone();
-        let Some(on) = self.online.as_mut().filter(|o| !o.is_host() && o.conn.is_none()) else { return };
-        on.pushing = true;
-        on.connect(&name, None, wake);
-        self.set_status("Connecting to the host...");
+        let Some(mut on) = self.online.take() else { return };
+        if on.conn.is_none() {
+            on.retries = 0;
+            self.connect_board(&mut on);
+            self.set_status(if on.old_copy() { "This copy is from before the studio link: save it as a board file" } else { "Connecting..." });
+        }
+        self.online = Some(on);
     }
 
-    /// Host: stop sharing. Guest: go offline (the team copy stays open).
+    /// Disconnect: the board stays open as a copy on this PC.
     pub fn leave_online(&mut self) {
         let Some(mut on) = self.online.take() else { return };
-        if on.is_host() {
-            self.set_status(format!("Stopped sharing \"{}\"", on.board_name));
-            return; // dropping the server disconnects everyone
-        }
         on.auto = false;
+        on.by_choice = true;
         on.retry_at = None;
-        on.conn = None;
-        on.peers.clear();
+        on.lost();
         on.link = Link::Offline("Offline copy".into());
-        if on.doc == self.media.owner {
-            self.save_team(&mut on);
-        }
+        self.save_team(&mut on);
         self.online = Some(on);
         self.set_status("Disconnected: your changes stay in your copy until you push them");
     }
 
-    /// The board `doc` is being closed or emptied: end its online session (a guest's team
-    /// copy is saved first, if it's the showing board).
-    pub(super) fn end_session_for(&mut self, doc: u64) {
-        if self.online.as_ref().is_none_or(|o| o.doc != doc) {
-            return;
-        }
-        let mut on = self.online.take().expect("checked");
-        if !on.is_host() && doc == self.media.owner {
+    /// The showing board is being closed or emptied: save its team copy and disconnect.
+    pub(super) fn end_session(&mut self) {
+        if let Some(mut on) = self.online.take() {
             self.save_team(&mut on);
-        } else if !on.is_host() {
-            self.with_parked(doc, |app| app.save_team(&mut on));
         }
-        self.team = self.team && doc != self.media.owner;
+        self.team = false;
     }
 
     /// Before switching away / quitting: write the showing team copy to disk.
     pub(super) fn flush_team(&mut self) {
         let Some(mut on) = self.online.take() else { return };
-        if !on.is_host() && on.doc == self.media.owner && on.welcomed_or_offline() {
+        on.poke();
+        if self.board.revision != on.team_rev {
             self.save_team(&mut on);
         }
         self.online = Some(on);
@@ -552,65 +594,46 @@ impl App {
     // -----------------------------------------------------------------------
 
     pub(super) fn pump_online(&mut self) {
-        self.online_test_hooks();
-        let Some(mut on) = self.online.take() else { return };
-        if on.doc != self.media.owner {
-            if self.slot_of(on.doc).is_none() {
-                return; // its board is gone
-            }
-            self.online = Some(on); // parked: messages wait until it's showing again
-            return;
+        self.pump_studios();
+        if let Some(mut on) = self.online.take() {
+            self.sync_tick(&mut on);
+            self.online = Some(on);
         }
-        self.sync_tick(&mut on);
-        self.online = Some(on);
+        let due: Vec<u64> = self.tabs.iter().flatten().filter(|d| d.online.as_ref().is_some_and(|o| o.due())).map(|d| d.id).collect();
+        for id in due {
+            self.in_background = true;
+            self.in_tab(id, |app| {
+                if let Some(mut on) = app.online.take() {
+                    app.sync_tick(&mut on);
+                    app.online = Some(on);
+                }
+            });
+            self.in_background = false;
+        }
     }
 
-    /// For checks without clicking (two apps on one PC):
-    /// ELMNTL_HOST=<file>: share the board on start and write the invite link to <file>;
-    /// ELMNTL_JOIN=<invite or file>: join on start (waits for the file to appear).
-    fn online_test_hooks(&mut self) {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static DONE: AtomicBool = AtomicBool::new(false);
-        if DONE.load(Ordering::Relaxed) {
-            return;
+    /// Run `f` with the tab `id` as the current one, without showing it or touching what's
+    /// being typed in the showing one.
+    pub(super) fn in_tab<R>(&mut self, id: u64, f: impl FnOnce(&mut App) -> R) -> Option<R> {
+        if id == self.media.owner {
+            return Some(f(self));
         }
-        if let Ok(out) = std::env::var("ELMNTL_HOST") {
-            DONE.store(true, Ordering::Relaxed);
-            self.host_online();
-            if let Some(on) = &self.online {
-                let _ = std::fs::write(out, on.invites()[0].1.as_bytes());
-            }
-        } else if let Ok(j) = std::env::var("ELMNTL_JOIN") {
-            let invite = if j.starts_with("elmntl://") { Some(j) } else { std::fs::read_to_string(&j).ok() };
-            match invite {
-                Some(i) => {
-                    DONE.store(true, Ordering::Relaxed);
-                    self.join_online(i.trim());
-                }
-                None => self.animating = true, // keep looking for the file
-            }
-        } else {
-            DONE.store(true, Ordering::Relaxed);
-        }
+        let i = self.slot_of(id)?;
+        let mut doc = self.tabs[i].take()?;
+        let editing = self.editing.take();
+        self.swap_active(&mut doc);
+        let r = f(self);
+        self.swap_active(&mut doc);
+        self.editing = editing;
+        self.tabs[i] = Some(doc);
+        Some(r)
     }
 
     fn sync_tick(&mut self, on: &mut Online) {
-        if let Some(rx) = &on.public_rx
-            && let Ok((ip, reachable)) = rx.try_recv()
-        {
-            on.public_rx = None;
-            self.finish_invite(on, ip, reachable);
-        }
-        // Dropped by itself: connect again when it's time (guests add what they did
-        // meanwhile on top of the host's board, like Push).
+        on.more = false;
+        // Dropped by itself: connect again when it's time.
         if on.auto && on.conn.is_none() && on.retry_at.is_some_and(|t| Instant::now() >= t) {
-            on.retry_at = None;
-            let token = match &on.role {
-                Role::Host { server, .. } => Some(server.token.clone()),
-                Role::Guest => None,
-            };
-            on.pushing = token.is_none();
-            on.connect(&self.profile.name.clone(), token, self.waker());
+            self.connect_board(on);
         }
         while let Ok((mid, h)) = on.hash_rx.try_recv() {
             on.hashing.remove(&mid);
@@ -618,14 +641,18 @@ impl App {
                 m.hash = Some(h);
             }
         }
-        if on.link == Link::Live && on.welcomed {
+        if on.link == Link::Live {
             self.send_changes(on);
         }
         let mut n = 0;
-        while n < 2000 {
-            let Some(ev) = on.conn.as_ref().and_then(|c| c.events.try_recv().ok()) else { break };
-            n += 1;
+        while let Some(ev) = on.conn.as_ref().and_then(|c| c.events.try_recv().ok()) {
             self.on_event(on, ev);
+            n += 1;
+            if n >= 2000 {
+                on.more = true;
+                self.animating = true;
+                break;
+            }
         }
         self.start_downloads(on);
         if on.link == Link::Live {
@@ -634,7 +661,7 @@ impl App {
         // Others' cursors glide to where they are.
         let dt = on.tick_at.elapsed().as_secs_f64().clamp(0.001, 0.1);
         on.tick_at = Instant::now();
-        for p in on.peers.values_mut() {
+        for p in on.peers.values_mut().filter(|_| !self.in_background) {
             if let Some(c) = p.cursor {
                 let d = c - p.shown;
                 if d.length() * self.camera.zoom > 0.5 {
@@ -645,18 +672,23 @@ impl App {
                 }
             }
         }
-        if !on.is_host() && on.welcomed_or_offline() {
-            if self.board.revision != on.team_rev && on.team_at.elapsed() > TEAM_SAVE_EVERY {
+        if on.has_copy() && self.board.revision != on.team_rev {
+            if on.team_at.elapsed() > TEAM_SAVE_EVERY {
                 self.save_team(on);
-            }
-            if on.conn.is_none() && on.changes_at.elapsed() > Duration::from_millis(500) {
-                on.changes_at = Instant::now();
-                on.changes = self.offline_changes(on);
+            } else if !on.save_soon {
+                on.save_soon = true;
+                self.wake_in(TEAM_SAVE_EVERY);
             }
         }
-        if on.is_host() && on.welcomed && !on.host_ready && on.started.elapsed() > Duration::from_secs(20) {
-            on.host_ready = true; // some media never got a key: let guests in anyway
-            on.send(&Msg::HostReady);
+        if on.conn.is_none() && on.changes_at.elapsed() > Duration::from_millis(500) {
+            on.changes_at = Instant::now();
+            on.changes = self.offline_changes(on);
+        }
+        // The first time a teammate has a board open in front of them.
+        if !on.asked && on.ever_live && !on.local && !self.in_background && self.save_prompt.is_none() {
+            on.asked = true;
+            on.team_rev = u64::MAX;
+            self.save_prompt = Some(on.board_name.clone());
         }
     }
 
@@ -666,58 +698,64 @@ impl App {
             + on.base.keys().filter(|id| !ids.contains(id)).count()
     }
 
-    /// Compare the board with what the host has, send what changed.
+    /// Compare the board with what the server has, send what changed.
     fn send_changes(&mut self, on: &mut Online) {
-        let mut upserts = Vec::new();
-        let mut cur_order = Vec::with_capacity(self.board.len());
-        let mut skipped = false;
         let items: Vec<Item> = self.board.items().to_vec();
-        for it in &items {
-            let Some(rec) = self.rec_from_item(on, it) else {
-                skipped = true; // media not ready to share yet (hashing / still loading)
-                continue;
-            };
-            cur_order.push(it.id);
-            if on.base.get(&it.id).is_none_or(|b| !same_item(b, it)) {
+        let on_board: HashSet<ItemId> = items.iter().map(|it| it.id).collect();
+        let mut upserts = Vec::new();
+        let mut changed = Vec::new();
+        let mut cur_order = Vec::with_capacity(items.len());
+        for it in items {
+            let was = on.base.get(&it.id);
+            let same = was.is_some_and(|b| same_item(b, &it));
+            let known = was.is_some();
+            // (None: its media can't be shared yet - still hashing or loading. It's sent
+            // later; it must never look like it was deleted.)
+            let rec = self.rec_from_item(on, &it);
+            if rec.is_some() || known {
+                cur_order.push(it.id);
+            }
+            if let (Some(rec), false) = (rec, same) {
                 upserts.push(rec);
+                changed.push(it);
             }
         }
-        let present: HashSet<ItemId> = cur_order.iter().copied().collect();
-        let removes: Vec<u64> = on.base.keys().filter(|id| !present.contains(id)).copied().collect();
-        let known: Vec<ItemId> = cur_order.iter().filter(|id| on.base.contains_key(id)).copied().collect();
-        let was: Vec<ItemId> = on.base_order.iter().filter(|id| present.contains(id)).copied().collect();
-        let order = (known != was).then(|| cur_order.clone());
+        let removes: Vec<u64> = on.base.keys().filter(|id| !on_board.contains(id)).copied().collect();
+        // Without an order the server puts new items on top: is that where they are?
+        let shared: HashSet<ItemId> = cur_order.iter().copied().collect();
+        let mut there: Vec<ItemId> = on.base_order.iter().copied().filter(|id| shared.contains(id)).collect();
+        there.extend(upserts.iter().map(|r| r.id).filter(|id| !on.base.contains_key(id)));
+        let order = (there != cur_order).then(|| cur_order.clone());
 
         if upserts.is_empty() && removes.is_empty() && order.is_none() {
-            if on.is_host() && !on.host_ready && !skipped {
-                on.host_ready = true;
-                on.send(&Msg::HostReady);
-            }
             return;
         }
         if on.last_send.elapsed() < SEND_EVERY {
             self.animating = true; // send on a later frame
+            on.more = true;
             return;
         }
         on.last_send = Instant::now();
         let seq = on.seq;
         on.seq += 1;
-        for r in &upserts {
-            on.pending.insert(r.id, seq);
-        }
-        for id in &removes {
+        let ids: Vec<ItemId> = upserts.iter().map(|r| r.id).chain(removes.iter().copied()).collect();
+        for id in &ids {
             on.pending.insert(*id, seq);
         }
         if order.is_some() {
             on.pending_order = seq;
         }
-        on.send(&Msg::Ops { seq, upserts, removes, order });
-        on.base = items.into_iter().filter(|it| present.contains(&it.id)).map(|it| (it.id, it)).collect();
+        on.unsaved.push((seq, ids, order.is_some()));
+        for id in &removes {
+            on.base.remove(id);
+        }
+        on.base.extend(changed.into_iter().map(|it| (it.id, it)));
         on.base_order = cur_order;
+        on.send(&Msg::Ops { seq, upserts, removes, order });
     }
 
     fn send_cursor(&mut self, on: &mut Online) {
-        let pos = self.cursor_in_window.then(|| {
+        let pos = (self.cursor_in_window && !self.in_background).then(|| {
             let w = self.camera.screen_to_world(self.cursor);
             [w.x, w.y]
         });
@@ -726,6 +764,7 @@ impl App {
         }
         if on.cursor_at.elapsed() < CURSOR_EVERY {
             self.animating = true;
+            on.more = true;
             return;
         }
         on.cursor_at = Instant::now();
@@ -739,66 +778,75 @@ impl App {
             Event::Downloaded { key, path } => {
                 on.in_flight.remove(&key);
                 on.dl_done += 1;
+                on.team_rev = u64::MAX; // the team copy has a new file
                 if let Some(&mid) = on.media_of.get(&key) {
                     self.attach_file(mid, path);
                 }
             }
             Event::DownloadFailed { key, reason } => {
                 on.in_flight.remove(&key);
-                log::warn!("online: download of {key} failed: {reason}");
-                self.set_status(format!("Couldn't get a file from the host: {reason}"));
-            }
-            Event::Refused(reason) => {
-                on.auto = false;
-                on.retry_at = None;
-                self.on_event(on, Event::Closed(reason));
-            }
-            Event::Closed(reason) if on.auto => {
-                // Lost by itself (host restarted, network hiccup, PC slept): try again soon.
-                let was_live = on.welcomed;
-                on.conn = None;
-                on.peers.clear();
-                on.in_flight.clear();
-                on.want.clear();
-                on.pushing = false;
-                on.retries += 1;
-                let delay = Duration::from_secs([2, 3, 5, 8, 13].get(on.retries as usize - 1).copied().unwrap_or(15));
-                on.retry_at = Some(Instant::now() + delay);
-                let wake = self.waker();
-                std::thread::spawn(move || {
-                    std::thread::sleep(delay);
-                    wake();
-                });
-                if on.retries == 1 {
-                    self.set_status(format!("{reason} - reconnecting..."));
+                let name = on.infos.get(&key).map(|i| i.name.clone()).unwrap_or_default();
+                log::warn!("online: download of \"{name}\" failed: {reason}");
+                let tries = on.tries.entry(key.clone()).or_insert(0);
+                *tries += 1;
+                if *tries < DOWNLOAD_TRIES {
+                    on.want.push(key);
+                } else {
+                    self.tell(on, format!("Couldn't get \"{name}\" from the server: {reason}"));
                 }
-                log::info!("online: {reason}; reconnecting in {}s (try {})", delay.as_secs(), on.retries);
+            }
+            Event::Refused { reason, kind } => {
+                let was = on.link == Link::Live;
+                on.lost();
+                log::info!("online: \"{}\" refused ({kind:?}): {reason}", on.board_name);
+                match kind {
+                    // These can pass by themselves.
+                    RefuseKind::Busy | RefuseKind::HostOld | RefuseKind::Other => {
+                        self.retry(on, Duration::from_secs(if kind == RefuseKind::HostOld { 60 } else { 15 }));
+                    }
+                    // Back when the studio lists the board again (shared again, new link,
+                    // updated app): `studio::pump_studios`.
+                    RefuseKind::Code | RefuseKind::Gone | RefuseKind::AppOld => {
+                        on.auto = false;
+                        on.retry_at = None;
+                        if kind == RefuseKind::AppOld {
+                            self.updater.check_now();
+                        }
+                    }
+                }
+                if on.board_name.is_empty() && self.board.is_empty() {
+                    self.untitled = "Not available".into();
+                }
+                if was || on.retries <= 1 {
+                    self.tell(on, reason.clone());
+                }
                 on.link = Link::Offline(reason);
-                if was_live && !on.is_host() {
-                    self.save_team(on);
-                }
+                self.save_team(on);
             }
             Event::Closed(reason) => {
-                on.conn = None;
-                on.peers.clear();
-                on.in_flight.clear();
-                on.want.clear();
-                on.pushing = false;
-                if on.is_host() {
-                    self.set_status(format!("Sharing stopped: {reason}"));
-                    on.link = Link::Offline(reason);
-                } else {
-                    let what = if on.welcomed { "You're offline" } else { "Couldn't join" };
-                    self.set_status(format!("{what}: {reason}"));
-                    on.link = Link::Offline(reason);
-                    if on.welcomed {
-                        self.save_team(on);
-                    } else if on.board_name.is_empty() && self.board.is_empty() {
-                        self.untitled = "Couldn't join".into();
+                // Lost by itself (server restarted, network hiccup, PC slept): try again soon.
+                let was = on.link == Link::Live;
+                on.lost();
+                if was {
+                    self.tell(on, format!("{reason} - reconnecting..."));
+                    self.save_team(on);
+                }
+                on.link = Link::Offline(reason.clone());
+                if on.auto {
+                    let d = retry_delay(on.retries + 1, on.local);
+                    if was || on.retries < 3 || on.retries % 20 == 0 {
+                        log::info!("online: \"{}\": {reason}; trying again in {}s (try {})", on.board_name, d.as_secs(), on.retries + 1);
                     }
+                    self.retry(on, d);
                 }
             }
         }
+    }
+
+    fn retry(&self, on: &mut Online, d: Duration) {
+        on.retries += 1;
+        on.retry_at = Some(Instant::now() + d);
+        self.wake_in(d);
     }
 
     fn on_msg(&mut self, on: &mut Online, m: Msg) {
@@ -812,6 +860,11 @@ impl App {
                 let order = order.filter(|_| on.pending_order <= on.acked);
                 if ups.is_empty() && rem.is_empty() && order.is_none() {
                     return;
+                }
+                // Theirs is newer than what we sent: ours needn't be brought back.
+                let newer: HashSet<ItemId> = ups.iter().map(|it| it.id).chain(rem.iter().copied()).collect();
+                for (_, ids, _) in &mut on.unsaved {
+                    ids.retain(|id| !newer.contains(id));
                 }
                 for it in &ups {
                     on.base.insert(it.id, it.clone());
@@ -831,6 +884,7 @@ impl App {
                     on.pending.retain(|_, s| *s > acked);
                 }
             }
+            Msg::Saved { seq } => on.unsaved.retain(|(s, _, _)| *s > seq),
             Msg::MediaAdded { media } => {
                 on.announced.insert(media.key.clone());
                 self.placeholder_media(on, &media);
@@ -839,24 +893,50 @@ impl App {
                 if let Some(i) = on.infos.get_mut(&key) {
                     i.ready = true;
                 }
+                if on.sending.remove(&key) {
+                    on.sent += 1;
+                }
                 let Some(&mid) = on.media_of.get(&key) else { return };
+                let pending = self.media.get(mid).is_some_and(|m| matches!(m.origin, Origin::Pending));
                 match path {
-                    Some(p) => self.attach_file(mid, p), // the host's own app: stored file
-                    None if self.media.get(mid).is_some_and(|m| matches!(m.origin, Origin::Pending)) => {
-                        if !on.want.contains(&key) && !on.in_flight.contains(&key) {
-                            on.want.push(key);
-                            on.dl_total += 1;
+                    // On the server's PC its files are used as they are, no second copy.
+                    Some(p) if pending => self.attach_file(mid, p),
+                    Some(p) => {
+                        if let Some(m) = self.media.map.get_mut(&mid) {
+                            m.origin = Origin::File(p);
                         }
                     }
+                    None if pending => want(on, &key),
                     None => {}
                 }
             }
+            Msg::NeedMedia { key, from } => {
+                let src = on.media_of.get(&key).and_then(|mid| self.source_of(*mid));
+                if let (Some((src, _, _)), Some(c)) = (src, &on.conn) {
+                    c.upload(key, src, from);
+                }
+            }
+            Msg::MediaLost { key } => {
+                if let Some(&mid) = on.media_of.get(&key) {
+                    self.offer(on, &key, mid);
+                }
+            }
+            Msg::MediaFailed { key, reason } => {
+                on.sending.remove(&key);
+                let name = on.media_of.get(&key).and_then(|m| self.media.get(*m)).map(|m| m.name.clone()).unwrap_or_default();
+                on.failed.insert(key);
+                self.tell(on, format!("\"{name}\" didn't get to the server: {reason}"));
+            }
             Msg::PeerJoined { peer } => {
-                self.set_status(format!("{} joined", peer.name));
+                if !self.in_background {
+                    self.set_status(format!("{} joined", peer.name));
+                }
                 on.peers.insert(peer.id, new_peer(peer.id, peer.name));
             }
             Msg::PeerLeft { peer } => {
-                if let Some(p) = on.peers.remove(&peer) {
+                if let Some(p) = on.peers.remove(&peer)
+                    && !self.in_background
+                {
                     self.set_status(format!("{} left", p.name));
                 }
             }
@@ -877,72 +957,60 @@ impl App {
     }
 
     fn on_welcome(&mut self, on: &mut Online, board: String, peers: Vec<proto::PeerInfo>, items: Vec<ItemRec>, media: Vec<MediaInfo>) {
+        log::info!("online: live on \"{board}\" ({} items, {} files, {} others)", items.len(), media.len(), peers.len());
+        let first = !std::mem::replace(&mut on.ever_live, true);
         on.link = Link::Live;
-        on.welcomed = true;
-        on.auto = true;
-        let back = std::mem::take(&mut on.retries) > 0;
+        on.retries = 0;
         on.retry_at = None;
-        if back {
-            log::info!("online: reconnected");
-        }
         on.peers = peers.into_iter().map(|p| (p.id, new_peer(p.id, p.name))).collect();
         on.seq = 1;
         on.acked = 0;
         on.pending.clear();
         on.pending_order = 0;
-        on.announced = media.iter().map(|m| m.key.clone()).collect();
-        if on.is_host() {
-            // The server starts empty: our first diff sends the whole board.
-            on.base.clear();
-            on.base_order.clear();
-            if back {
-                self.set_status("Sharing again");
-            }
-            return;
-        }
         let fresh = on.board_name.is_empty();
         if fresh {
             on.board_name = board.clone();
-            on.folder = crate::online::team_root().join(crate::online::safe_name(&board));
             self.untitled = board.clone();
         }
-        // Our offline edits (vs the host's board as we last had it) go on top of it.
-        let (mine, gone): (Vec<Item>, HashSet<ItemId>) = if on.pushing {
-            let ids: HashSet<ItemId> = self.board.items().iter().map(|it| it.id).collect();
-            (
-                self.board.items().iter().filter(|it| on.base.get(&it.id).is_none_or(|b| !same_item(b, it))).cloned().collect(),
-                on.base.keys().filter(|id| !ids.contains(id)).copied().collect(),
-            )
-        } else {
-            (Vec::new(), HashSet::new())
-        };
+        if on.folder.as_os_str().is_empty() {
+            on.folder = crate::online::unique_path(&crate::online::team_root(), &board);
+        }
+        on.announced = media.iter().map(|m| m.key.clone()).collect();
+        (on.dl_done, on.dl_total, on.sent) = (0, 0, 0);
         for m in &media {
-            self.placeholder_media(on, m);
+            let mid = self.placeholder_media(on, m);
+            on.infos.insert(m.key.clone(), m.clone());
+            let pending = self.media.get(mid).is_some_and(|m| matches!(m.origin, Origin::Pending));
+            match (m.ready, pending) {
+                (true, true) if !on.local => want(on, &m.key), // (this PC gets paths instead)
+                (false, false) => self.offer(on, &m.key, mid),
+                _ => {}
+            }
         }
+        // What we did since we last heard from the server goes on top of its board.
         let main: Vec<Item> = items.iter().filter_map(|r| self.item_from_rec(on, r)).collect();
-        let main_ids: HashSet<ItemId> = main.iter().map(|it| it.id).collect();
-        let stale: HashSet<ItemId> = self.board.items().iter().map(|it| it.id).filter(|id| !main_ids.contains(id)).collect();
-        let order: Vec<ItemId> = main.iter().map(|it| it.id).collect();
-        on.base_order = order.clone();
-        on.base = main.iter().map(|it| (it.id, it.clone())).collect();
-        self.board.apply_remote(main, &stale, Some(&order));
-        let pushed = mine.len() + gone.len();
-        if pushed > 0 {
-            self.board.apply_remote(mine, &gone, None); // sent by the next send_changes
+        if main.len() < items.len() {
+            log::warn!("online: {} items of \"{board}\" use files the server doesn't know", items.len() - main.len());
         }
+        let m = merge_offline(self.board.items(), &on.base, &on.base_order, &on.carry, on.carry_order, &main);
+        on.base_order = main.iter().map(|it| it.id).collect();
+        on.base = main.into_iter().map(|it| (it.id, it)).collect();
+        on.carry.clear();
+        on.carry_order = false;
+        self.board.apply_remote(m.apply, &m.remove, Some(&m.order));
         let ids: HashSet<ItemId> = self.board.items().iter().map(|it| it.id).collect();
         self.selection.retain(|id| ids.contains(id));
+        on.more = true; // ours is sent by the next `send_changes`
+        self.animating = true;
         if fresh {
             self.saved_revision = self.board.revision;
             self.fit_view();
-            self.set_status(format!("Joined \"{board}\""));
-            self.save_prompt = Some(board.clone());
-        } else if back {
-            self.set_status(if pushed > 0 { format!("Back online - sent {pushed} change(s) made meanwhile") } else { "Back online".to_string() });
-        } else if on.pushing {
-            self.set_status(if pushed > 0 { format!("Pushed {pushed} change(s) to \"{board}\"") } else { format!("Up to date with \"{board}\"") });
+            self.tell(on, format!("Opened \"{board}\""));
+        } else if m.mine > 0 && !(first && on.local) {
+            self.tell(on, format!("Connected - sent {} change{} made meanwhile", m.mine, if m.mine == 1 { "" } else { "s" }));
+        } else if !first {
+            self.tell(on, "Back online".to_string());
         }
-        on.pushing = false;
         on.changes = 0;
         self.save_team(on);
     }
@@ -951,8 +1019,7 @@ impl App {
     // Media
     // -----------------------------------------------------------------------
 
-    /// A media we know of from the host: make (or find) its local entry. Uses a file in the
-    /// team folder if it's already there; otherwise it's downloaded when the host has it.
+    /// A media from the server's list: make (or find) its local entry.
     fn placeholder_media(&mut self, on: &mut Online, info: &MediaInfo) -> MediaId {
         if let Some(&mid) = on.media_of.get(&info.key) {
             return mid;
@@ -965,17 +1032,6 @@ impl App {
         on.media_of.insert(info.key.clone(), mid);
         on.key_of.insert(mid, info.key.clone());
         on.infos.insert(info.key.clone(), info.clone());
-        if !on.is_host() && !on.folder.as_os_str().is_empty() {
-            let existing = on.folder.join(crate::online::safe_name(&info.name));
-            if info.size > 0 && std::fs::metadata(&existing).is_ok_and(|m| m.len() == info.size) {
-                self.attach_file(mid, existing);
-                return mid;
-            }
-        }
-        if info.ready && !on.is_host() && on.conn.is_some() {
-            on.want.push(info.key.clone());
-            on.dl_total += 1;
-        }
         mid
     }
 
@@ -1013,15 +1069,40 @@ impl App {
                 .expect("not empty");
             let key = on.want.swap_remove(best);
             let Some(info) = on.infos.get(&key) else { continue };
-            let _ = std::fs::create_dir_all(&on.folder);
-            let dest = crate::online::unique_path(&on.folder, &info.name);
-            conn.download(&key, dest);
+            conn.download(&key, &on.folder, &info.name);
             on.in_flight.insert(key);
         }
     }
 
-    /// The media key for one of our media, announcing it to the host (and sending its bytes)
-    /// the first time. None while it can't be shared yet (still hashing / loading).
+    /// Where a media's bytes are: to upload, how many, and (if they're in a file) for a
+    /// server on this PC. None while we don't have them ourselves.
+    fn source_of(&self, mid: MediaId) -> Option<(UploadSrc, u64, Option<LocalSrc>)> {
+        let file = |path: &PathBuf, offset: u64, len: u64| {
+            let path = path.clone();
+            (UploadSrc::File { path: path.clone(), offset, len }, len, Some(LocalSrc { path, offset, len }))
+        };
+        match &self.media.get(mid)?.origin {
+            Origin::File(p) => Some(file(p, 0, std::fs::metadata(p).ok()?.len())),
+            Origin::Elmb { path, offset, len } => Some(file(path, *offset, *len)),
+            Origin::Memory(b) => Some((UploadSrc::Bytes(b.clone()), b.len() as u64, None)),
+            Origin::Pending => None,
+        }
+    }
+
+    /// Tell the server we have this file; it says `NeedMedia` if it wants it.
+    fn offer(&mut self, on: &mut Online, key: &str, mid: MediaId) {
+        if on.failed.contains(key) {
+            return;
+        }
+        let (Some((_, size, local)), Some(m)) = (self.source_of(mid), self.media.get(mid)) else { return };
+        let media = MediaInfo { key: key.into(), name: m.name.clone(), kind: m.kind.as_str().into(), ext: m.ext.clone(), size, ready: false };
+        on.sending.insert(key.to_string());
+        on.infos.entry(key.to_string()).or_insert_with(|| media.clone());
+        on.send(&Msg::AddMedia { media, local: local.filter(|_| on.local) });
+    }
+
+    /// The media key for one of our media, offering it to the server the first time. None
+    /// while it can't be shared yet (still hashing / loading).
     fn media_key(&mut self, on: &mut Online, mid: MediaId) -> Option<String> {
         if let Some(k) = on.key_of.get(&mid)
             && on.announced.contains(k)
@@ -1046,45 +1127,18 @@ impl App {
             return None;
         };
         let key = hex(&hash);
-        if let Some(&other) = on.media_of.get(&key)
-            && other != mid
-        {
-            // Same file under two local ids: share it once.
-            on.key_of.insert(mid, key.clone());
-            return on.announced.contains(&key).then_some(key);
-        }
         on.key_of.insert(mid, key.clone());
-        on.media_of.insert(key.clone(), mid);
-        if on.conn.is_none() {
-            return Some(key); // offline: announced when we push
+        // (The same file under two local ids is shared once.)
+        on.media_of.entry(key.clone()).or_insert(mid);
+        if on.conn.is_some() && !on.announced.contains(&key) {
+            self.offer(on, &key, mid);
+            on.announced.insert(key.clone());
         }
-        let (size, local, upload) = match &m.origin {
-            Origin::File(p) => {
-                let len = std::fs::metadata(p).map(|md| md.len()).ok()?;
-                (len, Some(LocalSrc { path: p.clone(), offset: 0, len }), UploadSrc::File { path: p.clone(), offset: 0, len })
-            }
-            Origin::Elmb { path, offset, len } => (
-                *len,
-                Some(LocalSrc { path: path.clone(), offset: *offset, len: *len }),
-                UploadSrc::File { path: path.clone(), offset: *offset, len: *len },
-            ),
-            Origin::Memory(b) => (b.len() as u64, None, UploadSrc::Bytes(b.clone())),
-            Origin::Pending => return None,
-        };
-        let info = MediaInfo { key: key.clone(), name: m.name.clone(), kind: m.kind.as_str().into(), ext: m.ext.clone(), size, ready: false };
-        let host = on.is_host();
-        let local = if host { local } else { None };
-        let send_bytes = local.is_none();
-        on.send(&Msg::AddMedia { media: info, local });
-        if send_bytes && let Some(c) = &on.conn {
-            c.upload(key.clone(), upload);
-        }
-        on.announced.insert(key.clone());
         Some(key)
     }
 
     fn rec_from_item(&mut self, on: &mut Online, it: &Item) -> Option<ItemRec> {
-        let mut rec = ItemRec { id: it.id, media: None, x: it.pos.x, y: it.pos.y, w: it.size.x, h: it.size.y, color: None, note: None };
+        let mut rec = plain_rec(it);
         if let Some(n) = &it.note {
             rec.note = Some(proto::NoteRec { text: n.text.clone(), size: n.size, color: n.color });
         } else if it.media == SOLID_MEDIA {
@@ -1111,9 +1165,10 @@ impl App {
     // -----------------------------------------------------------------------
 
     fn save_team(&mut self, on: &mut Online) {
-        if on.is_host() || on.folder.as_os_str().is_empty() || on.board_name.is_empty() {
+        if !on.has_copy() {
             return;
         }
+        on.save_soon = false;
         if let Err(e) = std::fs::create_dir_all(&on.folder) {
             log::warn!("online: can't create {}: {e}", on.folder.display());
             return;
@@ -1138,9 +1193,7 @@ impl App {
             let key = key?;
             on.key_of.insert(it.media, key.clone());
             on.media_of.entry(key.clone()).or_insert(it.media);
-            let mut r = app.rec_from_item_no_media(it);
-            r.media = Some(key);
-            Some(r)
+            Some(ItemRec { media: Some(key), ..plain_rec(it) })
         };
         let cur: Vec<ItemRec> = items.iter().filter_map(|it| to_rec(self, on, it)).collect();
         let base_items: Vec<Item> = on.base_order.iter().filter_map(|id| on.base.get(id).cloned()).collect();
@@ -1169,58 +1222,49 @@ impl App {
                 Some(TeamMedia { info, file })
             })
             .collect();
+        let mut unsaved: Vec<u64> = on.unsaved.iter().flat_map(|(_, ids, _)| ids).chain(&on.carry).copied().collect();
+        unsaved.sort();
+        unsaved.dedup();
         let team = TeamFile {
-            version: 1,
+            version: 2,
             board: on.board_name.clone(),
+            board_id: on.board_id.clone(),
             addr: on.addr.clone(),
             code: on.code.clone(),
+            offline: on.by_choice,
+            asked: on.asked,
             base,
             items: cur,
+            unsaved,
+            unsaved_order: on.carry_order || on.unsaved.iter().any(|u| u.2),
             media,
         };
         let path = on.folder.join("team.json");
-        let tmp = on.folder.join("team.json.tmp");
-        let ok = serde_json::to_vec(&team).ok().is_some_and(|b| std::fs::write(&tmp, b).is_ok() && std::fs::rename(&tmp, &path).is_ok());
-        if !ok {
-            log::warn!("online: couldn't write {}", path.display());
+        let r = serde_json::to_vec(&team).map_err(std::io::Error::other).and_then(|b| crate::online::store::write_whole(&path, &b));
+        if let Err(e) = r {
+            log::warn!("online: couldn't write {}: {e}", path.display());
         }
         on.team_rev = self.board.revision;
         on.team_at = Instant::now();
         self.saved_revision = self.board.revision;
     }
 
-    fn rec_from_item_no_media(&self, it: &Item) -> ItemRec {
-        ItemRec { id: it.id, media: None, x: it.pos.x, y: it.pos.y, w: it.size.x, h: it.size.y, color: None, note: None }
-    }
-
-    /// Guest: "Save local copy" (a normal .elmb, nothing goes to the host).
+    /// "Save local copy" (a normal .elmb, nothing goes to the server).
     pub fn save_local_copy(&mut self) {
         self.save_as();
     }
-
-    pub fn copy_invite(&mut self, link: String) {
-        let ok = arboard::Clipboard::new().and_then(|mut c| c.set_text(link.clone())).is_ok();
-        self.set_status(if ok { format!("Invite link copied: {link}") } else { link });
-    }
-
-    pub fn open_join_dialog(&mut self, invite: String) {
-        self.file_menu_open = false;
-        self.join = Some(JoinDialog { invite, name: self.profile.name.clone(), error: None, copies: team_copies() });
-    }
-
-    /// Join dialog: remember a changed name.
-    pub fn set_profile_name(&mut self, name: &str) {
-        let name = name.trim();
-        if !name.is_empty() && name != self.profile.name {
-            self.profile.name = name.chars().take(40).collect();
-            self.profile.save();
-        }
-    }
 }
 
-impl Online {
-    fn welcomed_or_offline(&self) -> bool {
-        self.welcomed || (self.conn.is_none() && !self.board_name.is_empty())
+/// An item's place and size, without what it shows.
+fn plain_rec(it: &Item) -> ItemRec {
+    ItemRec { id: it.id, media: None, x: it.pos.x, y: it.pos.y, w: it.size.x, h: it.size.y, color: None, note: None }
+}
+
+/// Put a file on the download list.
+fn want(on: &mut Online, key: &str) {
+    if !on.want.iter().any(|k| k == key) && !on.in_flight.contains(key) {
+        on.want.push(key.to_string());
+        on.dl_total += 1;
     }
 }
 
@@ -1228,73 +1272,84 @@ fn new_peer(id: u32, name: String) -> Peer {
     Peer { name, color: PEER_COLORS[(id as usize) % PEER_COLORS.len()], cursor: None, shown: DVec2::ZERO }
 }
 
-/// Our public address, and whether `port` is reachable on it from the internet: ifconfig.co
-/// tries to connect back to us (it only sees our address; nothing else is sent). If that
-/// service is down, the address alone comes from api.ipify.org (reachable = unknown).
-fn check_public(port: u16) -> (Option<String>, Option<bool>) {
-    let curl = |url: &str, json: bool| -> Option<Vec<u8>> {
-        let mut c = std::process::Command::new("curl.exe");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        c.args(["-sS", "-f", "-m", "12", "-A", "elmntl-board-online"]);
-        if json {
-            c.args(["-H", "Accept: application/json"]);
-        }
-        let out = c.arg(url).output().ok()?;
-        out.status.success().then_some(out.stdout)
-    };
-    if let Some(b) = curl(&format!("https://ifconfig.co/port/{port}"), true)
-        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b)
-        && let Some(ip) = v["ip"].as_str()
-    {
-        return (Some(ip.to_string()), v["reachable"].as_bool());
-    }
-    let ip = curl("https://api.ipify.org", false)
-        .and_then(|b| String::from_utf8(b).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| s.parse::<std::net::IpAddr>().is_ok());
-    (ip, None)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl App {
-    /// On quit: remember the board this PC was sharing, so it's shared again next launch
-    /// (teammates' apps reconnect by themselves).
-    pub(super) fn remember_sharing(&self) {
-        let file = crate::ffmpeg::app_dir().join("sharing.json");
-        let path = self.online.as_ref().filter(|o| o.is_host()).and_then(|o| {
-            if o.doc == self.media.owner {
-                self.current_file.clone()
-            } else {
-                self.tabs.iter().flatten().find(|d| d.id == o.doc).and_then(|d| d.current_file.clone())
-            }
-        });
-        match path {
-            Some(p) => {
-                let _ = std::fs::write(&file, serde_json::json!({ "path": p }).to_string());
-            }
-            None => {
-                let _ = std::fs::remove_file(&file);
-            }
-        }
+    fn item(id: u64, x: f64) -> Item {
+        Item { id, media: SOLID_MEDIA, pos: DVec2::new(x, 0.0), size: DVec2::ONE, color: [1.0; 3], note: None }
     }
 
-    /// On launch, after the tabs are back: share the board that was shared at quit.
-    pub(super) fn resume_sharing(&mut self) {
-        let file = crate::ffmpeg::app_dir().join("sharing.json");
-        let Some(path) = std::fs::read(&file)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v["path"].as_str().map(PathBuf::from))
-        else {
-            return;
-        };
-        let _ = std::fs::remove_file(&file);
-        if self.current_file.as_deref().is_some_and(|p| crate::recent::same(p, &path)) && self.online.is_none() {
-            log::info!("online: sharing {} again (it was shared at quit)", path.display());
-            self.host_online();
-        }
+    /// Run the merge on a real board; gives (id, x) in draw order, and how many changes of
+    /// ours it found.
+    fn merged(ours: &[Item], base: &[Item], carry: &[u64], carry_order: bool, main: &[Item]) -> (Vec<(u64, f64)>, usize) {
+        let mut b = Board::new();
+        b.apply_remote(ours.to_vec(), &HashSet::new(), None);
+        let base_map = base.iter().map(|it| (it.id, it.clone())).collect();
+        let order: Vec<u64> = base.iter().map(|it| it.id).collect();
+        let m = merge_offline(b.items(), &base_map, &order, &carry.iter().copied().collect(), carry_order, main);
+        b.apply_remote(m.apply, &m.remove, Some(&m.order));
+        (b.items().iter().map(|it| (it.id, it.pos.x)).collect(), m.mine)
+    }
+
+    #[test]
+    fn offline_work_goes_on_top() {
+        let base = [item(1, 0.0), item(2, 0.0), item(3, 0.0)];
+        // Offline we moved 1, deleted 2, added 9. Meanwhile others moved 3 and added 4.
+        let ours = [item(1, 50.0), item(3, 0.0), item(9, 9.0)];
+        let main = [item(1, 0.0), item(2, 0.0), item(3, 7.0), item(4, 4.0)];
+        let (got, mine) = merged(&ours, &base, &[], false, &main);
+        assert_eq!(got, [(1, 50.0), (3, 7.0), (4, 4.0), (9, 9.0)]);
+        assert_eq!(mine, 3);
+    }
+
+    #[test]
+    fn untouched_boards_follow_the_server() {
+        let base = [item(1, 0.0), item(2, 0.0)];
+        let main = [item(3, 3.0), item(2, 8.0)]; // 1 deleted, 2 moved, 3 added below
+        let (got, mine) = merged(&base, &base, &[], false, &main);
+        assert_eq!(got, [(3, 3.0), (2, 8.0)]);
+        assert_eq!(mine, 0);
+    }
+
+    /// The server crashed before it saved what we had sent: it isn't lost, and what the
+    /// server doesn't know isn't taken for deleted.
+    #[test]
+    fn sent_but_unsaved_work_comes_back() {
+        // `base` already has our changes (moved 1, added 5, deleted 2): they were sent.
+        let base = [item(1, 50.0), item(5, 5.0)];
+        let main = [item(1, 0.0), item(2, 0.0)];
+        let (got, mine) = merged(&base, &base, &[1, 2, 5], false, &main);
+        assert_eq!(got, [(1, 50.0), (5, 5.0)]);
+        assert_eq!(mine, 3);
+        // The same when the server had saved them after all: nothing left to send.
+        let (got, mine) = merged(&base, &base, &[1, 2, 5], false, &base);
+        assert_eq!((got.len(), mine), (2, 0));
+    }
+
+    #[test]
+    fn our_order_is_kept() {
+        let base = [item(1, 0.0), item(2, 0.0), item(3, 0.0)];
+        let ours = [item(3, 0.0), item(1, 0.0), item(2, 0.0)]; // 3 sent to the back
+        let main = [item(1, 0.0), item(2, 0.0), item(3, 0.0), item(4, 0.0)];
+        let ids = |(v, _): (Vec<(u64, f64)>, usize)| v.into_iter().map(|p| p.0).collect::<Vec<_>>();
+        assert_eq!(ids(merged(&ours, &base, &[], false, &main)), [3, 1, 2, 4]);
+        assert_eq!(ids(merged(&ours, &ours, &[], true, &main)), [3, 1, 2, 4], "sent, but not saved");
+        assert_eq!(ids(merged(&ours, &ours, &[], false, &main)), [1, 2, 3, 4], "someone else changed it");
+    }
+
+    /// A shared .elmb: the server's board starts empty, ours goes in whole.
+    #[test]
+    fn sharing_fills_the_empty_board() {
+        let ours = [item(1, 1.0), item(2, 2.0)];
+        let (got, mine) = merged(&ours, &[], &[], false, &[]);
+        assert_eq!((got.len(), mine), (2, 2));
+    }
+
+    #[test]
+    fn retries_go_on_forever() {
+        assert_eq!(retry_delay(1, false), Duration::from_secs(1));
+        assert_eq!(retry_delay(1000, false), Duration::from_secs(15));
+        assert_eq!(retry_delay(1000, true), Duration::from_secs(2));
     }
 }

@@ -46,16 +46,22 @@ pub struct UiActions {
     pub open_crop: Option<(crate::board::ItemId, MediaId)>,
     pub crop_commit: bool,
     pub crop_close: bool,
-    /// Online: share this board / open the join dialog / join (invite, name) / open a team
-    /// copy / stop sharing or go offline / push offline changes / save as .elmb / copy link.
-    pub host_online: bool,
+    /// Online: share this board / open the join dialog / join a studio (link, name) / open
+    /// one of its boards (id) / the live version of an opened file / forget a studio / start
+    /// this PC's server / open a team copy / go offline / push offline changes / save as
+    /// .elmb / copy the studio link.
+    pub share_online: bool,
     pub join_dialog: bool,
     pub join: Option<(String, String)>,
+    pub open_live: Option<String>,
+    pub open_live_version: bool,
+    pub forget_studio: Option<usize>,
+    pub start_server: bool,
     pub open_team_copy: Option<std::path::PathBuf>,
     pub leave_online: bool,
     pub push_online: bool,
     pub save_local_copy: bool,
-    pub copy_invite: Option<String>,
+    pub copy_link: Option<String>,
     /// "Update to Vx" clicked.
     pub update: bool,
 }
@@ -77,14 +83,18 @@ impl UiActions {
             || self.open_crop.is_some()
             || self.crop_commit
             || self.crop_close
-            || self.host_online
+            || self.share_online
+            || self.open_live.is_some()
+            || self.open_live_version
+            || self.forget_studio.is_some()
+            || self.start_server
             || self.join_dialog
             || self.join.is_some()
             || self.open_team_copy.is_some()
             || self.leave_online
             || self.push_online
             || self.save_local_copy
-            || self.copy_invite.is_some()
+            || self.copy_link.is_some()
             || self.update
     }
 }
@@ -120,6 +130,7 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     draw_online_bar(app, &ctx, &mut actions);
     draw_join(app, &ctx, &mut actions);
     draw_save_prompt(app, &ctx, &mut actions);
+    draw_live_prompt(app, &ctx, &mut actions);
     draw_update_popup(app, &ctx, &mut actions);
     draw_note_editor(app, &ctx, ppp, &mut actions);
 
@@ -345,25 +356,82 @@ fn draw_file_panel(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
                         app.file_menu_open = false;
                     }
                 }
-                // Online.
-                let here = app.online_here().map(|o| o.is_host());
-                let share = match here {
-                    Some(true) => ("Stop sharing", "Disconnect everyone from this board"),
-                    _ => ("Share online", "Teammates can join this board live (invite link)"),
-                };
-                if row(ui, share.0, "", false).on_hover_text(share.1).clicked() {
-                    if here == Some(true) {
-                        actions.leave_online = true;
-                    } else {
-                        actions.host_online = true;
-                    }
+                // Online: share this board, the studios' boards, join.
+                if app.online_here().is_none()
+                    && row(ui, "Share online", "", false)
+                        .on_hover_text("Teammates with your studio link can open this board and work on it live")
+                        .clicked()
+                {
+                    actions.share_online = true;
                     app.file_menu_open = false;
                 }
-                if row(ui, "Join online board", "", false)
-                    .on_hover_text("Open a teammate's board from an invite link, or your offline team copies")
+                if row(ui, "Join studio", "", false)
+                    .on_hover_text("Paste a studio link once: its boards show up in this menu")
                     .clicked()
                 {
                     actions.join_dialog = true;
+                    app.file_menu_open = false;
+                }
+                let line = |ui: &mut egui::Ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(width, 19.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(Pos2::new(r.left(), r.top() + 9.0), Vec2::new(width, 1.0)),
+                        0.0,
+                        theme::DARK_GREY,
+                    );
+                };
+                let mut close = false;
+                for (i, st) in app.studios.iter().enumerate() {
+                    line(ui);
+                    let title = if st.local { "Studio boards (this PC)" } else { "Studio boards" };
+                    let state = match &st.link {
+                        crate::app::Link::Live => "",
+                        _ if st.refused => "not connected",
+                        _ if st.local => "server is off",
+                        _ => "connecting…",
+                    };
+                    let resp = row(ui, title, state, true);
+                    match &st.link {
+                        _ if st.local => {
+                            let tip = if st.live() { "Click to open the board server's window" } else { "Click to start the board server" };
+                            if resp.on_hover_text(tip).clicked() {
+                                actions.start_server = true;
+                                close = true;
+                            }
+                        }
+                        link => {
+                            let why = match link {
+                                crate::app::Link::Offline(r) => format!("{r}\n"),
+                                _ => String::new(),
+                            };
+                            resp.on_hover_text(format!("{why}Right-click: remove this studio from the menu")).context_menu(|ui| {
+                                if ui.button("Remove studio").clicked() {
+                                    actions.forget_studio = Some(i);
+                                    ui.close();
+                                }
+                            });
+                        }
+                    }
+                    if st.live() && st.boards.is_empty() {
+                        row(ui, "No shared boards yet", "", true);
+                    }
+                    for b in &st.boards {
+                        let people = match b.people.len() {
+                            0 => String::new(),
+                            1..=2 => b.people.join(", "),
+                            n => format!("{}, {} +{}", b.people[0], b.people[1], n - 2),
+                        };
+                        let tip = match b.people.len() {
+                            0 => format!("{} files", b.files),
+                            _ => format!("{} files. Here now: {}", b.files, b.people.join(", ")),
+                        };
+                        if row(ui, &b.name, &people, false).on_hover_text(tip).clicked() {
+                            actions.open_live = Some(b.id.clone());
+                            close = true;
+                        }
+                    }
+                }
+                if close {
                     app.file_menu_open = false;
                 }
                 // Divider.
@@ -857,11 +925,19 @@ fn work_notes(app: &App) -> (Vec<String>, Option<String>) {
         && o.downloading()
     {
         notes.push(format!(
-            "getting media from the host {}/{} ({:.0} MB)",
+            "getting media {}/{} ({:.0} MB)",
             o.dl_done,
             o.dl_total.max(o.dl_done),
             o.received_bytes() as f64 / 1e6
         ));
+    }
+    if let Some(o) = app.online_here()
+        && o.sending() > 0
+    {
+        notes.push(format!("sending media {}/{}", o.sent, o.sent + o.sending()));
+    }
+    if let Some(s) = &app.share {
+        notes.push(format!("putting \"{}\" online…", s.name));
     }
     let loading = app.loader.in_flight + app.video_jobs.preparing;
     if loading > 0 {
@@ -1564,7 +1640,7 @@ fn draw_cursors(app: &App, ctx: &egui::Context) {
 }
 
 /// A small text button inside the online bar. `accent` = lilac (the main action).
-fn bar_button(ui: &mut egui::Ui, label: &str, accent: bool) -> egui::Response {
+pub(crate) fn bar_button(ui: &mut egui::Ui, label: &str, accent: bool) -> egui::Response {
     let ctx = ui.ctx().clone();
     let dark = Color32::from_rgb(0x14, 0x12, 0x22);
     let g = galley(&ctx, label, theme::rubik(14.0), if accent { dark } else { theme::WHITE });
@@ -1582,53 +1658,55 @@ fn bar_button(ui: &mut egui::Ui, label: &str, accent: bool) -> egui::Response {
 
 /// Top centre while the showing board is online: state, who's here, and its actions.
 fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
+    use crate::app::Link;
     let Some(on) = app.online_here() else { return };
     let tex = backdrop(app, true);
     let time = ctx.input(|i| i.time) as f32;
-    let reconnecting = on.auto && on.link != crate::app::Link::Live;
-    let (dot, label) = match &on.link {
-        _ if reconnecting => {
-            ctx.request_repaint();
-            (theme::LILAC.gamma_multiply(0.45 + 0.4 * (time * 3.0).sin().abs()), "Reconnecting…".to_string())
-        }
-        crate::app::Link::Live if on.is_host() => (theme::LILAC, "Sharing".to_string()),
-        crate::app::Link::Live => (theme::LILAC, "Live".to_string()),
-        crate::app::Link::Connecting => {
-            ctx.request_repaint();
-            (theme::LILAC.gamma_multiply(0.45 + 0.4 * (time * 5.0).sin().abs()), "Connecting…".to_string())
-        }
-        crate::app::Link::Offline(_) if on.is_host() => (theme::GREY, "Not shared".to_string()),
-        crate::app::Link::Offline(_) => (
-            theme::GREY,
-            match on.changes {
-                0 => "Offline copy".to_string(),
-                1 => "Offline copy · 1 change".to_string(),
-                n => format!("Offline copy · {n} changes"),
-            },
-        ),
+    let live = on.link == Link::Live;
+    let waiting = on.auto && !live;
+    let server_off = waiting && on.local && !app.studios.iter().any(|s| s.local && s.live());
+    let copy = |what: &str| match on.changes {
+        0 => what.to_string(),
+        1 => format!("{what} · 1 change"),
+        n => format!("{what} · {n} changes"),
+    };
+    let (dot, label) = if live {
+        (theme::LILAC, "Live".to_string())
+    } else if server_off {
+        (theme::GREY, copy("Server is off"))
+    } else if waiting {
+        ctx.request_repaint();
+        let t = if on.ever_live { copy("Reconnecting…") } else { copy("Connecting…") };
+        (theme::LILAC.gamma_multiply(0.45 + 0.4 * (time * 3.0).sin().abs()), t)
+    } else {
+        (theme::GREY, copy("Offline copy"))
     };
     let reason = match &on.link {
-        crate::app::Link::Offline(r) => Some(r.clone()),
+        Link::Offline(r) => Some(r.clone()),
         _ => None,
     };
+    // Not by choice: say why without hovering.
+    let why = reason.clone().filter(|_| !on.auto && !on.by_choice);
     let peers: Vec<(String, Color32)> = on.peers.values().map(|p| (p.name.clone(), p.color)).collect();
-    let is_host = on.is_host();
-    let live = on.link == crate::app::Link::Live;
-    let offline = reason.is_some() && !reconnecting;
-    let invites: Vec<(&'static str, String)> = on.invites().to_vec();
-    let my_invite = on.invite();
+    let old_copy = on.old_copy();
+    let link = live.then(|| (on.addr.clone(), on.code.clone()));
 
     egui::Area::new(egui::Id::unique("online-bar")).anchor(Align2::CENTER_TOP, [0.0, 30.0]).show(ctx, |ui| {
+        ui.set_max_width(1000.0); // areas start from last frame's size; don't wrap
         let bg = ui.painter().add(egui::Shape::Noop);
         let frame = egui::Frame::NONE.inner_margin(egui::Margin { left: 14, right: 6, top: 6, bottom: 6 }).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
             ui.horizontal(|ui| {
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(10.0, 28.0), egui::Sense::hover());
                 ui.painter().circle_filled(r.center(), 4.0, dot);
-                if let Some(why) = &reason {
-                    resp.on_hover_text(why.as_str());
+                let state = ui.label(egui::RichText::new(label).font(theme::rubik(14.0)).color(theme::WHITE));
+                if let Some(r) = &reason {
+                    resp.on_hover_text(r.as_str());
+                    state.on_hover_text(r.as_str());
                 }
-                ui.label(egui::RichText::new(label).font(theme::rubik(14.0)).color(theme::WHITE));
+                if let Some(w) = &why {
+                    ui.label(egui::RichText::new(w.as_str()).font(theme::rubik(13.0)).color(theme::GREY));
+                }
                 if !peers.is_empty() {
                     ui.add_space(4.0);
                     for (name, color) in peers.iter().take(5) {
@@ -1643,52 +1721,76 @@ fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
                     }
                 }
                 ui.add_space(4.0);
-                if is_host {
-                    if let Some((_, i)) = invites.first()
-                        && bar_button(ui, "Copy invite", true)
-                            .on_hover_text(format!("{i}\n(one link: internet + same network; the app tries every address)"))
-                            .clicked()
+                if live || waiting {
+                    if server_off && bar_button(ui, "Start server", true).clicked() {
+                        actions.start_server = true;
+                    }
+                    if let Some((addr, code)) = &link
+                        && bar_button(ui, "Copy link", false).on_hover_text("The studio link: teammates paste it once").clicked()
                     {
-                        actions.copy_invite = Some(i.clone());
+                        actions.copy_link = Some(app.studio_link(addr, code));
                     }
-                    if bar_button(ui, "Stop sharing", false).on_hover_text("Disconnects everyone").clicked() {
-                        actions.leave_online = true;
-                    }
-                } else if reconnecting {
                     if bar_button(ui, "Disconnect", false)
-                        .on_hover_text("Stop reconnecting and keep working on your own copy (push your changes later)")
+                        .on_hover_text("Keep working on your own copy; push your changes to the live board later")
                         .clicked()
                     {
                         actions.leave_online = true;
                     }
-                } else if offline {
-                    if bar_button(ui, "Push update to main", true)
-                        .on_hover_text("Connect to the host and add your changes to their board (the host must be sharing it)")
-                        .clicked()
+                } else {
+                    if !old_copy
+                        && bar_button(ui, "Push update to main", true)
+                            .on_hover_text("Connect again and add your changes to the live board")
+                            .clicked()
                     {
                         actions.push_online = true;
                     }
                     if bar_button(ui, "Save local copy", false)
-                        .on_hover_text("Save your version as a normal .elmb board (nothing goes to the host)")
+                        .on_hover_text("Save your version as a normal .elmb board (nothing goes to the server)")
                         .clicked()
                     {
                         actions.save_local_copy = true;
-                    }
-                } else {
-                    if live && bar_button(ui, "Copy invite", false).on_hover_text(my_invite.clone()).clicked() {
-                        actions.copy_invite = Some(my_invite.clone());
-                    }
-                    if bar_button(ui, "Disconnect", false)
-                        .on_hover_text("Leave the live board: your copy stays on this PC, push your changes to the host later")
-                        .clicked()
-                    {
-                        actions.leave_online = true;
                     }
                 }
             });
         });
         ui.painter().set(bg, glass(ctx, &tex, frame.response.rect, 12.0, theme::FILE_PANEL));
     });
+}
+
+/// An .elmb that was shared was opened: the live board is the current version.
+fn draw_live_prompt(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
+    let Some(p) = &app.live_prompt else { return };
+    let frame = egui::Frame::NONE
+        .fill(Color32::from_rgb(0x12, 0x13, 0x16))
+        .stroke(Stroke::new(1.0, theme::ZOOM_BORDER))
+        .corner_radius(20.0)
+        .inner_margin(egui::Margin::same(24));
+    let name = p.name.clone();
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::unique("live-version")).backdrop_color(Color32::from_black_alpha(150)).frame(frame);
+    let resp = modal.show(ctx, |ui| {
+        ui.set_width(420.0);
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        ui.label(egui::RichText::new(format!("\"{name}\" is online")).font(theme::rubik(18.0)).color(theme::WHITE));
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new("This file is how the board was when you shared it. Changes made since then are only in the live version.")
+                .font(theme::rubik(14.0))
+                .color(theme::GREY),
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if bar_button(ui, "Open live version", true).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                actions.open_live_version = true;
+            }
+            if bar_button(ui, "Keep this file", false).clicked() {
+                close = true;
+            }
+        });
+    });
+    if (close || resp.should_close()) && !actions.open_live_version {
+        app.live_prompt = None;
+    }
 }
 
 /// A new version is out: one button updates and reopens the app (Save questions first).
@@ -1767,7 +1869,7 @@ fn draw_save_prompt(app: &mut App, ctx: &egui::Context, actions: &mut UiActions)
     let resp = modal.show(ctx, |ui| {
         ui.set_width(420.0);
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-        ui.label(egui::RichText::new(format!("Joined \"{board}\"")).font(theme::rubik(18.0)).color(theme::WHITE));
+        ui.label(egui::RichText::new(format!("Opened \"{board}\"")).font(theme::rubik(18.0)).color(theme::WHITE));
         ui.add_space(2.0);
         ui.label(
             egui::RichText::new("Save it as a board file on this PC now? You can also do it later with File > Save a copy. Live changes keep coming in either way.")
@@ -1790,7 +1892,7 @@ fn draw_save_prompt(app: &mut App, ctx: &egui::Context, actions: &mut UiActions)
     }
 }
 
-/// File > Join online board: paste an invite link, or open a team copy saved on this PC.
+/// File > Join studio: paste the studio link, or open an offline copy saved on this PC.
 fn draw_join(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
     let Some(d) = app.join.as_mut() else { return };
     let frame = egui::Frame::NONE
@@ -1803,9 +1905,9 @@ fn draw_join(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
     let resp = modal.show(ctx, |ui| {
         ui.set_width(460.0);
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-        ui.label(egui::RichText::new("Join online board").font(theme::rubik(18.0)).color(theme::WHITE));
+        ui.label(egui::RichText::new("Join a studio").font(theme::rubik(18.0)).color(theme::WHITE));
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("Invite link (from the host: File > Share online)").font(theme::rubik(13.0)).color(theme::GREY));
+        ui.label(egui::RichText::new("Studio link (from the host, you need it once)").font(theme::rubik(13.0)).color(theme::GREY));
         let field = |ui: &mut egui::Ui, text: &mut String, hint: &str| {
             ui.add(
                 egui::TextEdit::singleline(text)
@@ -1815,8 +1917,8 @@ fn draw_join(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
                     .margin(egui::Margin::symmetric(10, 8)),
             )
         };
-        let invite = field(ui, &mut d.invite, "elmntl://...");
-        if d.invite.is_empty() && !invite.has_focus() && ctx.memory(|m| m.focused().is_none()) {
+        let invite = field(ui, &mut d.link, "elmntl://...");
+        if d.link.is_empty() && !invite.has_focus() && ctx.memory(|m| m.focused().is_none()) {
             invite.request_focus();
         }
         ui.label(egui::RichText::new("Your name (others see it on your cursor)").font(theme::rubik(13.0)).color(theme::GREY));
@@ -1828,7 +1930,7 @@ fn draw_join(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if bar_button(ui, "Join", true).clicked() || enter {
-                actions.join = Some((d.invite.clone(), d.name.clone()));
+                actions.join = Some((d.link.clone(), d.name.clone()));
             }
             if bar_button(ui, "Cancel", false).clicked() {
                 close = true;
@@ -1840,11 +1942,12 @@ fn draw_join(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
             ui.painter().rect_filled(r, 0.0, theme::DARK_GREY);
             ui.add_space(4.0);
             ui.label(
-                egui::RichText::new("Your team copies on this PC (open them offline, push changes later)")
+                egui::RichText::new("Your offline copies on this PC")
                     .font(theme::rubik(13.0))
                     .color(theme::GREY),
             );
-            for (board, path, changes) in d.copies.clone() {
+            for sync_copy in &d.copies {
+                let (board, path, changes) = (&sync_copy.board, &sync_copy.path, sync_copy.changes);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(board.as_str()).font(theme::rubik(15.0)).color(theme::WHITE));
                     if changes > 0 {

@@ -17,6 +17,11 @@ use serde::{Deserialize, Serialize};
 /// 3: the board server: many boards behind one studio link, resumable files.
 pub const VERSION: u32 = 3;
 pub const DEFAULT_PORT: u16 = 47800;
+
+/// The port we use (ELMNTL_PORT: another one, for test copies on one PC).
+pub fn port() -> u16 {
+    std::env::var("ELMNTL_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT)
+}
 /// Media files travel in pieces this big (keeps memory flat however big the clip is).
 pub const CHUNK: usize = 256 * 1024;
 const MAX_FRAME: usize = 256 * 1024 * 1024;

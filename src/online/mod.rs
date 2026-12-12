@@ -4,13 +4,14 @@
 //! address helpers. The app side lives in `app/sync.rs` and `app/studio.rs`.
 
 pub mod client;
+pub mod config;
 pub mod net;
 pub mod proto;
 pub mod server;
 pub mod store;
 
 use std::io::{BufWriter, Write};
-use std::net::{IpAddr, TcpStream, UdpSocket};
+use std::net::TcpStream;
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 
@@ -96,29 +97,6 @@ pub fn random_code() -> String {
         .collect()
 }
 
-/// This PC's addresses teammates can reach: (label, ip). The local network one, and the
-/// Tailscale one (100.64.0.0/10) when Tailscale is running. Found by asking the OS which
-/// address it would send from (no packets are sent).
-pub fn reachable_addresses() -> Vec<(&'static str, IpAddr)> {
-    let probe = |target: &str| -> Option<IpAddr> {
-        let s = UdpSocket::bind("0.0.0.0:0").ok()?;
-        s.connect(target).ok()?;
-        Some(s.local_addr().ok()?.ip())
-    };
-    let is_tailscale = |ip: &IpAddr| matches!(ip, IpAddr::V4(v) if v.octets()[0] == 100 && (v.octets()[1] & 0xc0) == 64);
-    let mut out = Vec::new();
-    if let Some(ip) = probe("100.100.100.100:53").filter(is_tailscale) {
-        out.push(("Tailscale", ip));
-    }
-    if let Some(ip) = probe("8.8.8.8:53").filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !is_tailscale(ip)) {
-        out.push(("Same network", ip));
-    }
-    if out.is_empty() {
-        out.push(("This PC only", IpAddr::from([127, 0, 0, 1])));
-    }
-    out
-}
-
 /// A file name that's safe on every OS (the original name comes from someone else's PC).
 pub fn safe_name(name: &str) -> String {
     let s: String = name
@@ -191,26 +169,9 @@ impl Profile {
     }
 }
 
-/// The join code for a board this PC hosts: the same every time it's shared, so teammates'
-/// offline copies can push to it later. Kept per board in the settings folder.
-pub fn hosting_code(board_key: &str) -> String {
-    let path = crate::ffmpeg::app_dir().join("hosting.json");
-    let mut map: std::collections::BTreeMap<String, String> =
-        std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    if let Some(c) = map.get(board_key) {
-        return c.clone();
-    }
-    let code = random_code();
-    map.insert(board_key.to_string(), code.clone());
-    if let Ok(b) = serde_json::to_vec_pretty(&map) {
-        let _ = std::fs::write(&path, b);
-    }
-    code
-}
-
-/// Where team copies of joined boards live: Documents\ELMNTL Board Online\<board>.
+/// Where team copies of live boards are: Documents\ELMNTL Board Online\<board>.
 pub fn team_root() -> std::path::PathBuf {
-    dirs::document_dir().unwrap_or_else(std::env::temp_dir).join("ELMNTL Board Online")
+    crate::ffmpeg::documents_dir().join("ELMNTL Board Online")
 }
 
 /// Is the file's content what its key (blake3, hex) says?

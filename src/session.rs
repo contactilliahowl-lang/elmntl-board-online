@@ -14,7 +14,12 @@ pub struct Session {
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct SessionTab {
+    /// The .elmb file (empty for a live board).
+    #[serde(default)]
     pub path: PathBuf,
+    /// A live board: its team copy (team.json).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<PathBuf>,
     /// Camera centre (world units) and zoom when the app was closed.
     pub x: f64,
     pub y: f64,
@@ -51,8 +56,9 @@ mod tests {
     fn json_roundtrip() {
         let s = Session {
             tabs: vec![
-                SessionTab { path: PathBuf::from("E:\\Boards\\a.elmb"), x: 10.0, y: -5.5, zoom: 0.25 },
-                SessionTab { path: PathBuf::from("E:\\Boards\\Доска.elmb"), x: 0.0, y: 0.0, zoom: 1.0 },
+                SessionTab { path: PathBuf::from("E:\\Boards\\a.elmb"), live: None, x: 10.0, y: -5.5, zoom: 0.25 },
+                SessionTab { path: PathBuf::from("E:\\Boards\\Доска.elmb"), live: None, x: 0.0, y: 0.0, zoom: 1.0 },
+                SessionTab { path: PathBuf::new(), live: Some(PathBuf::from("E:\\Team\\team.json")), x: 0.0, y: 0.0, zoom: 1.0 },
             ],
             active: Some(1),
         };

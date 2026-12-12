@@ -14,6 +14,7 @@
 //! - `video`  — video tiers, decode sessions, background prep/proxies
 //! - `ffmpeg` — locating/downloading ffmpeg and running it
 //! - `project`— the .elmb single-file board format
+//! - `online` — live boards: server, connections, protocol; `server_app` — the server program
 
 mod app;
 mod blur;
@@ -23,6 +24,7 @@ mod crop;
 mod ffmpeg;
 mod gpu;
 mod grab;
+mod logfile;
 mod media;
 mod notes;
 mod online;
@@ -31,6 +33,7 @@ mod recent;
 mod session;
 mod theme;
 mod render;
+mod server_app;
 mod tools;
 mod ui;
 mod install;
@@ -45,16 +48,18 @@ use winit::window::WindowId;
 fn main() {
     // Settings > Apps > Uninstall.
     if std::env::args().any(|a| a == "--uninstall") {
-        install::run_uninstall();
+        install::run_uninstall(server_app::stop_running);
+        return;
+    }
+    // ELMNTL Board Server (Start menu, Start with Windows, File > Share online).
+    if server_app::wanted() {
+        server_app::run();
         return;
     }
     if install::running_installed() {
         std::thread::spawn(|| install::set_version(env!("CARGO_PKG_VERSION")));
     }
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("warn,elmntl_board_online=info"),
-    )
-    .init();
+    logfile::init("app");
 
     let event_loop = EventLoop::new().expect("failed to create event loop");
     event_loop.set_control_flow(ControlFlow::Wait);

@@ -57,7 +57,7 @@ pub struct Updater {
 }
 
 pub fn enabled() -> bool {
-    cfg!(windows) && (!is_dev_build() || std::env::var("ELMNTL_UPDATE_TEST").is_ok())
+    cfg!(windows) && ((!is_dev_build() && !crate::ffmpeg::test_copy()) || std::env::var("ELMNTL_UPDATE_TEST").is_ok())
 }
 
 fn is_dev_build() -> bool {
@@ -65,14 +65,17 @@ fn is_dev_build() -> bool {
 }
 
 fn work_dir() -> PathBuf {
-    crate::ffmpeg::app_dir().join("update")
+    crate::ffmpeg::app_dir().join(if crate::server_app::wanted() { "update-server" } else { "update" })
 }
 
 impl Updater {
     pub fn new() -> Updater {
         // Leftovers of the last update.
         if let Ok(exe) = std::env::current_exe() {
-            let _ = std::fs::remove_file(old_path(&exe));
+            let olds = exe.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten();
+            for f in olds.map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "old")) {
+                let _ = std::fs::remove_file(f);
+            }
         }
         let _ = std::fs::remove_dir_all(work_dir());
         Updater { state: State::Idle, rx: None, next_check: enabled().then(|| Instant::now() + FIRST_CHECK), popup: false, later_at: None }
@@ -119,6 +122,14 @@ impl Updater {
                 }
                 Some(format!("Update failed: {e}"))
             }
+        }
+    }
+
+    /// Look right now (a studio said this app is too old).
+    pub fn check_now(&mut self) {
+        if enabled() && self.rx.is_none() {
+            self.next_check = Some(Instant::now());
+            self.later_at = self.later_at.and(Instant::now().checked_sub(ASK_AGAIN));
         }
     }
 
@@ -251,14 +262,18 @@ fn install(url: &str, dir: &Path, zip: &Path) -> Result<(), String> {
     let _ = EXE.set(exe.clone());
     let app_dir = exe.parent().ok_or("no app folder")?.to_path_buf();
     let old = old_path(&exe);
-    let _ = std::fs::remove_file(&old);
+    // (An .old one can still be in use: then it's moved out of the way under another name.)
+    if std::fs::remove_file(&old).is_err() && old.exists() {
+        let _ = std::fs::rename(&old, app_dir.join(format!("{:08x}.old", crate::online::random_u64() as u32)));
+    }
     std::fs::rename(&exe, &old).map_err(|e| format!("can't replace the app (is the folder read-only?): {e}"))?;
     if let Err(e) = std::fs::copy(&new_exe, &exe) {
         let _ = std::fs::rename(&old, &exe); // put the old one back
         return Err(format!("can't write the new app: {e}"));
     }
     // ffmpeg + small files: only what's missing (ffmpeg may be in use).
-    for name in ["ffmpeg\\ffmpeg.exe", "icon.ico", "README.txt"] {
+    let extras: &[&str] = if crate::server_app::wanted() { &[] } else { &["ffmpeg\\ffmpeg.exe", "icon.ico", "README.txt"] };
+    for name in extras {
         let (src, dst) = (new_dir.join(name), app_dir.join(name));
         if src.is_file() && (!dst.exists() || !name.starts_with("ffmpeg")) {
             if let Some(d) = dst.parent() {
@@ -277,7 +292,11 @@ pub fn restart_if_asked() {
     if RESTART.load(Ordering::Relaxed)
         && let Some(exe) = EXE.get().cloned().or_else(|| std::env::current_exe().ok())
     {
-        let _ = Command::new(&exe).current_dir(exe.parent().unwrap_or(Path::new("."))).spawn();
+        let mut c = Command::new(&exe);
+        if crate::server_app::wanted() {
+            c.args(["--server", "--tray"]);
+        }
+        let _ = c.current_dir(exe.parent().unwrap_or(Path::new("."))).spawn();
     }
 }
 

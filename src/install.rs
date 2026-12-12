@@ -10,6 +10,9 @@ use std::process::Command;
 
 pub const APP_NAME: &str = "ELMNTL Board Online";
 pub const EXE_NAME: &str = "ELMNTL Board Online.exe";
+/// Programs that start with Windows, and the board server's name there.
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_NAME: &str = "ELMNTL Board Server";
 const REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\ELMNTLBoardOnline";
 
 pub fn install_dir() -> PathBuf {
@@ -79,7 +82,29 @@ pub fn set_version(version: &str) {
     }
 }
 
-/// Start menu + Desktop shortcuts (PowerShell's WScript.Shell; paths go in env vars so
+/// Does the board server start with Windows?
+pub fn autostart() -> bool {
+    let mut q = hidden("reg.exe");
+    q.args(["query", RUN_KEY, "/v", RUN_NAME]);
+    cfg!(windows) && q.output().is_ok_and(|o| o.status.success())
+}
+
+/// Start the board server (this exe) with Windows, or no longer.
+pub fn set_autostart(exe: Option<&Path>) -> Result<(), String> {
+    let mut c = hidden("reg.exe");
+    match exe {
+        Some(exe) => {
+            let line = format!("\"{}\" --server --tray", exe.display());
+            c.args(["add", RUN_KEY, "/v", RUN_NAME, "/t", "REG_SZ", "/d", &line, "/f"]);
+        }
+        None => {
+            c.args(["delete", RUN_KEY, "/v", RUN_NAME, "/f"]);
+        }
+    }
+    run(c)
+}
+
+/// Start menu + Desktop shortcuts, the board server's only in the Start menu (PowerShell's WScript.Shell; paths go in env vars so
 /// spaces and quotes can't break the script).
 pub fn make_shortcuts(dir: &Path) -> Result<(), String> {
     let mut c = hidden("powershell.exe");
@@ -92,7 +117,10 @@ pub fn make_shortcuts(dir: &Path) -> Result<(), String> {
          foreach ($f in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'))) { \
            $l = $s.CreateShortcut((Join-Path $f 'ELMNTL Board Online.lnk')); \
            $l.TargetPath = $env:ELMNTL_EXE; $l.WorkingDirectory = $env:ELMNTL_DIR; \
-           $l.IconLocation = $env:ELMNTL_ICON; $l.Description = 'ELMNTL Board Online'; $l.Save() }",
+           $l.IconLocation = $env:ELMNTL_ICON; $l.Description = 'ELMNTL Board Online'; $l.Save() }; \
+         $l = $s.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs')) 'ELMNTL Board Server.lnk')); \
+         $l.TargetPath = $env:ELMNTL_EXE; $l.Arguments = '--server'; $l.WorkingDirectory = $env:ELMNTL_DIR; \
+         $l.IconLocation = $env:ELMNTL_ICON; $l.Description = 'Keeps shared boards online'; $l.Save()",
     ]);
     run(c)
 }
@@ -104,7 +132,8 @@ fn remove_shortcuts() {
         "-NonInteractive",
         "-Command",
         "foreach ($f in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'))) { \
-           Remove-Item -LiteralPath (Join-Path $f 'ELMNTL Board Online.lnk') -ErrorAction SilentlyContinue }",
+           foreach ($n in @('ELMNTL Board Online.lnk', 'ELMNTL Board Server.lnk')) { \
+             Remove-Item -LiteralPath (Join-Path $f $n) -ErrorAction SilentlyContinue } }",
     ]);
     let _ = run(c);
 }
@@ -112,17 +141,19 @@ fn remove_shortcuts() {
 /// Settings > Apps > Uninstall runs `"<exe>" --uninstall`: ask, then remove the shortcuts,
 /// the Apps entry and the program folder (deleted a moment after this process ends).
 /// Boards, team copies and settings stay.
-pub fn run_uninstall() {
+pub fn run_uninstall(stop_server: impl FnOnce()) {
     let ok = rfd::MessageDialog::new()
         .set_title("Uninstall ELMNTL Board Online")
         .set_description(
-            "Remove ELMNTL Board Online from this PC?\n\nYour boards (.elmb files) and team copies in Documents stay.",
+            "Remove ELMNTL Board Online from this PC?\n\nThe board server on this PC stops too, if you use it. Your boards (.elmb files), shared boards and team copies stay.",
         )
         .set_buttons(rfd::MessageButtons::OkCancel)
         .show();
     if ok != rfd::MessageDialogResult::Ok {
         return;
     }
+    stop_server();
+    let _ = set_autostart(None);
     remove_shortcuts();
     let mut c = hidden("reg.exe");
     c.args(["delete", REG_KEY, "/f"]);
