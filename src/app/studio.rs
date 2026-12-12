@@ -1,0 +1,498 @@
+//! Studios: board servers this PC knows (its own, and joined ones). The app keeps one light
+//! connection to each (the "lobby") for the list of shared boards and who is on them; the
+//! boards themselves are in `sync.rs`.
+
+use super::sync::{Link, retry_delay};
+use super::*;
+use crate::online::client::{Conn, Event, Target};
+use crate::online::config::{self, Joined, ServerConfig};
+use crate::online::proto::{self, BoardInfo, Msg, RefuseKind};
+
+/// How often the app looks whether this PC has a board server now.
+const LOOK_EVERY: Duration = Duration::from_secs(2);
+
+pub struct Studio {
+    pub addr: String,
+    pub code: String,
+    /// The server on this PC.
+    pub local: bool,
+    pub link: Link,
+    pub boards: Vec<BoardInfo>,
+    /// It said no for good (link was reset, versions don't match).
+    pub refused: bool,
+    conn: Option<Conn>,
+    retry_at: Option<Instant>,
+    tries: u32,
+}
+
+impl Studio {
+    fn new(addr: String, code: String, local: bool) -> Studio {
+        Studio {
+            addr,
+            code,
+            local,
+            link: Link::Connecting,
+            boards: Vec::new(),
+            refused: false,
+            conn: None,
+            retry_at: Some(Instant::now()),
+            tries: 0,
+        }
+    }
+
+    pub fn live(&self) -> bool {
+        self.link == Link::Live
+    }
+}
+
+/// File > Share online, until the board is on the server.
+pub struct Share {
+    doc: u64,
+    pub name: String,
+    size: u64,
+    /// The server was asked to make the board.
+    asked: bool,
+    since: Instant,
+}
+
+/// Join dialog state (File > Join studio, or Ctrl+V of a studio link).
+pub struct JoinDialog {
+    pub link: String,
+    pub name: String,
+    pub error: Option<String>,
+    /// Copies on this PC that don't connect by themselves.
+    pub copies: Vec<sync::TeamCopy>,
+}
+
+/// Opened an .elmb that was shared: "Open the live version?"
+pub struct LivePrompt {
+    pub name: String,
+    pub board: String,
+}
+
+/// Where to connect for this studio, and the token when its server is on this PC.
+pub(super) fn target(addr: &str, code: &str) -> (Target, Option<String>) {
+    match ServerConfig::load().filter(|c| c.code.eq_ignore_ascii_case(code)) {
+        Some(c) => (Target { addr: format!("127.0.0.1:{}", proto::port()), find: false }, Some(c.token)),
+        None => (Target { addr: addr.to_string(), find: true }, None),
+    }
+}
+
+impl App {
+    /// On launch.
+    pub(super) fn load_studios(&mut self) {
+        self.studios = config::load_joined().into_iter().map(|j| Studio::new(j.addr, j.code, false)).collect();
+        self.look_for_local();
+    }
+
+    /// The server on this PC, if it was ever set up, is a studio without joining it.
+    fn look_for_local(&mut self) {
+        self.looked_local = Instant::now();
+        let cfg = ServerConfig::load();
+        let same = |s: &Studio| cfg.as_ref().is_some_and(|c| c.code.eq_ignore_ascii_case(&s.code));
+        self.studios.retain(|s| !s.local || same(s)); // (its link was reset)
+        let Some(cfg) = &cfg else { return };
+        if !self.studios.iter().any(|s| s.local) {
+            self.studios.retain(|s| !s.code.eq_ignore_ascii_case(&cfg.code)); // joined through the link
+            let addr = cfg.web_name.clone().or(cfg.public_ip.clone()).unwrap_or_else(|| "127.0.0.1".into());
+            self.studios.insert(0, Studio::new(format!("{addr}:{}", proto::port()), cfg.code.clone(), true));
+        }
+    }
+
+    /// The link of the studio a board is on (to copy).
+    pub fn studio_link(&self, addr: &str, code: &str) -> String {
+        match ServerConfig::load().filter(|c| c.code.eq_ignore_ascii_case(code)).and_then(|c| c.link()) {
+            Some(link) => link,
+            None => proto::link(addr, code),
+        }
+    }
+
+    pub(super) fn pump_studios(&mut self) {
+        self.test_hooks();
+        if self.looked_local.elapsed() > LOOK_EVERY {
+            self.look_for_local();
+        }
+        for i in 0..self.studios.len() {
+            let s = &self.studios[i];
+            if s.conn.is_none() && !s.refused && s.retry_at.is_some_and(|t| Instant::now() >= t) {
+                let (target, token) = target(&s.addr, &s.code);
+                let hello = Msg::Hello {
+                    version: proto::VERSION,
+                    code: s.code.clone(),
+                    name: self.profile.name.clone(),
+                    local_token: token,
+                    open: None,
+                };
+                let conn = Conn::connect(target, hello, self.waker());
+                let s = &mut self.studios[i];
+                s.conn = Some(conn);
+                s.retry_at = None;
+            }
+            while let Some(ev) = self.studios.get(i).and_then(|s| s.conn.as_ref()).and_then(|c| c.events.try_recv().ok()) {
+                self.on_lobby_event(i, ev);
+            }
+        }
+        self.pump_share();
+    }
+
+    fn on_lobby_event(&mut self, i: usize, ev: Event) {
+        let s = &mut self.studios[i];
+        match ev {
+            Event::Msg(Msg::Boards { boards }) => {
+                if !s.live() {
+                    log::info!("online: studio {} has {} boards", if s.local { "on this PC" } else { &s.addr }, boards.len());
+                }
+                s.link = Link::Live;
+                s.tries = 0;
+                s.boards = boards;
+                self.wake_boards(i);
+            }
+            Event::Msg(Msg::Created { id, name }) => self.shared(i, id, name),
+            Event::Msg(Msg::CreateFailed { reason }) => {
+                self.share = None;
+                self.set_status(format!("Couldn't share: {reason}"));
+            }
+            Event::Refused { reason, kind } => {
+                log::info!("online: the studio said no ({kind:?}): {reason}");
+                s.conn = None;
+                s.boards.clear();
+                s.refused = matches!(kind, RefuseKind::Code | RefuseKind::AppOld);
+                if !s.refused {
+                    s.retry_at = Some(Instant::now() + Duration::from_secs(60));
+                }
+                s.link = Link::Offline(reason.clone());
+                if kind == RefuseKind::AppOld {
+                    self.updater.check_now();
+                }
+                self.set_status(reason);
+            }
+            Event::Closed(reason) => {
+                if s.live() {
+                    log::info!("online: studio connection lost: {reason}");
+                }
+                s.conn = None;
+                s.boards.clear();
+                s.tries += 1;
+                let d = retry_delay(s.tries, s.local);
+                s.retry_at = Some(Instant::now() + d);
+                s.link = Link::Offline(reason);
+                self.wake_in(d);
+            }
+            _ => {}
+        }
+    }
+
+    /// The studio's list came: tabs of its boards that are waiting connect right away, also
+    /// ones that were refused before (shared again, or the studio has a new link).
+    fn wake_boards(&mut self, i: usize) {
+        let s = &self.studios[i];
+        let (addr, code) = (s.addr.clone(), s.code.clone());
+        let ids: HashSet<String> = s.boards.iter().map(|b| b.id.clone()).collect();
+        let waiting = |o: &sync::Online| !o.connected() && !o.by_choice && ids.contains(&o.board_id);
+        let mut docs: Vec<u64> = self.tabs.iter().flatten().filter(|d| d.online.as_ref().is_some_and(waiting)).map(|d| d.id).collect();
+        if self.online.as_ref().is_some_and(waiting) {
+            docs.push(self.media.owner);
+        }
+        for id in docs {
+            let (addr, code) = (addr.clone(), code.clone());
+            self.in_tab(id, |app| {
+                if let Some(mut on) = app.online.take() {
+                    (on.addr, on.code) = (addr, code);
+                    app.connect_board(&mut on);
+                    app.online = Some(on);
+                }
+            });
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Joining a studio, opening its boards
+    // -----------------------------------------------------------------------
+
+    pub fn open_join_dialog(&mut self, link: String) {
+        self.file_menu_open = false;
+        let copies = sync::team_copies().into_iter().filter(|c| c.offline).collect();
+        self.join = Some(JoinDialog { link, name: self.profile.name.clone(), error: None, copies });
+    }
+
+    /// Join dialog: remember a changed name.
+    pub fn set_profile_name(&mut self, name: &str) {
+        let name = name.trim();
+        if !name.is_empty() && name != self.profile.name {
+            self.profile.name = name.chars().take(40).collect();
+            self.profile.save();
+        }
+    }
+
+    /// Join dialog's Join: remember the studio; its boards show up in the File menu.
+    pub fn join_studio(&mut self, link: &str) {
+        let Some((addr, code)) = proto::parse_link(link) else {
+            if let Some(d) = self.join.as_mut() {
+                let old = link.trim().starts_with("elmntl://") && link.contains(',');
+                d.error = Some(if old {
+                    "That's an invite from an older version. Ask the host for the studio link.".into()
+                } else {
+                    "That doesn't look like a studio link (elmntl://...)".into()
+                });
+            }
+            return;
+        };
+        self.join = None;
+        if self.studios.iter().any(|s| s.local && s.code.eq_ignore_ascii_case(&code)) {
+            self.set_status("That's the server on this PC: its boards are in the File menu");
+            self.file_menu_open = true;
+            return;
+        }
+        let mut list = config::load_joined();
+        config::join(&mut list, Joined { addr: addr.clone(), code: code.clone() });
+        config::save_joined(&list);
+        self.studios.retain(|s| s.local || list.iter().any(|j| j.addr == s.addr && j.code == s.code && (j.addr != addr || j.code != code)));
+        self.studios.push(Studio::new(addr, code, false));
+        self.file_menu_open = true;
+        self.set_status("Connecting to the studio...");
+    }
+
+    /// Forget a studio (its boards' copies stay on this PC).
+    pub fn forget_studio(&mut self, i: usize) {
+        let Some(s) = self.studios.get(i).filter(|s| !s.local) else { return };
+        let mut list = config::load_joined();
+        list.retain(|j| j.addr != s.addr || j.code != s.code);
+        config::save_joined(&list);
+        self.studios.remove(i);
+    }
+
+    /// The tab that shows this board.
+    fn tab_with_live(&self, board: &str) -> Option<usize> {
+        if self.online.as_ref().is_some_and(|o| o.board_id == board) {
+            return Some(self.active_tab);
+        }
+        self.tabs.iter().position(|d| d.as_ref().and_then(|d| d.online.as_ref()).is_some_and(|o| o.board_id == board))
+    }
+
+    /// Open a studio's board in a tab (or go to its tab).
+    pub fn open_live(&mut self, board: &str) {
+        if let Some(i) = self.tab_with_live(board) {
+            self.switch_tab_animated(i);
+            return;
+        }
+        if self.is_untitled_with_content() {
+            self.ask_unsaved(AfterAsk::OpenLive(board.to_string()));
+            return;
+        }
+        let known = self.studios.iter().find_map(|s| {
+            let b = s.boards.iter().find(|b| b.id == board)?;
+            Some((s.addr.clone(), s.code.clone(), b.name.clone()))
+        });
+        // A copy on this PC opens at once, and catches up.
+        if let Some(c) = sync::team_copies().into_iter().find(|c| c.board_id == board) {
+            let (offline, changes) = (c.offline, c.changes);
+            if self.open_team_copy(&c.path) && offline {
+                if changes == 0 {
+                    self.push_online(); // nothing of ours could surprise the others
+                } else {
+                    self.set_status("This is your offline copy: \"Push update to main\" adds your changes to the live board");
+                }
+            }
+            return;
+        }
+        let Some((addr, code, name)) = known else {
+            self.set_status("That board isn't shared right now");
+            return;
+        };
+        self.open_team_tab(&name);
+        let mut on = sync::Online::new(board.to_string(), addr, code, self.waker());
+        self.connect_board(&mut on);
+        self.online = Some(on);
+        self.set_status(format!("Opening \"{name}\"..."));
+    }
+
+    // -----------------------------------------------------------------------
+    // Sharing
+    // -----------------------------------------------------------------------
+
+    /// File > Share online: put the showing board on this PC's server; the tab becomes the
+    /// live board. Starts the server if it isn't running.
+    pub fn share_online(&mut self) {
+        if self.team {
+            let old = self.online.as_ref().is_none_or(|o| o.old_copy());
+            self.set_status(if old { "Save this copy as a board file first, then share that" } else { "This board is already online" });
+            return;
+        }
+        if let Some(s) = &self.share {
+            self.set_status(format!("\"{}\" is being shared: one moment", s.name));
+            return;
+        }
+        self.commit_edit();
+        let owner = self.media.owner;
+        let used: HashSet<MediaId> = self.board.items().iter().map(|it| it.media).collect();
+        let size = self
+            .media
+            .map
+            .iter()
+            .filter(|(id, m)| m.owner == owner && used.contains(id))
+            .map(|(_, m)| match &m.origin {
+                Origin::File(p) => std::fs::metadata(p).map_or(0, |m| m.len()),
+                Origin::Elmb { len, .. } => *len,
+                Origin::Memory(b) => b.len() as u64,
+                Origin::Pending => 0,
+            })
+            .sum();
+        self.share = Some(Share { doc: owner, name: self.file_name(), size, asked: false, since: Instant::now() });
+        self.look_for_local();
+        if !self.studios.iter().any(|s| s.local && s.live()) {
+            self.start_server();
+        }
+    }
+
+    /// Start this PC's board server (it keeps running when the app is closed).
+    pub fn start_server(&mut self) {
+        match crate::server_app::launch() {
+            Ok(()) if ServerConfig::load().is_some() => self.set_status("Starting the board server..."),
+            Ok(()) => self.set_status("Choose a folder in the board server's window"),
+            Err(e) => {
+                self.share = None;
+                self.set_status(format!("Couldn't start the board server: {e}"));
+            }
+        }
+        for s in self.studios.iter_mut().filter(|s| s.local && s.conn.is_none()) {
+            s.retry_at = Some(Instant::now());
+        }
+    }
+
+    fn pump_share(&mut self) {
+        let Some(share) = &mut self.share else { return };
+        self.animating = true; // (keeps looking for the server)
+        let doc = share.doc;
+        if let Some(s) = self.studios.iter().find(|s| s.local && s.live()) {
+            if !share.asked
+                && let Some(c) = &s.conn
+            {
+                share.asked = true;
+                c.send(&Msg::CreateBoard { name: share.name.clone(), size: share.size });
+            }
+        } else if share.asked || (ServerConfig::load().is_some() && share.since.elapsed() > Duration::from_secs(60)) {
+            self.share = None;
+            self.set_status("Couldn't share: the board server doesn't answer");
+            return;
+        }
+        if doc != self.media.owner && self.slot_of(doc).is_none() {
+            self.share = None; // its tab was closed
+        }
+    }
+
+    /// The server made the board: our tab becomes it, and everything on it is sent.
+    fn shared(&mut self, studio: usize, id: String, name: String) {
+        let Some(share) = self.share.take() else { return };
+        let s = &self.studios[studio];
+        let (addr, code) = (s.addr.clone(), s.code.clone());
+        let link = self.studio_link(&addr, &code);
+        self.in_tab(share.doc, |app| {
+            if let Some(p) = app.current_file.take() {
+                crate::recent::add(&mut app.recent, &p);
+                config::remember_shared(&p, &id);
+            }
+            app.team = true;
+            app.untitled = name.clone();
+            let mut on = sync::Online::new(id, addr, code, app.waker());
+            on.board_name = name.clone();
+            app.connect_board(&mut on);
+            app.online = Some(on);
+        });
+        let copied = !testing() && arboard::Clipboard::new().and_then(|mut c| c.set_text(link)).is_ok();
+        self.set_status(format!("\"{name}\" is online{}", if copied { " - studio link copied" } else { "" }));
+    }
+
+    pub fn copy_link(&mut self, link: String) {
+        let ok = arboard::Clipboard::new().and_then(|mut c| c.set_text(link.clone())).is_ok();
+        self.set_status(if ok { "Studio link copied".to_string() } else { link });
+    }
+
+    /// An .elmb was opened: was it shared? Then its live version is the current one.
+    pub(super) fn check_shared_file(&mut self, path: &Path) {
+        let Some(board) = config::shared_as(path) else { return };
+        // Only while that board still exists on a studio we can ask (or whose server is off).
+        let listed = self.studios.iter().any(|s| s.boards.iter().any(|b| b.id == board));
+        let unknown = self.studios.iter().any(|s| s.local && !s.live());
+        if listed || unknown {
+            self.live_prompt = Some(LivePrompt { name: self.file_name(), board });
+        }
+    }
+
+    /// "Open live version": instead of the file that was just opened.
+    pub fn open_live_version(&mut self) {
+        let Some(p) = self.live_prompt.take() else { return };
+        if !self.is_dirty() {
+            self.remove_active_tab();
+        }
+        self.open_live(&p.board);
+    }
+
+    // -----------------------------------------------------------------------
+    // Checks without clicking
+    // -----------------------------------------------------------------------
+
+    /// ELMNTL_TEST_JOIN=<link>, ELMNTL_TEST_SHARE=1 (the board from the command line),
+    /// ELMNTL_TEST_OPEN=<board name>[;<name>...] (as soon as a studio lists them),
+    /// ELMNTL_TEST_NOTES=<ms> (a new note on the showing live board every <ms>).
+    fn test_hooks(&mut self) {
+        if !testing() {
+            return;
+        }
+        self.animating = true;
+        self.wake_in(Duration::from_millis(50)); // (keep going while covered by other windows)
+        let t = self.test.get_or_insert_with(|| {
+            let var = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
+            TestPlan {
+                join: var("ELMNTL_TEST_JOIN"),
+                share: var("ELMNTL_TEST_SHARE").is_some(),
+                open: var("ELMNTL_TEST_OPEN").map(|v| v.split(';').map(str::to_string).collect()).unwrap_or_default(),
+                notes: var("ELMNTL_TEST_NOTES").and_then(|v| v.parse().ok()).map(Duration::from_millis),
+                last: Instant::now(),
+                count: 0,
+            }
+        });
+        if let Some(link) = t.join.take() {
+            self.join_studio(&link);
+            self.file_menu_open = false;
+            return;
+        }
+        if t.share && self.current_file.is_some() && self.unsaved_dialog.is_none() {
+            t.share = false;
+            self.live_prompt = None;
+            self.share_online();
+            return;
+        }
+        if let Some(name) = t.open.first() {
+            let id = self.studios.iter().flat_map(|s| &s.boards).find(|b| b.name == *name).map(|b| b.id.clone());
+            if let Some(id) = id {
+                t.open.remove(0);
+                self.open_live(&id);
+            }
+            return;
+        }
+        if let Some(every) = t.notes
+            && t.last.elapsed() >= every
+            && self.online.as_ref().is_some_and(|o| o.ever_live)
+        {
+            t.last = Instant::now();
+            t.count += 1;
+            let text = format!("{} {}", self.profile.name, t.count);
+            let pos = DVec2::new((t.count % 20) as f64 * 220.0, (t.count / 20) as f64 * 80.0);
+            let note = Some(Arc::new(Note::new(text)));
+            self.board.push_item(Item { id: 0, media: NOTE_MEDIA, pos, size: DVec2::new(200.0, 40.0), color: [1.0; 3], note });
+        }
+    }
+}
+
+pub struct TestPlan {
+    join: Option<String>,
+    share: bool,
+    open: Vec<String>,
+    notes: Option<Duration>,
+    last: Instant,
+    count: u64,
+}
+
+fn testing() -> bool {
+    ["ELMNTL_TEST_JOIN", "ELMNTL_TEST_SHARE", "ELMNTL_TEST_OPEN", "ELMNTL_TEST_NOTES"].iter().any(|v| std::env::var_os(v).is_some())
+}

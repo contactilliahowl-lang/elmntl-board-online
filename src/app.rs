@@ -23,8 +23,10 @@ use crate::tools::ToolState;
 use crate::ui;
 use crate::video::{self, DecodeSession, JobResult, Tier, VideoJobs, VideoSource};
 
+mod studio;
 mod sync;
-pub use sync::{JoinDialog, Link};
+pub use studio::{JoinDialog, LivePrompt, Studio};
+pub use sync::Link;
 
 /// Max bytes of texture data uploaded per frame, so big drops don't cause a hitch.
 const UPLOAD_BUDGET_PER_FRAME: usize = 96 * 1024 * 1024;
@@ -74,8 +76,8 @@ pub enum AfterAsk {
     NewBoard,
     /// ... or open this board.
     Open(PathBuf),
-    /// ... or join this online board (invite link).
-    Join(String),
+    /// ... or open this live board (its id on the server).
+    OpenLive(String),
 }
 
 /// A board tab that isn't showing. The showing tab's state lives directly in `App`
@@ -94,8 +96,10 @@ pub struct Doc {
     save_rx: Option<Receiver<Result<SaveOutcome, String>>>,
     last_autosave: Instant,
     note_tex: HashMap<ItemId, NoteTexture>,
-    /// A teammate's online board (its own tab, saved as a team copy, not an .elmb).
+    /// A live board (or a copy of one): its own tab, saved as a team copy, not an .elmb.
     team: bool,
+    /// Its connection to the board server (hidden tabs stay in sync).
+    online: Option<sync::Online>,
 }
 
 impl Doc {
@@ -113,6 +117,7 @@ impl Doc {
             last_autosave: Instant::now(),
             note_tex: HashMap::new(),
             team: false,
+            online: None,
         }
     }
 
@@ -289,10 +294,20 @@ pub struct App {
     /// egui texture updates not yet applied (kept if a frame is skipped).
     pending_textures: egui::TexturesDelta,
     stage_log: String,
-    /// Online board (hosting or joined), its tab's id in `Online::doc`.
+    /// The showing board's live session (see `Doc::online`).
     pub online: Option<sync::Online>,
-    /// The showing board is a teammate's online board (see `Doc::team`).
+    /// The showing board is a live one, or a copy of one (see `Doc::team`).
     pub team: bool,
+    /// Board servers this PC knows, and when it last looked for its own.
+    pub studios: Vec<Studio>,
+    looked_local: Instant,
+    /// A board being put online.
+    pub share: Option<studio::Share>,
+    /// "Open the live version?" of the file that was just opened.
+    pub live_prompt: Option<LivePrompt>,
+    /// A hidden tab's board is swapped in for a moment (`in_tab`): no cursor, no prompts.
+    in_background: bool,
+    test: Option<studio::TestPlan>,
     pub join: Option<JoinDialog>,
     /// After joining a board: "Save it on this PC now?" (board name).
     pub save_prompt: Option<String>,
@@ -443,6 +458,12 @@ impl App {
             stage_log: String::new(),
             online: None,
             team: false,
+            studios: Vec::new(),
+            looked_local: Instant::now(),
+            share: None,
+            live_prompt: None,
+            in_background: false,
+            test: None,
             join: None,
             save_prompt: None,
             profile,
@@ -450,8 +471,8 @@ impl App {
         };
 
         // Reopen the boards that were open when the app was last closed.
+        app.load_studios();
         app.restore_session();
-        app.resume_sharing();
 
         // Files passed on the command line: double-clicked .elmb, or media dragged onto the .exe.
         let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -464,7 +485,7 @@ impl App {
 
     /// A popup (crop editor, join dialog) has the input: the board gets no clicks/keys.
     fn modal_open(&self) -> bool {
-        self.crop.is_some() || self.join.is_some() || self.save_prompt.is_some() || self.updater.popup
+        self.crop.is_some() || self.join.is_some() || self.save_prompt.is_some() || self.live_prompt.is_some() || self.updater.popup
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
@@ -832,15 +853,27 @@ impl App {
         if a.crop_close {
             self.crop = None;
         }
-        if a.host_online {
-            self.host_online();
+        if a.share_online {
+            self.share_online();
         }
         if a.join_dialog {
             self.open_join_dialog(String::new());
         }
-        if let Some((invite, name)) = a.join {
+        if let Some((link, name)) = a.join {
             self.set_profile_name(&name);
-            self.join_online(&invite);
+            self.join_studio(&link);
+        }
+        if let Some(board) = a.open_live {
+            self.open_live(&board);
+        }
+        if a.open_live_version {
+            self.open_live_version();
+        }
+        if let Some(i) = a.forget_studio {
+            self.forget_studio(i);
+        }
+        if a.start_server {
+            self.start_server();
         }
         if let Some(p) = a.open_team_copy {
             self.open_team_copy(&p);
@@ -857,8 +890,8 @@ impl App {
         if a.update {
             self.updater.start_install();
         }
-        if let Some(link) = a.copy_invite {
-            self.copy_invite(link);
+        if let Some(link) = a.copy_link {
+            self.copy_link(link);
         }
         for action in a.playback {
             match action {
@@ -1921,7 +1954,7 @@ impl App {
                 self.handle_dropped(paths);
                 return;
             }
-            if crate::online::proto::parse_invite(&text).is_some() && text.trim().starts_with("elmntl://") {
+            if text.trim().starts_with("elmntl://") && text.trim().lines().count() == 1 {
                 self.open_join_dialog(text.trim().to_string());
                 return;
             }
@@ -2073,8 +2106,7 @@ impl App {
 
     /// Empty the showing tab: its media (only this tab's), notes, undo history, file.
     fn reset_board(&mut self) {
-        self.end_session_for(self.media.owner);
-        self.team = false;
+        self.end_session();
         self.free_media_of(self.media.owner);
         self.note_tex.clear();
         self.note_pending.clear();
@@ -2197,6 +2229,9 @@ impl App {
         self.saved_revision = self.board.revision;
         let name = self.file_name();
         self.set_status(format!("Opened {name} — {} items", self.board.len()));
+        if let Some(p) = self.current_file.clone() {
+            self.check_shared_file(&p);
+        }
         self.window.request_redraw();
     }
 
@@ -2512,11 +2547,11 @@ impl App {
                 }
                 self.open_board(path);
             }
-            AfterAsk::Join(invite) => {
+            AfterAsk::OpenLive(board) => {
                 if self.current_file.is_none() {
                     self.reset_board();
                 }
-                self.join_online(&invite);
+                self.open_live(&board);
             }
         }
         self.window.request_redraw();
@@ -2545,6 +2580,7 @@ impl App {
         swap(&mut self.last_autosave, &mut doc.last_autosave);
         swap(&mut self.note_tex, &mut doc.note_tex);
         swap(&mut self.team, &mut doc.team);
+        swap(&mut self.online, &mut doc.online);
     }
 
     /// Run `f` on a tab that isn't showing (its state is swapped in for the call and
@@ -2688,7 +2724,6 @@ impl App {
     fn is_blank(&self) -> bool {
         self.current_file.is_none()
             && !self.team
-            && self.online.as_ref().is_none_or(|o| o.doc != self.media.owner)
             && self.board.is_empty()
             && self.editing.is_none()
             && self.save_rx.is_none()
@@ -2748,7 +2783,7 @@ impl App {
     }
 
     fn remove_parked(&mut self, id: u64) {
-        self.end_session_for(id);
+        self.in_tab(id, |app| app.end_session());
         let Some(i) = self.slot_of(id) else { return };
         if let Some(doc) = self.tabs.remove(i) {
             self.free_media_of(doc.id); // dropping `doc` frees its note textures
@@ -2802,8 +2837,11 @@ impl App {
                 self.apply_save_result(r);
             }
         self.pump_parked_saves(true);
+        let live: Vec<u64> = self.tabs.iter().flatten().filter(|d| d.online.is_some()).map(|d| d.id).collect();
+        for id in live {
+            self.in_tab(id, |app| app.flush_team());
+        }
         crate::session::store(&self.session_now()); // with each board's current view
-        self.remember_sharing();
         self.exit_requested = true;
     }
 
@@ -2811,19 +2849,23 @@ impl App {
     // Session: reopen where you left off
     // -----------------------------------------------------------------------
 
-    /// Boards open in tabs right now (only ones with a file), with their views.
+    /// Boards open in tabs right now (ones with a file, and live ones), with their views.
     fn session_now(&self) -> crate::session::Session {
         let mut s = crate::session::Session::default();
         for (i, slot) in self.tabs.iter().enumerate() {
-            let (path, cam) = match slot {
-                Some(d) => (d.current_file.clone(), &d.camera),
-                None => (self.current_file.clone(), &self.camera),
+            let (path, online, cam) = match slot {
+                Some(d) => (d.current_file.clone(), &d.online, &d.camera),
+                None => (self.current_file.clone(), &self.online, &self.camera),
             };
-            let Some(path) = path else { continue };
+            let live = online.as_ref().and_then(|o| o.team_file());
+            if path.is_none() && live.is_none() {
+                continue;
+            }
+            let path = path.unwrap_or_default();
             if i == self.active_tab {
                 s.active = Some(s.tabs.len());
             }
-            s.tabs.push(crate::session::SessionTab { path, x: cam.center.x, y: cam.center.y, zoom: cam.zoom });
+            s.tabs.push(crate::session::SessionTab { path, live, x: cam.center.x, y: cam.center.y, zoom: cam.zoom });
         }
         s
     }
@@ -2832,7 +2874,8 @@ impl App {
     /// so even a crash reopens the right boards (views are exact on a normal quit).
     fn maybe_store_session(&mut self) {
         let s = self.session_now();
-        let sig: String = s.tabs.iter().map(|t| t.path.display().to_string()).collect::<Vec<_>>().join("|")
+        let name = |t: &crate::session::SessionTab| t.live.as_ref().unwrap_or(&t.path).display().to_string();
+        let sig: String = s.tabs.iter().map(name).collect::<Vec<_>>().join("|")
             + &format!("|{:?}", s.active);
         if sig != self.session_sig {
             crate::session::store(&s);
@@ -2849,12 +2892,20 @@ impl App {
         let mut active = None;
         let mut opened = 0;
         for (i, t) in s.tabs.iter().enumerate() {
-            if !t.path.is_file() {
+            let file = t.live.as_ref().unwrap_or(&t.path);
+            if !file.is_file() {
                 continue; // moved or deleted since
             }
-            self.open_board(t.path.clone());
-            if !self.current_file.as_deref().is_some_and(|p| crate::recent::same(p, &t.path)) {
-                continue; // couldn't open it
+            if t.live.is_some() {
+                if !self.open_team_copy(file) {
+                    continue;
+                }
+            } else {
+                self.open_board(t.path.clone());
+                self.live_prompt = None; // (asked when it was opened)
+                if !self.current_file.as_deref().is_some_and(|p| crate::recent::same(p, &t.path)) {
+                    continue; // couldn't open it
+                }
             }
             opened += 1;
             self.camera.center = DVec2::new(t.x, t.y);
@@ -2862,10 +2913,10 @@ impl App {
                 self.camera.zoom = t.zoom.clamp(crate::camera::MIN_ZOOM, crate::camera::MAX_ZOOM);
             }
             if s.active == Some(i) {
-                active = Some(t.path.clone());
+                active = Some(self.media.owner);
             }
         }
-        if let Some(i) = active.and_then(|p| self.tab_with_file(&p)) {
+        if let Some(i) = active.and_then(|id| self.slot_of(id)) {
             self.switch_tab(i);
         }
         self.recent = recent;
@@ -2960,7 +3011,7 @@ impl App {
     }
 }
 
-fn window_icon() -> Option<winit::window::Icon> {
+pub fn window_icon() -> Option<winit::window::Icon> {
     let img = image::load_from_memory(include_bytes!("../assets/icon-256.png")).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()

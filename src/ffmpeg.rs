@@ -43,7 +43,7 @@ pub fn wait_ready() -> Result<PathBuf, String> {
 /// This app's own settings folder (recent boards, open tabs): separate from the local
 /// ELMNTL Board so both can run side by side without mixing their tabs.
 pub fn app_dir() -> PathBuf {
-    let dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("ELMNTL Board Online");
+    let dir = test_dir("app").unwrap_or_else(|| dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("ELMNTL Board Online"));
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -51,9 +51,25 @@ pub fn app_dir() -> PathBuf {
 /// Heavy caches (ffmpeg, proxies, extracted videos, crops): shared with the local
 /// ELMNTL Board, since they're keyed by content hash (no duplicate gigabytes).
 pub fn cache_dir() -> PathBuf {
-    let dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("ELMNTL Board");
+    let dir = test_dir("cache").unwrap_or_else(|| dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("ELMNTL Board"));
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+/// Where team copies and the server's boards go by default.
+pub fn documents_dir() -> PathBuf {
+    test_dir("Documents").or_else(dirs::document_dir).unwrap_or_else(std::env::temp_dir)
+}
+
+/// This is a test copy (see `test_dir`).
+pub fn test_copy() -> bool {
+    test_dir("").is_some()
+}
+
+/// ELMNTL_DATA_DIR=<folder>: a test copy with its own settings, caches and documents, that
+/// never touches the real ones.
+fn test_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os("ELMNTL_DATA_DIR").filter(|d| !d.is_empty()).map(|d| PathBuf::from(d).join(name))
 }
 
 fn exe_name() -> &'static str {

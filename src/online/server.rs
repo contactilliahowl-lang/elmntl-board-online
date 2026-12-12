@@ -64,6 +64,7 @@ pub struct Status {
 }
 
 pub struct Server {
+    #[allow(dead_code)] // (tests start on any free port)
     pub port: u16,
     status: Arc<Mutex<Status>>,
     code: Arc<Mutex<String>>,

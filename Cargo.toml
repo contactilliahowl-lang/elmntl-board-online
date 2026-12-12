@@ -53,6 +53,9 @@ opt-level = 3
 lto = "thin"
 codegen-units = 4
 
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tray-icon = { version = "0.28.0", default-features = false }
+
 # Installers: `cargo install cargo-packager --locked`, then `cargo packager --release`.
 # See scripts/ for one-command builds that also bundle ffmpeg.
 [package.metadata.packager]
