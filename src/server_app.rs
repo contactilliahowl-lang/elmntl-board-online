@@ -173,6 +173,8 @@ enum Run {
 enum Confirm {
     StopSharing { id: String, name: String, people: usize },
     Delete { id: String, name: String, bytes: u64 },
+    /// `empty`: nothing is on the board, so all its files go.
+    Clean { id: String, name: String, bytes: u64, empty: bool },
     ResetLink,
     Quit,
 }
@@ -322,13 +324,21 @@ impl ServerApp {
             self.root = p.unwrap_or_else(|| self.root.clone());
             self.picking = None;
         }
-        // ELMNTL_TEST_SERVER=archive|delete|update (test copies): show that, to look at it.
+        // ELMNTL_TEST_SERVER=archive|delete|update|clean|clean-now (test copies): show that, to look at it.
         if crate::ffmpeg::test_copy()
             && let Ok(what) = std::env::var("ELMNTL_TEST_SERVER")
         {
             self.archive_open = true;
             if what == "update" && self.updater.ask_label() == "Check for updates" {
                 self.updater.ask();
+            }
+            if let (Some(b), None) = (self.status.boards.iter().find(|b| b.unused > 0), &self.confirm)
+                && what.starts_with("clean")
+            {
+                match &self.run {
+                    Run::Up(s) if what == "clean-now" => s.clean(&b.id),
+                    _ => self.confirm = Some(Confirm::Clean { id: b.id.clone(), name: b.name.clone(), bytes: b.unused, empty: b.files == 0 }),
+                }
             }
             if what == "delete"
                 && self.confirm.is_none()
@@ -528,7 +538,7 @@ impl ServerApp {
         if let Some(h) = hint {
             ui.label(text(h, 13.0, WARN));
         }
-        for e in [&self.status.error, &self.status.not_deleted].into_iter().flatten() {
+        for e in [&self.status.error, &self.status.problem].into_iter().flatten() {
             ui.label(text(e.as_str(), 13.0, WARN));
         }
 
@@ -677,6 +687,12 @@ impl ServerApp {
                     self.confirm = Some(Confirm::Delete { id: b.id.clone(), name: b.name.clone(), bytes: b.bytes });
                 }
             }
+            if b.unused > 0 && matches!(self.run, Run::Up(_)) {
+                let tip = format!("Frees {}: files of items that were deleted from the board", size_text(b.unused));
+                if bar_button(ui, "Quick clean", false).on_hover_text(tip).clicked() {
+                    self.confirm = Some(Confirm::Clean { id: b.id.clone(), name: b.name.clone(), bytes: b.unused, empty: b.files == 0 });
+                }
+            }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let mut files = format!("{} file{}, {}", b.files, if b.files == 1 { "" } else { "s" }, size_text(b.bytes));
                 if b.arriving > 0 {
@@ -720,6 +736,15 @@ impl ServerApp {
                 ),
                 "Delete",
             ),
+            Confirm::Clean { name, bytes, empty, .. } => (
+                format!("Clean \"{name}\"?"),
+                format!(
+                    "Frees {}: files of items that were deleted from the board. Undo can't bring those back afterwards.{}",
+                    size_text(*bytes),
+                    if *empty { "\n\nNothing is on this board right now, so all of its files go." } else { " What's on the board stays." }
+                ),
+                "Quick clean",
+            ),
             Confirm::ResetLink => (
                 "Make a new studio link?".to_string(),
                 "The old link stops working and everyone is disconnected until they get the new one.".to_string(),
@@ -738,7 +763,7 @@ impl ServerApp {
             ui.label(text(title, 17.0, theme::WHITE));
             ui.label(text(body, 14.0, theme::GREY));
             ui.horizontal(|ui| {
-                let delete = matches!(c, Confirm::Delete { .. });
+                let delete = matches!(c, Confirm::Delete { .. } | Confirm::Clean { empty: true, .. });
                 if (if delete { danger_button(ui, yes) } else { bar_button(ui, yes, true) }).clicked() {
                     answer = Some(true);
                 }
@@ -754,6 +779,7 @@ impl ServerApp {
         match (c, &self.run) {
             (Confirm::StopSharing { id, .. }, Run::Up(s)) => s.set_shared(&id, false),
             (Confirm::Delete { id, .. }, Run::Up(s)) => s.delete(&id),
+            (Confirm::Clean { id, .. }, Run::Up(s)) => s.clean(&id),
             (Confirm::ResetLink, _) => {
                 if let Some(cfg) = &mut self.cfg {
                     cfg.code = crate::online::random_code();

@@ -34,11 +34,13 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
   `ELMNTL_TEST_SPLASH=<hour>[,<seconds since the press>]` (the second one freezes it).
 - **Check for updates**: row in the File menu, button in the server window (`Updater::ask`,
   `ask_label`: the answer shows on the button itself). Found = the update popup opens.
-- Server window, boards that aren't shared: **Share again / Archive / trash icon (Delete, `ui::trash_button`)**. Archive =
+- Server window, boards that aren't shared: **Share again / Archive / trash icon (Delete, `ui::trash_button`)**. Every board
+  with files of deleted items (`BoardStatus::unused`), shared ones too, also has **Quick clean**
+  (asks first, `Server::clean`). Archive =
   `BoardStore.archived` (hidden under "Archived (n)", never shared; Restore or sharing takes
   it out). Delete asks first, then renames the folder to `.deleted-<random>` (all or nothing:
   a file in use = nothing happens and the window says why) and removes it on a thread;
-  leftovers go at the next start. `ELMNTL_TEST_SERVER=archive|delete` shows them in test copies.
+  leftovers go at the next start. `ELMNTL_TEST_SERVER=archive|delete|clean|clean-now` shows them in test copies.
 - Files of deleted items: the server keeps them 7 days (`BoardStore::tidy`, `KEEP_UNUSED`),
   then deletes them while nobody has the board open. They aren't in `Welcome`; if an undo
   needs one, `Room::introduce` tells people who don't know it yet (an item whose file is

@@ -639,6 +639,23 @@ mod tests {
         anna.upload(key_a.clone(), UploadSrc::Bytes(Arc::new(a)), 0);
         msg(&host, |m| matches!(m, Msg::MediaReady { path: Some(_), .. }));
         assert_eq!(there().len(), 2);
+
+        // Quick clean in the server window, on a board that isn't shared (nobody is on it).
+        anna.send(&Msg::Ops { seq: 4, upserts: vec![], removes: vec![2], order: None });
+        msg(&anna, |m| matches!(m, Msg::Ack { seq: 4 }));
+        let srv = s.srv.as_ref().unwrap();
+        let unused = |want: u64| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while srv.status().boards[0].unused != want {
+                assert!(Instant::now() < end, "{:?}", srv.status());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        unused(1234);
+        srv.set_shared(&board, false);
+        srv.clean(&board);
+        unused(0);
+        assert_eq!((there(), srv.status().problem.clone()), (vec!["a.mp4".to_string()], None));
     }
 
     /// The uploader drops half way; a second person has the same file and finishes it.
@@ -749,7 +766,7 @@ mod tests {
         assert_eq!(refusal(&s.conn("Anna", false, Some(&other))), RefuseKind::Gone);
         std::thread::sleep(Duration::from_millis(500));
         let st = srv.status();
-        assert_eq!((st.boards.len(), st.boards[0].id == board, st.not_deleted), (1, true, None));
+        assert_eq!((st.boards.len(), st.boards[0].id == board, st.problem), (1, true, None));
 
         srv.set_code("BBBBBBBBBB".into());
         assert_eq!(refusal(&max), RefuseKind::Code);

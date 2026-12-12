@@ -55,6 +55,8 @@ pub struct BoardStatus {
     pub archived: bool,
     /// Space on the disk, files of deleted items included.
     pub bytes: u64,
+    /// How much of it "Quick clean" frees.
+    pub unused: u64,
     pub files: usize,
     /// Files still being copied or uploaded.
     pub arriving: usize,
@@ -67,8 +69,8 @@ pub struct Status {
     /// Boards open right now, counted once per person and board.
     pub open: usize,
     pub error: Option<String>,
-    /// Why the last "Delete" didn't work.
-    pub not_deleted: Option<String>,
+    /// Why the last "Delete" or "Quick clean" didn't work.
+    pub problem: Option<String>,
 }
 
 pub struct Server {
@@ -104,6 +106,11 @@ impl Server {
     /// Put a board away (it's not shared then), or get it back.
     pub fn set_archived(&self, id: &str, archived: bool) {
         let _ = self.tx.send(Ev::SetArchived(id.to_string(), archived));
+    }
+
+    /// Remove the files of deleted items, also while people have the board open.
+    pub fn clean(&self, id: &str) {
+        let _ = self.tx.send(Ev::Clean(id.to_string()));
     }
 
     /// Delete a board and its files from the disk.
@@ -158,7 +165,7 @@ pub fn start(o: Options) -> io::Result<Server> {
         changed: o.changed,
         boards_sent: Vec::new(),
         error: None,
-        not_deleted: None,
+        problem: None,
     };
     {
         let root = o.root.clone();
@@ -244,6 +251,7 @@ enum Ev {
     SetShared(String, bool),
     SetArchived(String, bool),
     Delete(String),
+    Clean(String),
     CodeReset,
 }
 
@@ -420,11 +428,8 @@ impl Room {
     }
 
     /// Remove files that no item uses (this one, or all), not the ones that are on their way.
-    /// Only for the host: it's their disk, and it can't be undone.
-    fn clean(&mut self, from: u32, key: Option<&str>) {
-        if !self.peers.get(&from).is_some_and(|p| p.local) {
-            return;
-        }
+    /// Says how many went, their size, and how many are in use and stayed.
+    fn clean(&mut self, key: Option<&str>) -> (usize, u64, usize) {
         let (working, uploads) = (&self.working, &self.uploads);
         let (gone, bytes, busy) =
             self.store.clean(|k| key.is_none_or(|one| one == k) && !working.contains(k) && !uploads.contains_key(k));
@@ -449,6 +454,15 @@ impl Room {
                 }
             }
         }
+        (files, bytes, busy)
+    }
+
+    /// "Quick clean" in an app. Only for the host: it's their disk, and it can't be undone.
+    fn clean_for(&mut self, from: u32, key: Option<&str>) {
+        if !self.peers.get(&from).is_some_and(|p| p.local) {
+            return;
+        }
+        let (files, bytes, busy) = self.clean(key);
         if let Some(p) = self.peers.get(&from) {
             p.out.send(&Msg::Cleaned { files, bytes, busy });
         }
@@ -503,7 +517,7 @@ struct Core {
     changed: Arc<dyn Fn() + Send + Sync>,
     boards_sent: Vec<BoardInfo>,
     error: Option<String>,
-    not_deleted: Option<String>,
+    problem: Option<String>,
 }
 
 impl Core {
@@ -577,13 +591,14 @@ impl Core {
                 shared: r.store.shared,
                 archived: r.store.archived,
                 bytes: r.store.bytes(),
+                unused: r.store.unused_bytes(),
                 files: used.len(),
                 arriving: r.store.media.iter().filter(|m| !m.info.ready && used.contains(&m.info.key)).count(),
                 people: r.people(),
             })
             .collect();
         boards.sort_by_key(|b| b.name.to_lowercase());
-        let now = Status { open: boards.iter().map(|b| b.people.len()).sum(), boards, error: self.error.clone(), not_deleted: self.not_deleted.clone() };
+        let now = Status { open: boards.iter().map(|b| b.people.len()).sum(), boards, error: self.error.clone(), problem: self.problem.clone() };
         let infos = infos(&now);
         if infos != self.boards_sent {
             for p in self.lobby.values() {
@@ -644,6 +659,15 @@ impl Core {
                     self.clear_room(&id);
                 }
             }
+            Ev::Clean(id) => {
+                let Some(r) = self.rooms.get_mut(&id) else { return };
+                let (_, _, busy) = r.clean(None);
+                let name = &r.store.name;
+                self.problem = (busy > 0).then(|| {
+                    let files = if busy == 1 { "1 file is".to_string() } else { format!("{busy} files are") };
+                    format!("Couldn't clean all of \"{name}\": {files} in use right now. Try again in a moment")
+                });
+            }
             Ev::SetArchived(id, archived) => {
                 let Some(r) = self.rooms.get_mut(&id) else { return };
                 (r.store.archived, r.store.shared) = (archived, r.store.shared && !archived);
@@ -693,14 +717,14 @@ impl Core {
         match result {
             Ok(_) => {
                 log::info!("server: \"{name}\" was deleted ({:.1} MB)", r.store.bytes() as f64 / 1e6);
-                self.not_deleted = None;
+                self.problem = None;
                 let root = self.root.clone();
                 std::thread::spawn(move || store::remove_deleted(&root));
             }
             Err(e) => {
                 let msg = format!("Couldn't delete \"{name}\": {e}");
                 log::warn!("server: {msg}");
-                self.not_deleted = Some(msg);
+                self.problem = Some(msg);
                 r.store.shared = false;
                 r.touch();
                 self.rooms.insert(id.to_string(), r);
@@ -864,7 +888,7 @@ impl Core {
                 }
             }
             Msg::ListFiles => r.send_files(from),
-            Msg::CleanFiles { key } => r.clean(from, key.as_deref()),
+            Msg::CleanFiles { key } => r.clean_for(from, key.as_deref()),
             Msg::Cursor { pos, view } => r.send_others(from, &Msg::PeerCursor { peer: from, pos, view }),
             _ => {}
         }

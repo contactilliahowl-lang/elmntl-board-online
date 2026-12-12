@@ -137,6 +137,12 @@ impl BoardStore {
         self.media.iter().filter(|m| m.file.is_some()).map(|m| m.info.size).sum()
     }
 
+    /// Space that files of deleted items take (what `clean` frees).
+    pub fn unused_bytes(&self) -> u64 {
+        let used = self.used();
+        self.media.iter().filter(|m| m.file.is_some() && !used.contains(&m.info.key)).map(|m| m.info.size).sum()
+    }
+
     /// The files that items on the board use.
     pub fn used(&self) -> HashSet<String> {
         self.items.iter().filter_map(|it| it.media.clone()).collect()
