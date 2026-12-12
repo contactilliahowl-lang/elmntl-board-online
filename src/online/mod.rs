@@ -1,10 +1,13 @@
-//! Working on one board together, live (like Figma): one person hosts the board from their
-//! PC (`server`), everyone's app connects to it (`client`, the host's own app too).
-//! `proto` is what they say to each other. The app side lives in `app/sync.rs`.
+//! Working on boards together, live (like Figma): the board server (`server`, its own process,
+//! see `server_app.rs`) keeps the shared boards on disk (`store`), everyone's app connects to
+//! it (`client`, the host's own app too). `proto` is what they say to each other, `net` the
+//! address helpers. The app side lives in `app/sync.rs` and `app/studio.rs`.
 
 pub mod client;
+pub mod net;
 pub mod proto;
 pub mod server;
+pub mod store;
 
 use std::io::{BufWriter, Write};
 use std::net::{IpAddr, TcpStream, UdpSocket};
@@ -80,11 +83,11 @@ pub fn random_u64() -> u64 {
     h.finish()
 }
 
-/// Short join code that's easy to read out loud (no 0/O, 1/I).
+/// The studio code: 10 letters and digits that can't be mixed up (no 0/O, 1/I).
 pub fn random_code() -> String {
     const ABC: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     let mut n = random_u64();
-    (0..5)
+    (0..10)
         .map(|_| {
             let c = ABC[(n % ABC.len() as u64) as usize] as char;
             n /= ABC.len() as u64;
@@ -122,8 +125,21 @@ pub fn safe_name(name: &str) -> String {
         .chars()
         .map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c })
         .collect();
-    let s = s.trim().trim_matches('.').to_string();
-    if s.is_empty() { "media".into() } else { s }
+    let s = s.trim().trim_matches('.').trim();
+    let (stem, ext) = match s.rsplit_once('.') {
+        Some((a, b)) if !a.is_empty() && b.chars().count() <= 10 => (a, format!(".{b}")),
+        _ => (s, String::new()),
+    };
+    let stem: String = stem.chars().take(100).collect();
+    let stem = stem.trim_end();
+    if stem.is_empty() {
+        return "media".into();
+    }
+    // Names Windows keeps for devices ("CON", "NUL.png", "COM1").
+    let up = stem.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let device = matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (up.len() == 4 && (up.starts_with("COM") || up.starts_with("LPT")) && up.ends_with(|c: char| c.is_ascii_digit()));
+    format!("{}{stem}{ext}", if device { "_" } else { "" })
 }
 
 /// `dir/name`, or `dir/name (2).ext` ... if taken.
@@ -195,4 +211,39 @@ pub fn hosting_code(board_key: &str) -> String {
 /// Where team copies of joined boards live: Documents\ELMNTL Board Online\<board>.
 pub fn team_root() -> std::path::PathBuf {
     dirs::document_dir().unwrap_or_else(std::env::temp_dir).join("ELMNTL Board Online")
+}
+
+/// Is the file's content what its key (blake3, hex) says?
+pub fn check_hash(path: &std::path::Path, key: &str) -> std::io::Result<bool> {
+    let mut h = blake3::Hasher::new();
+    h.update_reader(std::fs::File::open(path)?)?;
+    Ok(h.finalize().to_hex().as_str() == key)
+}
+
+/// Media keys are blake3 hashes in hex (they come from other PCs, so they're checked).
+pub fn valid_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_safe() {
+        for (a, b) in [
+            ("clip.mp4", "clip.mp4"),
+            ("..\\..\\evil.exe", "_.._evil.exe"),
+            ("a/b:c?.png", "a_b_c_.png"),
+            ("...", "media"),
+            ("NUL.png", "_NUL.png"),
+            ("com1", "_com1"),
+            ("Фінал 1.png", "Фінал 1.png"),
+        ] {
+            assert_eq!(safe_name(a), b);
+        }
+        let long = safe_name(&format!("{}.mov", "x".repeat(400)));
+        assert!(long.len() == 104 && long.ends_with(".mov"));
+        assert_eq!(random_code().len(), 10);
+    }
 }

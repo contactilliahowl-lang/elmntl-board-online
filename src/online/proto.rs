@@ -14,11 +14,14 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped when the messages change in a way older apps can't read.
 /// 2: heartbeat (`Ping`), invite links with several addresses.
-pub const VERSION: u32 = 2;
+/// 3: the board server: many boards behind one studio link, resumable files.
+pub const VERSION: u32 = 3;
 pub const DEFAULT_PORT: u16 = 47800;
 /// Media files travel in pieces this big (keeps memory flat however big the clip is).
 pub const CHUNK: usize = 256 * 1024;
 const MAX_FRAME: usize = 256 * 1024 * 1024;
+/// Before someone has shown the code they can't make us read more than this.
+pub const MAX_HELLO: usize = 64 * 1024;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct NoteRec {
@@ -70,18 +73,52 @@ pub struct LocalSrc {
     pub len: u64,
 }
 
+/// A shared board in the studio's list.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct BoardInfo {
+    pub id: String,
+    pub name: String,
+    pub files: usize,
+    /// Who has it open.
+    pub people: Vec<String>,
+}
+
+/// Why the server said no. Only `Busy` is worth trying again by itself.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RefuseKind {
+    /// Wrong code: the studio link was reset.
+    Code,
+    /// That board isn't shared any more.
+    Gone,
+    /// The app is too old / the server is.
+    AppOld,
+    HostOld,
+    /// Too many wrong codes from this address: wait a little.
+    Busy,
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Msg {
-    // ---- app -> host
+    // ---- app -> server
     Hello {
         version: u32,
         code: String,
         name: String,
-        /// Only the host's own app knows this (it may then point at local files).
+        /// Only programs on the server's own PC know this (they may point at local files).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         local_token: Option<String>,
+        /// The board to open. None = the lobby: just the list of boards.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        open: Option<String>,
     },
+    /// Lobby, from the server's own PC: start sharing a new, empty board (its media come to
+    /// about `size` bytes). Answered with `Created` or `CreateFailed`.
+    CreateBoard { name: String, size: u64 },
     Ops {
         seq: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -91,22 +128,34 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         order: Option<Vec<u64>>,
     },
+    /// "I have this file": answered with `MediaReady` (already there) or `NeedMedia`.
     AddMedia {
         media: MediaInfo,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         local: Option<LocalSrc>,
     },
     UploadDone { key: String },
-    /// The host's own app has sent the whole board: guests may join now.
-    HostReady,
-    GetMedia { key: String },
+    /// Send me this file, from byte `from` on.
+    GetMedia {
+        key: String,
+        #[serde(default)]
+        from: u64,
+    },
     Cursor { pos: Option<[f64; 2]> },
     /// Both ways, every few seconds when nothing else is said (a silent link = gone).
     Ping,
 
-    // ---- host -> app
+    // ---- server -> app
+    /// Lobby: the studio's boards (again whenever something changes).
+    Boards { boards: Vec<BoardInfo> },
+    Created { id: String, name: String },
+    CreateFailed { reason: String },
     Welcome { peer: u32, board: String, peers: Vec<PeerInfo>, items: Vec<ItemRec>, media: Vec<MediaInfo> },
-    Refused { reason: String },
+    Refused {
+        reason: String,
+        #[serde(default)]
+        kind: RefuseKind,
+    },
     Remote {
         from: u32,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -116,14 +165,23 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         order: Option<Vec<u64>>,
     },
+    /// Your change is in (in this order, everyone sees it) ...
     Ack { seq: u64 },
+    /// ... and on the server's disk. Until then the app must be ready to send it again.
+    Saved { seq: u64 },
     MediaAdded { media: MediaInfo },
-    /// All bytes are on the host now. `path` only for the host's own app (the stored file).
+    /// Upload this file, from byte `from` on.
+    NeedMedia { key: String, from: u64 },
+    /// All of it is on the server now. `path` only for apps on the server's PC.
     MediaReady {
         key: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<PathBuf>,
     },
+    /// Whoever was sending this file left: whoever has it, offer it again (`AddMedia`).
+    MediaLost { key: String },
+    /// The server can't take this file (disk full ...).
+    MediaFailed { key: String, reason: String },
     DownloadDone { key: String },
     DownloadFailed { key: String, reason: String },
     PeerJoined { peer: PeerInfo },
@@ -169,10 +227,14 @@ fn bad(msg: &str) -> io::Error {
 }
 
 pub fn read_frame(r: &mut impl Read) -> io::Result<Frame> {
+    read_frame_max(r, MAX_FRAME)
+}
+
+pub fn read_frame_max(r: &mut impl Read, max: usize) -> io::Result<Frame> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
-    if len == 0 || len > MAX_FRAME {
+    if len == 0 || len > max {
         return Err(bad("bad frame length"));
     }
     let mut buf = vec![0u8; len];
@@ -215,26 +277,24 @@ pub fn apply_ops(items: &mut Vec<ItemRec>, upserts: &[ItemRec], removes: &[u64],
     }
 }
 
-/// Invite link: `elmntl://<host>:<port>/<code>` (also accepted without the scheme).
-pub fn parse_invite(s: &str) -> Option<(String, String)> {
-    let s = s.trim().trim_start_matches("elmntl://").trim_end_matches('/');
-    let (addrs, code) = s.rsplit_once('/')?;
-    // Several addresses (internet, same network, Tailscale), comma separated: the app tries
-    // them all at once and uses the first that answers.
-    let mut list = Vec::new();
-    for a in addrs.split(',').map(str::trim).filter(|a| !a.is_empty()) {
-        if a.contains(char::is_whitespace) {
-            return None;
-        }
-        list.push(if a.contains(':') { a.to_string() } else { format!("{a}:{DEFAULT_PORT}") });
-    }
-    if list.is_empty() || code.is_empty() || code.contains(char::is_whitespace) {
+/// The studio link: `elmntl://<address or web name>[:port]/<code>`. The port is left out when
+/// it's the usual one. Also accepted without the scheme.
+pub fn parse_link(s: &str) -> Option<(String, String)> {
+    let s = s.trim();
+    let s = s.strip_prefix("elmntl://").unwrap_or(s).trim_end_matches('/');
+    let (addr, code) = s.rsplit_once('/')?;
+    let odd = |t: &str| t.is_empty() || t.contains(|c: char| c.is_whitespace() || c == '/');
+    // (Links from before the board server listed several addresses with commas.)
+    if odd(addr) || odd(code) || addr.contains(',') {
         return None;
     }
-    Some((list.join(","), code.to_string()))
+    let addr = if addr.contains(':') { addr.to_string() } else { format!("{addr}:{DEFAULT_PORT}") };
+    addr.rsplit_once(':').filter(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok())?;
+    Some((addr, code.to_ascii_uppercase()))
 }
 
-pub fn invite(addr: &str, code: &str) -> String {
+pub fn link(addr: &str, code: &str) -> String {
+    let addr = addr.strip_suffix(&format!(":{DEFAULT_PORT}")).unwrap_or(addr);
     format!("elmntl://{addr}/{code}")
 }
 
@@ -261,13 +321,27 @@ mod tests {
     }
 
     #[test]
-    fn invites_parse() {
-        assert_eq!(parse_invite("elmntl://192.168.1.5:47801/K7Q2"), Some(("192.168.1.5:47801".into(), "K7Q2".into())));
-        assert_eq!(parse_invite(" 100.64.0.3/AB12 "), Some(("100.64.0.3:47800".into(), "AB12".into())));
-        assert_eq!(parse_invite("hello"), None);
-        assert_eq!(
-            parse_invite("elmntl://178.54.1.2:47800,192.168.0.5/K7Q2X"),
-            Some(("178.54.1.2:47800,192.168.0.5:47800".into(), "K7Q2X".into()))
-        );
+    fn links_parse() {
+        let code = "K7Q2XM9P4T";
+        assert_eq!(parse_link("elmntl://178.54.1.2/K7Q2XM9P4T"), Some(("178.54.1.2:47800".into(), code.into())));
+        assert_eq!(parse_link(" board.example.com/k7q2xm9p4t/ "), Some(("board.example.com:47800".into(), code.into())));
+        assert_eq!(parse_link("elmntl://10.0.0.2:5000/K7Q2XM9P4T"), Some(("10.0.0.2:5000".into(), code.into())));
+        for bad in ["hello", "elmntl://", "elmntl:///X", "elmntl://1.2.3.4/", "elmntl://1.2.3.4:x/A", "elmntl://1.2.3.4:47800,192.168.0.5:47800/A"] {
+            assert_eq!(parse_link(bad), None, "{bad}");
+        }
+        assert_eq!(link("178.54.1.2:47800", code), "elmntl://178.54.1.2/K7Q2XM9P4T");
+        assert_eq!(link("178.54.1.2:5000", code), "elmntl://178.54.1.2:5000/K7Q2XM9P4T");
+    }
+
+    /// An app from before the server (0.4.2) says Hello without `open`, and must be able to
+    /// read our answer.
+    #[test]
+    fn old_hello_is_readable() {
+        let old = br#"{"t":"hello","version":2,"code":"K7Q2X","name":"Max"}"#;
+        assert!(matches!(serde_json::from_slice::<Msg>(old).unwrap(), Msg::Hello { version: 2, open: None, .. }));
+        let no = serde_json::to_value(Msg::Refused { reason: "update".into(), kind: RefuseKind::AppOld }).unwrap();
+        assert_eq!((no["t"].as_str(), no["reason"].as_str()), (Some("refused"), Some("update")));
+        let future = br#"{"t":"refused","reason":"x","kind":"something_new"}"#;
+        assert!(matches!(serde_json::from_slice::<Msg>(future).unwrap(), Msg::Refused { kind: RefuseKind::Other, .. }));
     }
 }
