@@ -377,7 +377,7 @@ fn draw_file_panel(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
                 }
                 if !crate::grab::installed()
                     && row(ui, "Download Chrome extension", "", false)
-                        .on_hover_text("ELMNTL Grab: save media from Instagram, X, YouTube, Behance...\nIts helper also lets you paste post links onto a board")
+                        .on_hover_text("Optional: buttons to save media while you browse, and to send Behance media to the board.\nPasting post links onto a board works without it")
                         .clicked()
                 {
                     actions.get_extension = true;
@@ -921,6 +921,10 @@ fn draw_bottom(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
 fn work_notes(app: &App) -> (Vec<String>, Option<String>) {
     let mut notes: Vec<String> = Vec::new();
     for j in &app.grab.jobs {
+        if app.grab.preparing() {
+            notes.push("getting the download tools (only once, ~30 s)…".into());
+            break;
+        }
         notes.push(match j.percent {
             Some(p) => format!("downloading from {} {:.0}%", j.platform, p),
             None => format!("downloading from {}…", j.platform),

@@ -1,0 +1,89 @@
+/* Rubik, bundled with the extension (SIL OFL 1.1) */
+@font-face {
+  font-family: "ELMNTL Rubik";
+  font-style: normal;
+  font-weight: 300 900;
+  src: url("chrome-extension://__MSG_@@extension_id__/fonts/rubik-latin-wght-normal.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+2000-206F, U+2191, U+2193, U+2212;
+}
+
+.elmntl-host { position: relative !important; }
+
+.elmntl-dl {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 6;
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  border-radius: 999px;
+  background: rgba(10, 12, 16, .86);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .35);
+  backdrop-filter: blur(6px);
+  opacity: .55;
+  transition: opacity .15s, transform .15s;
+  font: 500 12px/1 "ELMNTL Rubik", "Rubik", system-ui, -apple-system, "Segoe UI", sans-serif;
+  overflow: hidden;
+}
+.elmntl-hover:hover > .elmntl-dl,
+.elmntl-dl:hover,
+.elmntl-dl[data-state="running"],
+.elmntl-dl[data-state="done"],
+.elmntl-dl[data-state="error"] { opacity: 1; }
+
+.elmntl-dl button {
+  all: unset;
+  outline: none;
+  box-sizing: border-box;
+  cursor: pointer;
+  color: #b7bbc3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  font: inherit;
+}
+.elmntl-dl .elmntl-main { min-width: 34px; padding: 0 10px; }
+.elmntl-dl .elmntl-half {
+  padding: 0 10px 0 9px;
+  color: #8a8f99;
+  font-size: 13px;
+}
+.elmntl-dl .elmntl-board { padding: 0 11px 0 7px; color: #8a8f99; }
+.elmntl-dl .elmntl-board svg { display: block; width: 15px; height: 15px; }
+.elmntl-dl button:hover { background: rgba(255, 255, 255, .08); color: #a7a0ed; }
+.elmntl-dl .elmntl-main svg { display: block; }
+.elmntl-pct { font: 600 11.5px/1 "ELMNTL Rubik", "Rubik", system-ui, sans-serif; color: #a7a0ed; }
+
+.elmntl-dl[data-state="running"] .elmntl-half,
+.elmntl-dl[data-state="running"] .elmntl-board,
+.elmntl-dl[data-state="running"] .elmntl-main { pointer-events: none; }
+.elmntl-dl[data-state="done"] { background: rgba(167, 160, 237, .95); }
+.elmntl-dl[data-state="done"] .elmntl-main { color: #0a0c10; }
+.elmntl-dl[data-state="done"] .elmntl-half,
+.elmntl-dl[data-state="done"] .elmntl-board { color: rgba(10, 12, 16, .6); }
+.elmntl-dl[data-state="error"] { background: rgba(120, 24, 24, .9); }
+.elmntl-dl[data-state="error"] .elmntl-pct { color: #ff5c5c; }
+
+/* project-wide button */
+.elmntl-dl.elmntl-all {
+  position: fixed;
+  top: auto;
+  right: 24px;
+  bottom: 88px;
+  z-index: 2147483000;
+  opacity: 1;
+  background: #a7a0ed;
+}
+.elmntl-dl.elmntl-all button { color: #0a0c10; height: 38px; font-weight: 600; }
+.elmntl-dl.elmntl-all .elmntl-main { padding: 0 14px; }
+.elmntl-dl.elmntl-all .elmntl-half,
+.elmntl-dl.elmntl-all .elmntl-board { color: rgba(10, 12, 16, .7); }
+.elmntl-dl.elmntl-all button:hover { background: rgba(10, 12, 16, .08); color: #0a0c10; }
+.elmntl-dl.elmntl-all .elmntl-pct { color: #0a0c10; }
+.elmntl-label { white-space: nowrap; }
+
+/* players keep their own icons top-right (Vimeo like/share), so video buttons sit top-left */
+.elmntl-dl.elmntl-left { right: auto; left: 12px; }

@@ -204,6 +204,7 @@ pub struct App {
     pub strip: (egui::Rect, Vec<Vec<(f32, egui::Color32)>>),
     /// "Download media from socials" (ELMNTL Grab helper).
     pub grab: crate::grab::Grabber,
+    inbox: crossbeam_channel::Receiver<serde_json::Value>,
 
     pub board: Board,
     pub camera: Camera,
@@ -355,6 +356,9 @@ impl App {
             .with_inner_size(winit::dpi::LogicalSize::new(1440.0, 900.0));
         let window = Arc::new(event_loop.create_window(attrs).expect("failed to create window"));
 
+        let w = window.clone();
+        let inbox = crate::inbox::watch(move || w.request_redraw());
+
         let gpu = Gpu::new(event_loop, window.clone());
         let renderer = Renderer::new(&gpu.device, &gpu.queue, gpu.canvas_format);
 
@@ -394,6 +398,7 @@ impl App {
             glass_heavy,
             strip: (egui::Rect::NOTHING, Vec::new()),
             grab: crate::grab::Grabber::new(),
+            inbox,
             board: Board::new(),
             camera,
             media: MediaStore::new(),
@@ -643,6 +648,7 @@ impl App {
         self.pump_save();
         self.update_tab_fade();
         let moving = self.motion.tick(&mut self.camera);
+        self.pump_inbox();
         self.pump_grab();
         self.pump_cuts();
         self.pump_copy();
@@ -677,8 +683,12 @@ impl App {
         if self.updater.busy() {
             self.animating = true;
         }
-        // ELMNTL_UPDATE_AUTO=1: install a found update without clicking (for testing).
-        if matches!(self.updater.state, crate::update::State::Available { .. }) && std::env::var("ELMNTL_UPDATE_AUTO").is_ok() {
+        // ELMNTL_UPDATE_AUTO=1: install a found update without clicking, one try (for testing).
+        static TRIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if matches!(self.updater.state, crate::update::State::Available { .. })
+            && std::env::var("ELMNTL_UPDATE_AUTO").is_ok()
+            && !TRIED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
             self.updater.start_install();
         }
         self.update_animations(&visible);
@@ -1995,11 +2005,22 @@ impl App {
         self.set_status("Downloads cancelled");
     }
 
+    /// "Send to board" was clicked in the browser extension.
+    fn pump_inbox(&mut self) {
+        while let Ok(picked) = self.inbox.try_recv() {
+            let platform = crate::grab::platform_of(picked["url"].as_str().unwrap_or_default());
+            match self.grab.start_picked(&picked, self.media.owner, self.camera.center) {
+                Ok(n) => self.set_status(format!("Getting {n} file{} from {platform}…", if n == 1 { "" } else { "s" })),
+                Err(e) => self.set_status(format!("Couldn't download from {platform}: {e}")),
+            }
+        }
+    }
+
     pub fn start_grab(&mut self, url: String) {
         let anchor = self.camera.center;
         match self.grab.start(&url, self.media.owner, anchor) {
             Ok(()) => self.set_status(format!("Downloading from {}…", crate::grab::platform_of(&url))),
-            Err(e) => self.set_status(e),
+            Err(e) => self.set_status(format!("Couldn't download from {}: {e}", crate::grab::platform_of(&url))),
         }
         self.window.request_redraw();
     }

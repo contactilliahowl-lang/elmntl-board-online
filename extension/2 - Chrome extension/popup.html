@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img class="logo" src="icons/logo.png" alt="ELMNTL" width="158" height="20">
+    <div class="helper" id="helper" title="Helper status"><span class="dot"></span><span id="helperText">checking…</span></div>
+  </header>
+
+  <section class="grab">
+    <div class="url-row">
+      <input id="url" type="url" placeholder="Paste a post link…" spellcheck="false" autocomplete="off">
+    </div>
+
+    <div class="seg" role="radiogroup" aria-label="Quality">
+      <button type="button" data-q="full" role="radio">
+        <span class="seg-title">Full</span><span class="seg-sub">original quality</span>
+      </button>
+      <button type="button" data-q="half" role="radio">
+        <span class="seg-title">Half</span><span class="seg-sub">½ resolution, smaller file</span>
+      </button>
+    </div>
+
+    <button class="go" id="goBtn" type="button">Download</button>
+    <div class="msg" id="msg"></div>
+  </section>
+
+  <section class="setup hidden" id="setup">
+    <div class="setup-title">Helper not connected</div>
+    <p>This extension needs the small ELMNTL Grab helper on your computer to do the actual downloading.</p>
+    <ol>
+      <li>Open the <b>helper</b> folder from the download</li>
+      <li>Run <b>Install (Windows).bat</b> (Mac: <b>Install (Mac).command</b>)</li>
+      <li>Restart your browser</li>
+    </ol>
+    <button id="recheckBtn" type="button">Check again</button>
+    <div class="setup-err" id="setupErr"></div>
+  </section>
+
+  <section class="jobs-wrap">
+    <div class="jobs-head">
+      <span>Downloads</span>
+      <button class="link" id="clearBtn" type="button">Clear finished</button>
+    </div>
+    <ul class="jobs" id="jobs"></ul>
+    <div class="empty" id="empty">Nothing yet. Tip: right-click any post → ELMNTL Grab.</div>
+  </section>
+
+  <footer>
+    <div class="row">
+      <span class="label">Save to</span>
+      <span class="folder" id="folder" title=""></span>
+      <button class="link" id="changeFolder" type="button">Change</button>
+      <button class="link" id="openFolder" type="button">Open</button>
+    </div>
+    <div class="row">
+      <label class="toggle">
+        <input type="checkbox" id="cookies">
+        <span class="track"><span class="thumb"></span></span>
+        <span>Use my Chrome logins <em>(Instagram, X, private posts)</em></span>
+      </label>
+    </div>
+    <div class="row meta">
+      <span id="versions"></span>
+      <button class="link" id="updateBtn" type="button">Update engines</button>
+    </div>
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>

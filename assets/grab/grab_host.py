@@ -24,12 +24,13 @@ import traceback
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "1.5.4"
+VERSION = "1.6.0"
 HERE = Path(__file__).resolve().parent
 LOG_FILE = HERE / "grab_host.log"
 
 IS_WIN = sys.platform.startswith("win")
 IS_MAC = sys.platform == "darwin"
+PY = [sys.executable, "-X", "utf8"]  # (the app's own Python ignores PYTHONUTF8)
 
 # --------------------------------------------------------------------------
 # messaging
@@ -195,6 +196,9 @@ def cookie_problem(msg):
 
 
 def find_ffmpeg():
+    own = os.environ.get("ELMNTL_FFMPEG")  # the board app's
+    if own and os.path.isabs(own) and os.path.isfile(own):
+        return own
     exe = shutil.which("ffmpeg") or (IS_MAC and (shutil.which("ffmpeg", path="/opt/homebrew/bin:/usr/local/bin")))
     if exe:
         return exe
@@ -235,7 +239,7 @@ def ensure_js_runtime(job_id):
     global _JS_ARGS
     send({"type": "status", "id": job_id, "text": "Adding YouTube support (one-time, ~1 min)…"})
     try:
-        r = run_quiet([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "-U", "deno"], timeout=900)
+        r = run_quiet([*PY, "-m", "pip", "install", "--disable-pip-version-check", "-U", "deno"], timeout=900)
         log("deno install:", r.returncode, r.stdout.decode("utf-8", "replace")[-300:])
     except Exception as e:
         log("deno install failed:", e)
@@ -249,6 +253,9 @@ def child_env():
     env = os.environ.copy()
     if IS_MAC:  # browsers start the helper with a minimal PATH; add Homebrew locations
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + env.get("PATH", "/usr/bin:/bin")
+    own = os.environ.get("ELMNTL_FFMPEG")
+    if own and os.path.isabs(own):  # gallery-dl looks for ffmpeg there
+        env["PATH"] = os.path.dirname(own) + os.pathsep + env.get("PATH", "")
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
     return env
@@ -271,7 +278,7 @@ def run_quiet(args, timeout=120):
 
 def module_version(mod):
     try:
-        r = run_quiet([sys.executable, "-m", mod, "--version"], timeout=30)
+        r = run_quiet([*PY, "-m", mod, "--version"], timeout=30)
         return r.stdout.decode("utf-8", "replace").strip().splitlines()[0]
     except Exception:
         return None
@@ -384,7 +391,7 @@ def move_out(path, folder, half):
 
 def ytdlp_max_height(url, cookie_args):
     """Probe the best available video height (used for 'half')."""
-    args = [sys.executable, "-m", "yt_dlp", "-J", "--no-playlist", "--no-warnings", *js_runtime_args(), *cookie_args, url]
+    args = [*PY, "-m", "yt_dlp", "-J", "--no-playlist", "--no-warnings", *js_runtime_args(), *cookie_args, url]
     try:
         r = run_quiet(args, timeout=90)
         info = json.loads(r.stdout.decode("utf-8", "replace"))
@@ -416,6 +423,11 @@ def is_youtube(url):
     return "youtube.com" in host or "youtu.be" in host or "youtube-nocookie.com" in host
 
 
+def vimeo_player(url):
+    m = re.match(r"https?://(?:www\.)?vimeo\.com/(?:channels/[^/]+/|groups/[^/]+/videos/|showcase/\d+/video/)?(\d+)(?:/([0-9a-f]+))?", url)
+    return m and f"https://player.vimeo.com/video/{m.group(1)}" + (f"?h={m.group(2)}" if m.group(2) else "")
+
+
 def ytdlp_smart(job, dest, cookie_args, ffmpeg, url=None, **kw):
     """yt-dlp with fallbacks:
        - YouTube: try WITHOUT logins first (logged-in requests get fewer formats), add logins only if asked
@@ -431,6 +443,14 @@ def ytdlp_smart(job, dest, cookie_args, ffmpeg, url=None, **kw):
         msg = str(e).lower()
         if msg == "cancelled":
             raise
+        player = vimeo_player(url)
+        if player:  # the page wants a login, the player that other sites embed doesn't
+            log("vimeo page failed, trying its player:", e)
+            try:
+                return run_ytdlp(job, dest, cookie_args, ffmpeg, url=player, **{"referer": "https://vimeo.com/", **kw})
+            except JobError as again:
+                log("vimeo player failed too:", again)
+                raise again if str(again) == "Cancelled" else e
         if yt and cookie_args and any(k in msg for k in LOGIN_HINTS):
             send({"type": "status", "id": job["id"], "text": "Trying again with your logins…"})
             return run_ytdlp(job, dest, cookie_args, ffmpeg, url=url, **kw)
@@ -463,7 +483,7 @@ def run_ytdlp(job, dest, cookie_args, ffmpeg, url=None, referer=None, outname=No
         send({"type": "status", "id": job_id,
               "text": f"{label}Half quality: {target}p" + (f" (original {h}p)" if h else "")})
 
-    args = [sys.executable, "-m", "yt_dlp",
+    args = [*PY, "-m", "yt_dlp",
             "--no-playlist", "--newline", "--progress", "--no-colors",
             "--progress-template", "download:GRAB %(progress._percent_str)s %(progress._speed_str)s",
             "--print", "after_move:FILE %(filepath)s",
@@ -530,14 +550,17 @@ def run_ytdlp(job, dest, cookie_args, ffmpeg, url=None, referer=None, outname=No
 def run_gallerydl(job, dest, cookie_args):
     job_id, url = job["id"], job["url"]
     send({"type": "status", "id": job_id, "text": "Fetching original files…"})
-    args = [sys.executable, "-m", "gallery_dl",
+    args = [*PY, "-m", "gallery_dl",
             "-D", dest,
             *cookie_args, url]
     files = []
+    errors = []
     count = [0]
 
     def on_line(line):
         s = line.strip()
+        if "][error]" in s:
+            errors.append(s)
         if s.startswith("# "):  # already downloaded earlier
             p = s[2:].strip()
             if os.path.isfile(p):
@@ -549,18 +572,20 @@ def run_gallerydl(job, dest, cookie_args):
             send({"type": "status", "id": job_id, "text": f"Saved {count[0]} file(s)…"})
 
     for wait in (2, None):
+        errors.clear()
         code, tail = stream(job_id, popen(args), on_line)
         files = list(dict.fromkeys(files))
-        if code == 0 or not files or wait is None:
+        # (the exit code alone says nothing: it's also 4 for complete posts with a Vimeo clip)
+        if not errors or not files or wait is None:
             break
-        log("gallery-dl: only a part came, trying again:", last_error(tail))
+        log("gallery-dl: only a part came, trying again:", last_error(errors))
         time.sleep(wait)
         if job_id in CANCELLED:
             raise JobError("Cancelled")
     if not files:
         raise JobError(last_error(tail) if tail else "Nothing found at this link")
-    if code != 0:
-        warn(job, f"a part of the post is missing: {last_error(tail)}")
+    if errors:
+        warn(job, f"a part of the post is missing: {last_error(errors)}")
     return files
 
 
@@ -568,7 +593,7 @@ def run_instagram_public(job, dest, cookie_args, ffmpeg):
     """An Instagram post without a login: yt-dlp knows all its items but only downloads videos,
     so the photos are taken from its list. None = it can't see the post."""
     job_id, half = job["id"], job["quality"] == "half"
-    args = [sys.executable, "-m", "yt_dlp", "-J", "--ignore-no-formats-error", "--no-warnings", *cookie_args, job["url"].strip()]
+    args = [*PY, "-m", "yt_dlp", "-J", "--ignore-no-formats-error", "--no-warnings", *cookie_args, job["url"].strip()]
     try:
         info = json.loads(run_quiet(args, timeout=90).stdout.decode("utf-8", "replace"))
         entries = [e for e in (info.get("entries") or [info])]
@@ -871,7 +896,7 @@ def grab_or_repair(job, *args):
         except OSError:
             pass
         send({"type": "status", "id": job_id, "text": "Updating the download engines, then trying again\u2026"})
-        r = run_quiet([sys.executable, "-m", "pip", "install", "-U", "--disable-pip-version-check",
+        r = run_quiet([*PY, "-m", "pip", "install", "-U", "--disable-pip-version-check",
                        "yt-dlp[default]", "gallery-dl"], timeout=600)
         log("engines update:", r.returncode, "| yt-dlp", module_version("yt_dlp"), "| gallery-dl", module_version("gallery_dl"))
         if job_id in CANCELLED:
@@ -1083,6 +1108,75 @@ def do_media(job):
         shutil.rmtree(dest, ignore_errors=True)
 
 
+def board_inbox():
+    """Where ELMNTL Board Online looks for things from other programs (its inbox.rs)."""
+    if os.environ.get("ELMNTL_DATA_DIR"):  # a test copy
+        return Path(os.environ["ELMNTL_DATA_DIR"]) / "app" / "inbox"
+    if IS_WIN:
+        return Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "ELMNTL Board Online" / "inbox"
+    if IS_MAC:
+        return Path.home() / "Library" / "Caches" / "ELMNTL Board Online" / "inbox"
+    return Path.home() / ".cache" / "ELMNTL Board Online" / "inbox"
+
+
+def start_board(inbox):
+    try:
+        exe = json.loads((inbox / "app.json").read_text(encoding="utf-8"))["exe"]
+        if not os.path.isfile(exe):
+            return False
+        kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                      cwd=os.path.dirname(exe), close_fds=True)
+        if IS_WIN:  # it has to outlive the browser
+            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            try:
+                subprocess.Popen([exe], creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **kwargs)
+            except OSError:
+                subprocess.Popen([exe], creationflags=flags, **kwargs)
+        else:
+            subprocess.Popen([exe], start_new_session=True, **kwargs)
+        return True
+    except Exception as e:
+        log("couldn't start the board:", e)
+        return False
+
+
+def to_board(job):
+    """Hand media picked on a page to the board app: it downloads them itself."""
+    job_id = job["id"]
+    inbox = board_inbox()
+    name = "job-" + re.sub(r"[^\w-]", "", str(job_id))
+    note = inbox / (name + ".json")
+    try:
+        if not (inbox / "app.json").is_file():
+            raise JobError("Install ELMNTL Board Online (0.6 or newer) and open it once")
+        tmp = inbox / (name + ".tmp")
+        tmp.write_text(json.dumps({k: job.get(k) for k in ("url", "title", "media")}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, note)
+
+        def taken(secs):
+            end = time.time() + secs
+            while note.exists() and time.time() < end:
+                time.sleep(0.1)
+            return not note.exists()
+
+        if not taken(3):
+            send({"type": "status", "id": job_id, "text": "Opening the board\u2026"})
+            if not start_board(inbox) or not taken(25):
+                raise JobError("ELMNTL Board didn't answer: open it and try again")
+        send({"type": "done", "id": job_id, "files": [], "folder": "", "platform": job.get("platform") or "Behance",
+              "board": True})
+    except JobError as e:
+        send({"type": "error", "id": job_id, "message": str(e)})
+    except Exception as e:
+        log("board crash", traceback.format_exc())
+        send({"type": "error", "id": job_id, "message": f"{type(e).__name__}: {e}"})
+    finally:
+        try:
+            note.unlink()
+        except OSError:
+            pass
+
+
 def open_folder(path):
     path = path or default_root()
     os.makedirs(path, exist_ok=True)
@@ -1123,7 +1217,7 @@ def pick_folder(current):
 
 def update_engines(req_id):
     send({"type": "status", "id": req_id, "text": "Updating yt-dlp and gallery-dl…"})
-    r = run_quiet([sys.executable, "-m", "pip", "install", "-U", "--disable-pip-version-check",
+    r = run_quiet([*PY, "-m", "pip", "install", "-U", "--disable-pip-version-check",
                    "yt-dlp[default]", "gallery-dl", "deno"], timeout=900)
     ok = r.returncode == 0
     send({"type": "updated", "id": req_id, "ok": ok,
@@ -1147,6 +1241,8 @@ def handle(msg):
         threading.Thread(target=do_download, args=(msg,), daemon=True).start()
     elif action == "media":
         threading.Thread(target=do_media, args=(msg,), daemon=True).start()
+    elif action == "board":
+        threading.Thread(target=to_board, args=(msg,), daemon=True).start()
     elif action == "cancel":
         CANCELLED.add(req_id)
         proc = JOBS.get(req_id)

@@ -153,6 +153,7 @@ impl Updater {
     }
 
     /// "Update" clicked: download + install in the background.
+    /// (The newest one at that moment: another release may have come since it was found.)
     pub fn start_install(&mut self) {
         let State::Available { version, url, size } = self.state.clone() else { return };
         let dir = work_dir();
@@ -160,6 +161,7 @@ impl Updater {
         self.state = State::Downloading { retry: Box::new(self.state.clone()), size, zip: zip.clone() };
         let (tx, rx) = crossbeam_channel::bounded(1);
         std::thread::spawn(move || {
+            let (version, url) = newest(check(), version, url);
             let _ = tx.send(Done::Installed(install(&url, &dir, &zip).map(|_| version)));
         });
         self.rx = Some(rx);
@@ -178,6 +180,17 @@ impl Updater {
 
     pub fn busy(&self) -> bool {
         self.rx.is_some()
+    }
+}
+
+/// What to install: what GitHub has now, or if it doesn't answer, what was found before.
+fn newest(now: Result<Option<(String, String, u64)>, String>, version: String, url: String) -> (String, String) {
+    match now {
+        Ok(Some((v, u, _))) if parse_version(&v) > parse_version(&version) => {
+            log::info!("update: V{v} came out meanwhile, taking that instead of V{version}");
+            (v, u)
+        }
+        _ => (version, url),
     }
 }
 
@@ -259,7 +272,8 @@ fn check_api() -> Result<Option<(String, String, u64)>, String> {
         .as_array()
         .and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(ASSET)))
         .ok_or_else(|| format!("release {tag} has no {ASSET}"))?;
-    let url = asset["url"].as_str().ok_or("asset without url")?.to_string();
+    // (The website's link: the API's own one counts against the 60 calls an hour.)
+    let url = format!("https://github.com/{REPO}/releases/download/{tag}/{ASSET}");
     let size = asset["size"].as_u64().unwrap_or(0);
     Ok(Some((tag.trim_start_matches(['v', 'V']).to_string(), url, size)))
 }
@@ -288,9 +302,8 @@ fn find_file(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
 fn install(url: &str, dir: &Path, zip: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    // The asset's API url + octet-stream redirects to the file.
     let mut c = curl();
-    c.args(["-H", "Accept: application/octet-stream", "-o"]).arg(zip).arg(url);
+    c.arg("-o").arg(zip).arg(url);
     run(c).map_err(|e| format!("download failed: {e}"))?;
 
     let unpacked = dir.join("new");
@@ -358,6 +371,15 @@ mod tests {
         assert_eq!(parse_version("1.2"), Some((1, 2, 0)));
         assert!(parse_version("v0.10.0") > parse_version("0.9.9"));
         assert_eq!(parse_version("beta"), None);
+    }
+
+    #[test]
+    fn the_newest_is_installed() {
+        let pick = |now| newest(now, "0.5.1".into(), "old".into());
+        assert_eq!(pick(Ok(Some(("0.5.2".into(), "new".into(), 1)))), ("0.5.2".to_string(), "new".to_string()));
+        for same in [Ok(Some(("0.5.1".into(), "new".into(), 1))), Ok(None), Err("offline".into())] {
+            assert_eq!(pick(same), ("0.5.1".to_string(), "old".to_string()));
+        }
     }
 
     #[test]
