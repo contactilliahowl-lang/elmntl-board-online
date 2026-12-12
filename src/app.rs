@@ -230,6 +230,7 @@ pub struct App {
     pub motion: crate::tools::Motion,
 
     pub mods: ModifiersState,
+    pub picker: crate::picker::Picker,
     pub cursor: DVec2,
     pub cursor_in_window: bool,
     pub space_down: bool,
@@ -434,6 +435,7 @@ impl App {
             selection: HashSet::new(),
             tool: ToolState::new(),
             mods: ModifiersState::empty(),
+            picker: Default::default(),
             cursor: DVec2::ZERO,
             cursor_in_window: false,
             space_down: false,
@@ -599,6 +601,15 @@ impl App {
             self.window.request_redraw();
             return;
         }
+        // Eyedropper: Alt+click anywhere, also on panels and popups.
+        if let WindowEvent::MouseInput { state, button: winit::event::MouseButton::Left, .. } = event {
+            if state == winit::event::ElementState::Pressed && self.picking() {
+                return self.pick_click();
+            }
+            if std::mem::take(&mut self.picker.pressed) {
+                return;
+            }
+        }
         let response = self.egui_state.on_window_event(&self.window, &event);
         if response.repaint {
             self.window.request_redraw();
@@ -729,6 +740,7 @@ impl App {
         self.pump_grab();
         self.pump_cuts();
         self.pump_copy();
+        self.pump_picker();
         self.pump_parked_saves(false);
         self.maybe_autosave();
         self.update_title();
@@ -753,6 +765,7 @@ impl App {
             || self.grab.busy()
             || !self.cut_jobs.is_empty()
             || self.copy_rx.is_some()
+            || self.picker.busy()
             || self.tab_fade.is_some()
         {
             self.animating = true; // keep polling the helper / cuts and moving the progress
@@ -868,6 +881,12 @@ impl App {
                 .collect();
             self.renderer.draw(&mut pass, &batches);
         }
+        let mouse = self.mouse_pixel();
+        let on_hud = self.modal_open() || ctx.is_pointer_over_egui();
+        let mut pixel = None;
+        if !on_hud {
+            pixel = self.picker.read(device, &mut encoder, &surface_texture.texture, mouse);
+        }
         // Frosted glass: blur this frame's canvas for the HUD panels.
         if let Some(blur) = &self.blur {
             blur.run(device, &mut encoder, &view);
@@ -897,8 +916,14 @@ impl App {
                 .forget_lifetime();
             self.egui_renderer.render(&mut pass, &primitives, &screen);
         }
+        if on_hud {
+            pixel = self.picker.read(device, &mut encoder, &surface_texture.texture, mouse);
+        }
 
         queue.submit(egui_cmds.into_iter().chain(std::iter::once(encoder.finish())));
+        if let Some(b) = pixel {
+            self.picker.sent(b);
+        }
         stages.mark("submit");
         self.window.pre_present_notify();
         queue.present(surface_texture);

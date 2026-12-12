@@ -61,6 +61,10 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
   pressed or let go during a corner drag), the cut-off part shows at 25 % meanwhile
   (`build_instances`). Ctrl+C copies the cropped part. Needs `FEAT_CROP` on the server; apps
   without it show the part squeezed, and the server keeps the crop when they move the photo.
+- **Eyedropper** (`picker.rs`): hold Alt, click anywhere = the color as hex without # on the clipboard;
+  a label by the mouse shows it meanwhile. One pixel is read back from the frame: on the board
+  before the HUD is drawn (no selection frames, cursors or dark strip in it), on panels and popups
+  after. Ctrl+Alt (AltGr) doesn't count. Test copies don't touch the clipboard.
 - **Links in notes** (http://, https://, www.; `notes::links`): bright purple (`LINK_COLOR`) and
   underlined, in the editor too (`ui::note_job`). Only Ctrl+click opens one (`App::link_at`,
   `open_link`, `grab::open_in_browser`: web links only); double-click edits as always. Nothing is

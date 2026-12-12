@@ -14,6 +14,8 @@ pub struct Gpu {
     pub canvas_format: wgpu::TextureFormat,
     /// The surface can be sampled (needed for the frosted-glass HUD blur).
     pub can_blur: bool,
+    /// Pixels of the surface can be read back (eyedropper).
+    pub can_pick: bool,
 }
 
 impl Gpu {
@@ -53,6 +55,10 @@ impl Gpu {
         if can_blur {
             usage |= wgpu::TextureUsages::TEXTURE_BINDING;
         }
+        let can_pick = caps.usages.contains(wgpu::TextureUsages::COPY_SRC) && crate::picker::readable(format);
+        if can_pick {
+            usage |= wgpu::TextureUsages::COPY_SRC;
+        }
         let config = wgpu::SurfaceConfiguration {
             usage,
             format,
@@ -68,7 +74,7 @@ impl Gpu {
 
         let max_texture_side = device.limits().max_texture_dimension_2d.min(8192);
 
-        Self { surface, device, queue, config, max_texture_side, canvas_format, can_blur }
+        Self { surface, device, queue, config, max_texture_side, canvas_format, can_blur, can_pick }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {

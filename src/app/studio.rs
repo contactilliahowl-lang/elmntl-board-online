@@ -533,6 +533,17 @@ impl App {
                 }
                 "save" => self.save(),
                 "ctrl" => self.mods = if arg == "1" { winit::keyboard::ModifiersState::CONTROL } else { Default::default() },
+                "alt" => self.mods = if arg == "1" { winit::keyboard::ModifiersState::ALT } else { Default::default() },
+                "add" => {
+                    self.import_files_beside(vec![PathBuf::from(arg)], None);
+                }
+                "pick" => {
+                    self.on_cursor_moved(self.camera.viewport * uv);
+                    self.mods = winit::keyboard::ModifiersState::ALT;
+                    if self.picking() {
+                        self.pick_click();
+                    }
+                }
                 "press" => {
                     let frame = self.board.bounds(Some(&self.selection)).map(|(a, b)| (a, b - a));
                     if let Some(t) = &mut self.test {

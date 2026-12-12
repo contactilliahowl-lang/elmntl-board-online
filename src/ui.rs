@@ -172,6 +172,7 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     }
 
     ctx.set_cursor_icon(if app.splash.is_some() { egui::CursorIcon::Default } else { cursor_icon(app) });
+    crate::picker::draw(app, &ctx);
     draw_splash(app, &ctx);
     actions
 }
@@ -803,6 +804,7 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         (format!("{cmd}+drag a side or corner of a photo"), "Crop it (drag back out to undo the crop)"),
         (format!("{cmd}+V"), "Paste image, files, text (as a note), or a post link (downloads it)"),
         (format!("{cmd}+C"), "Copy the selected image in original quality (keeps transparency) / a note's text"),
+        ("Alt+click".into(), "Copy the color under the mouse as hex (without #)"),
         (format!("{cmd}+O"), "Open board or add media"),
         (format!("{cmd}+S"), "Save"),
         (format!("{cmd}+Shift+S"), "Save a copy (compact, for sending)"),

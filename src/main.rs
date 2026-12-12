@@ -29,6 +29,7 @@ mod inbox;
 mod logfile;
 mod media;
 mod notes;
+mod picker;
 mod online;
 mod project;
 mod recent;
