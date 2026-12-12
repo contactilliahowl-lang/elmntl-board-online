@@ -283,6 +283,11 @@ impl ServerApp {
                 code: cfg.code.clone(),
                 port,
                 token: cfg.token.clone(),
+                // (ELMNTL_DELETED_AFTER=<seconds>: for test copies.)
+                keep_deleted: std::env::var("ELMNTL_DELETED_AFTER")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .map_or(server::KEEP_DELETED, std::time::Duration::from_secs),
                 changed: self.wake(),
             };
             match server::start(o) {

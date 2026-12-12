@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use glam::DVec2;
 
-use crate::app::{App, InspectAction, Inspector};
+use crate::app::{App, TabInfo};
 use crate::board::{Item, MediaId};
 use crate::notes;
 use crate::theme;
@@ -67,8 +67,8 @@ pub struct UiActions {
     /// A teammate's picture in the online bar was clicked (follow them, or stop) / "Stop following".
     pub go_to_peer: Option<u32>,
     pub stop_following: bool,
-    /// The files inspector: open it, or a button in it.
-    pub inspect: Option<InspectAction>,
+    /// A tab was dragged over another one: from this slot to that one.
+    pub move_tab: Option<(usize, usize)>,
     /// "Update to Vx" clicked.
     pub update: bool,
     pub check_updates: bool,
@@ -106,7 +106,7 @@ impl UiActions {
             || self.copy_link.is_some()
             || self.go_to_peer.is_some()
             || self.stop_following
-            || self.inspect.is_some()
+            || self.move_tab.is_some()
             || self.update
             || self.check_updates
     }
@@ -133,6 +133,7 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
 
     draw_file_panel(app, &ctx, &mut actions);
     draw_activity(app, &ctx, &mut actions);
+    draw_online_bar(app, &ctx, &mut actions); // (tabs get the room it leaves)
     draw_tabs(app, &ctx, &mut actions);
     draw_notification(app, &ctx);
     if app.crop.is_none() {
@@ -140,14 +141,10 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     }
     draw_crop(app, &ctx, &mut actions);
     draw_cursors(app, &ctx);
-    draw_online_bar(app, &ctx, &mut actions);
     draw_follow_frame(app, &ctx);
     draw_join(app, &ctx, &mut actions);
     draw_save_prompt(app, &ctx, &mut actions);
     draw_live_prompt(app, &ctx, &mut actions);
-    if let Some(i) = &app.inspector {
-        actions.inspect = draw_inspector(&ctx, i);
-    }
     draw_update_popup(app, &ctx, &mut actions);
     draw_note_editor(app, &ctx, ppp, &mut actions);
 
@@ -371,10 +368,6 @@ fn draw_file_panel(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
                         app.file_menu_open = false;
                     }
                 }
-                if row(ui, "Files inspector", "", false).on_hover_text("What takes the space: the board's files, and cleaning up deleted ones").clicked() {
-                    actions.inspect = Some(InspectAction::Open);
-                    app.file_menu_open = false;
-                }
                 // Online: share this board, the studios' boards, join.
                 if app.online_here().is_none()
                     && row(ui, "Share online", "", false)
@@ -542,6 +535,8 @@ fn draw_activity(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
 /// Longest tab label before it's shortened with "…".
 const TAB_NAME_MAX: f32 = 220.0;
 const TAB_GAP: f32 = 10.0;
+/// The tabs get at least this much of the top row beside the live bar.
+const TABS_LEAST: f32 = 260.0;
 
 /// Top right: the board tabs in a glass container. Tabs that don't fit are scrolled
 /// (mouse wheel over the tabs, or switching tabs brings the active one into view); the
@@ -552,15 +547,19 @@ fn draw_tabs(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
     let n = tabs.len();
     if n == 0 {
         app.tabs_panel_width = 0.0;
+        app.tab_drag = None;
         return;
     }
     let x_tex = theme::Icons::get(&mut app.icons, ctx).x.clone();
-    let active_vis = tabs.iter().position(|t| t.active);
+    // The one that has to be in view: the dragged one, else the showing board's.
+    let dragged = app.tab_drag.as_ref().and_then(|d| tabs.iter().position(|t| t.id == d.id));
+    let active_vis = dragged.or(tabs.iter().position(|t| t.active));
     let font = theme::rubik(16.0);
     let names: Vec<String> = tabs.iter().map(|t| elide(ctx, &t.name, font.clone(), TAB_NAME_MAX)).collect();
     let widths: Vec<f32> = names.iter().map(|nm| tab_width(ctx, nm)).collect();
-    // Room: from the File panel to the right edge, minus the activity chip and paddings.
-    let avail = (ctx.content_rect().width() - app.file_panel_right - 20.0 - app.top_right_width - 15.0 - 30.0).max(150.0);
+    // Room: from the File button (or the live bar beside it) to the right edge, minus paddings.
+    let left = app.file_panel_right + if app.online_bar.1 { app.online_bar.0 } else { 0.0 };
+    let avail = (ctx.content_rect().width() - left - 20.0 - app.top_right_width - 15.0 - 30.0).max(150.0);
 
     // Scroll so the active tab is visible.
     let fits_from = |first: usize, upto: usize| -> bool {
@@ -600,53 +599,130 @@ fn draw_tabs(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
         used += w;
         shown.push(i);
     }
-    let hidden_right = shown.last().is_some_and(|&l| l + 1 < n);
-    let count = shown.len();
     let tex = backdrop(app, false);
+    let mut drag = app.tab_drag.take();
     let area = egui::Area::new(egui::Id::unique("tabs")).anchor(Align2::RIGHT_TOP, [-15.0, 15.0]).show(ctx, |ui| {
         ui.set_max_width(used + 30.0);
         let bg = ui.painter().add(egui::Shape::Noop);
         let frame = egui::Frame::NONE.inner_margin(egui::Margin::same(15)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                for (k, &i) in shown.iter().enumerate() {
-                    if k > 0 {
-                        ui.add_space(TAB_GAP);
-                    }
-                    // Second-to-last visible tab at 56 %, last at 20 % when more are hidden.
-                    let fade = if hidden_right && count >= 3 && k == count - 1 {
-                        0.2
-                    } else if hidden_right && count >= 3 && k == count - 2 {
-                        0.56
-                    } else {
-                        1.0
-                    };
-                    let t = &tabs[i];
-                    let tab = board_tab(ui, &names[i], t.active, t.dirty, &x_tex, fade);
-                    if tab.close.clicked() || tab.body.middle_clicked() {
-                        actions.close_tab = Some(t.slot);
-                    } else if tab.body.clicked() && !t.active {
-                        actions.switch_tab = Some(t.slot);
-                    }
-                    let mut tip = match &t.path {
-                        Some(p) => p.display().to_string(),
-                        None => format!("Not saved yet ({}+S)", cmd_label()),
-                    };
-                    if t.saving {
-                        tip.push_str("\nsaving…");
-                    }
-                    if t.dirty {
-                        tip.push_str("\nunsaved changes");
-                    }
-                    tab.body.on_hover_text(tip);
-                    tab.close.on_hover_text(format!("Close ({}+W)", cmd_label()));
-                }
-            });
+            let strip = Strip { tabs: &tabs, names: &names, widths: &widths, shown: &shown, x_tex: &x_tex };
+            tab_strip(ui, strip, &mut drag, actions);
         });
         ui.painter().set(bg, glass(ctx, &tex, frame.response.rect, 25.0, theme::TABS_PANEL));
     });
+    app.tab_drag = drag;
     app.tabs_rect = area.response.rect;
     app.tabs_panel_width = area.response.rect.width();
+}
+
+/// A tab is being dragged.
+pub struct TabDrag {
+    /// `TabInfo::id`
+    id: u64,
+    /// Where on the tab it's held (from its left edge).
+    grab: f32,
+    /// It last went on to a tab that wasn't in view.
+    moved: f64,
+}
+
+struct Strip<'a> {
+    tabs: &'a [TabInfo],
+    /// Shortened, and how wide those tabs are.
+    names: &'a [String],
+    widths: &'a [f32],
+    /// Which of them are in view.
+    shown: &'a [usize],
+    x_tex: &'a egui::TextureHandle,
+}
+
+/// The tabs in a row. One that's dragged follows the mouse and the others glide out of its way.
+fn tab_strip(ui: &mut egui::Ui, s: Strip, drag: &mut Option<TabDrag>, actions: &mut UiActions) {
+    let ctx = ui.ctx().clone();
+    let count = s.shown.len();
+    let hidden_right = s.shown.last().is_some_and(|&l| l + 1 < s.tabs.len());
+    let hidden_left = s.shown.first().is_some_and(|&f| f > 0);
+    // Where each one belongs (from the left edge of the row).
+    let mut place = Vec::with_capacity(count);
+    let mut used = 0.0;
+    for (k, &i) in s.shown.iter().enumerate() {
+        used += if k > 0 { TAB_GAP } else { 0.0 };
+        place.push(used);
+        used += s.widths[i];
+    }
+    let (row, _) = ui.allocate_exact_size(Vec2::new(used, theme::BTN_H), egui::Sense::hover());
+    let (pointer, down, time) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down(), i.time));
+    if !down {
+        *drag = None;
+    }
+    // The dragged one last: it's above the others.
+    let held = drag.as_ref().and_then(|d| s.shown.iter().position(|&i| s.tabs[i].id == d.id));
+    for k in (0..count).filter(|k| Some(*k) != held).chain(held) {
+        let i = s.shown[k];
+        let (t, w) = (&s.tabs[i], s.widths[i]);
+        let id = egui::Id::unique("board-tab").with(t.id);
+        let x = match (drag.as_mut().filter(|_| Some(k) == held), pointer) {
+            (Some(d), Some(p)) => {
+                let x = (p.x - d.grab - row.left()).clamp(0.0, (used - w).max(0.0));
+                let middle = |k: usize| place[k] + s.widths[s.shown[k]] * 0.5;
+                // Held at the end of the row: on to those that aren't in view, one by one.
+                let on = time - d.moved > 0.25;
+                let to = if k + 1 < count && x + w > middle(k + 1) {
+                    Some(i + 1)
+                } else if k > 0 && x < middle(k - 1) {
+                    Some(i - 1)
+                } else if k + 1 == count && hidden_right && on && p.x > row.right() - 10.0 {
+                    d.moved = time;
+                    Some(i + 1)
+                } else if k == 0 && hidden_left && on && p.x < row.left() + 10.0 {
+                    d.moved = time;
+                    Some(i - 1)
+                } else {
+                    None
+                };
+                actions.move_tab = to.map(|to| (t.slot, s.tabs[to].slot));
+                ctx.request_repaint();
+                ctx.animate_value_with_time(id.with("x"), x, 0.0) // it glides to its place from here
+            }
+            _ => ctx.animate_value_with_time(id.with("x"), place[k], 0.15),
+        };
+        let rect = Rect::from_min_size(row.min + Vec2::new(x, 0.0), Vec2::new(w, theme::BTN_H));
+        let body = ui.interact(rect, id, egui::Sense::click_and_drag());
+        // Second-to-last visible tab at 56 %, last at 20 % when more are hidden.
+        let fade = if !hidden_right || count < 3 || Some(k) == held {
+            1.0
+        } else if k == count - 1 {
+            0.2
+        } else if k == count - 2 {
+            0.56
+        } else {
+            1.0
+        };
+        let tab = board_tab(ui, body, &s.names[i], t.active, t.dirty, s.x_tex, fade);
+        if tab.body.drag_started_by(egui::PointerButton::Primary) && s.tabs.len() > 1 {
+            let from = ctx.input(|i| i.pointer.press_origin()).map_or(0.0, |p| p.x - rect.left());
+            *drag = Some(TabDrag { id: t.id, grab: from, moved: time });
+        }
+        if tab.close.clicked() || tab.body.middle_clicked() {
+            actions.close_tab = Some(t.slot);
+        } else if tab.body.clicked() && !t.active {
+            actions.switch_tab = Some(t.slot);
+        }
+        if drag.is_some() {
+            continue; // no tips in the way
+        }
+        let mut tip = match &t.path {
+            Some(p) => p.display().to_string(),
+            None => format!("Not saved yet ({}+S)", cmd_label()),
+        };
+        if t.saving {
+            tip.push_str("\nsaving…");
+        }
+        if t.dirty {
+            tip.push_str("\nunsaved changes");
+        }
+        tab.body.on_hover_text(tip);
+        tab.close.on_hover_text(format!("Close ({}+W)", cmd_label()));
+    }
 }
 
 /// Width of a tab with this (already shortened) name: 15 + name + 25 + x + 15.
@@ -679,11 +755,10 @@ struct TabResponse {
 /// "Tab" component: 40 tall, rounded 10, name + close "x", 15 px padding, 25 px gap.
 /// Active (the showing board): dark-to-grey gradient, grey "x". Default: flat dark,
 /// white "x". Unsaved changes show a dot where the "x" is (the "x" comes back on hover).
-fn board_tab(ui: &mut egui::Ui, name: &str, active: bool, dirty: bool, x_tex: &egui::TextureHandle, opacity: f32) -> TabResponse {
+fn board_tab(ui: &mut egui::Ui, body: egui::Response, name: &str, active: bool, dirty: bool, x_tex: &egui::TextureHandle, opacity: f32) -> TabResponse {
     let fade = |c: Color32| c.gamma_multiply(opacity);
     let g = galley(ui.ctx(), name, theme::rubik(16.0), theme::WHITE);
-    let w = tab_width(ui.ctx(), name);
-    let (rect, body) = ui.allocate_exact_size(Vec2::new(w, theme::BTN_H), egui::Sense::click());
+    let rect = body.rect;
     let body_t = hover_t(ui.ctx(), &body);
     let text_color = fade(if active { theme::WHITE } else { theme::lerp_color(theme::WHITE, Color32::WHITE, body_t) });
     let x_rect = Rect::from_center_size(
@@ -717,6 +792,7 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         ("Middle / right drag, Space+drag".into(), "Pan"),
         ("Click, Shift+click, drag box".into(), "Select"),
         ("Drag corner handle".into(), "Scale"),
+        (format!("{cmd}+drag a side or corner of a photo"), "Crop it (drag back out to undo the crop)"),
         (format!("{cmd}+V"), "Paste image, files, text (as a note), or a post link (downloads it)"),
         (format!("{cmd}+C"), "Copy the selected image in original quality (keeps transparency) / a note's text"),
         (format!("{cmd}+O"), "Open board or add media"),
@@ -724,7 +800,7 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         (format!("{cmd}+Shift+S"), "Save a copy (compact, for sending)"),
         (format!("{cmd}+N"), "New board (gets a tab once saved)"),
         (format!("{cmd}+W"), "Close tab (middle-click a tab works too)"),
-        (format!("{cmd}+Tab / {cmd}+Shift+Tab"), "Next / previous tab"),
+        (format!("{cmd}+Tab / {cmd}+Shift+Tab"), "Next / previous tab (drag tabs to reorder them)"),
         (format!("{cmd}+Z / {cmd}+Shift+Z"), "Undo / redo"),
         (format!("{cmd}+A / {cmd}+D"), "Select all / duplicate"),
         ("Delete".into(), "Delete selection"),
@@ -748,14 +824,25 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
 fn cursor_icon(app: &App) -> CursorIcon {
     match &app.tool.drag {
         Drag::Pan { .. } => CursorIcon::Grabbing,
+        Drag::Scale { crop: Some(c), .. } => side_icon(c.side),
         Drag::Scale { anchor, corner, .. } => resize_icon(*corner - *anchor),
         Drag::Move { started: true, .. } => CursorIcon::Move,
         _ if app.space_down => CursorIcon::Grab,
         _ => match app.handle_at(app.cursor) {
             Some(0 | 2) => CursorIcon::ResizeNwSe,
             Some(_) => CursorIcon::ResizeNeSw,
-            None => CursorIcon::Default,
+            None => app.crop_side_at(app.cursor).map_or(CursorIcon::Default, side_icon),
         },
+    }
+}
+
+/// For dragging this side or corner (-1 = left / top, 1 = right / bottom).
+fn side_icon(side: (i8, i8)) -> CursorIcon {
+    match side {
+        (_, 0) => CursorIcon::ResizeHorizontal,
+        (0, _) => CursorIcon::ResizeVertical,
+        (x, y) if x == y => CursorIcon::ResizeNwSe,
+        _ => CursorIcon::ResizeNeSw,
     }
 }
 
@@ -1780,106 +1867,14 @@ pub(crate) fn size_text(bytes: u64) -> String {
     }
 }
 
-/// The files inspector: every file with its size and a trash button, and Quick clean.
-fn draw_inspector(ctx: &egui::Context, insp: &Inspector) -> Option<InspectAction> {
-    const ROW_H: f32 = 40.0;
-    let mut action = None;
-    let frame = egui::Frame::NONE
-        .fill(Color32::from_rgb(0x1a, 0x1b, 0x1f))
-        .stroke(Stroke::new(1.0, theme::ZOOM_BORDER))
-        .corner_radius(20.0)
-        .inner_margin(egui::Margin::same(24));
-    let screen = ctx.content_rect().size();
-    ctx.request_repaint_after(Duration::from_millis(500)); // (teammates change the board too)
-    let modal = egui::Modal::new(egui::Id::unique("files-inspector")).backdrop_color(Color32::from_black_alpha(150)).frame(frame);
-    let resp = modal.show(ctx, |ui| {
-        ui.set_width(540.0_f32.min(screen.x - 80.0));
-        ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Files inspector").font(theme::rubik(18.0)).color(theme::WHITE));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if insp.total() > 0 {
-                    ui.label(egui::RichText::new(size_text(insp.total())).font(theme::rubik(14.0)).color(theme::GREY));
-                }
-            });
-        });
-        ui.add_space(14.0);
-        egui::Frame::NONE.fill(Color32::from_rgb(0x0c, 0x0c, 0x0e)).corner_radius(12.0).inner_margin(egui::Margin::symmetric(6, 6)).show(ui, |ui| {
-            let height = 360.0_f32.min(screen.y - 230.0).max(ROW_H);
-            ui.set_min_size(Vec2::new(ui.available_width(), height));
-            if insp.rows.is_empty() {
-                ui.add_space(height * 0.5 - 10.0);
-                ui.vertical_centered(|ui| ui.label(egui::RichText::new("No files on this board").font(theme::rubik(14.0)).color(theme::GREY)));
-                return;
-            }
-            let area = egui::ScrollArea::vertical().max_height(height).auto_shrink([false, false]);
-            area.show_rows(ui, ROW_H, insp.rows.len(), |ui, range| {
-                for r in &insp.rows[range] {
-                    let size = Vec2::new(ui.available_width(), ROW_H);
-                    ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.set_min_height(ROW_H);
-                        ui.add_space(6.0);
-                        if r.on_board || insp.blocked.is_none() {
-                            let tip = if r.on_board { "Take it off the board (Ctrl+Z brings it back)" } else { "Delete the file for good" };
-                            if trash_button(ui).on_hover_text(tip).clicked() {
-                                action = Some(InspectAction::Trash(r.entry.clone()));
-                            }
-                        } else {
-                            ui.add_space(38.0);
-                        }
-                        ui.label(egui::RichText::new(size_text(r.bytes)).font(theme::rubik(14.0)).color(theme::GREY));
-                        if !r.on_board && r.entry != crate::app::Entry::Leftovers {
-                            ui.label(egui::RichText::new("deleted").font(theme::rubik(13.0)).color(theme::LILAC));
-                        }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add_space(8.0);
-                            let color = if r.on_board { theme::WHITE } else { theme::GREY };
-                            ui.add(egui::Label::new(egui::RichText::new(&r.name).font(theme::rubik(14.0)).color(color)).truncate());
-                        });
-                    });
-                }
-            });
-        });
-        ui.add_space(16.0);
-        ui.horizontal(|ui| {
-            let free = insp.unused();
-            let can = insp.blocked.is_none() && free > 0 && !insp.working;
-            if quick_clean_button(ui, can).clicked() && can {
-                action = Some(InspectAction::Clean);
-            }
-            let text = match (&insp.note, &insp.blocked) {
-                _ if insp.working => "Cleaning…".to_string(),
-                (_, Some(why)) => why.clone(),
-                (Some(n), _) => n.clone(),
-                _ if free > 0 => format!("Frees {}: files of deleted items. Undo can't bring those back", size_text(free)),
-                _ => "Nothing to clean".to_string(),
-            };
-            ui.add(egui::Label::new(egui::RichText::new(text).font(theme::rubik(13.0)).color(theme::GREY)).truncate());
-        });
-    });
-    if action.is_none() && resp.should_close() {
-        action = Some(InspectAction::Close);
-    }
-    action
-}
-
-/// Light, as in the design; dark when there's nothing to do.
-fn quick_clean_button(ui: &mut egui::Ui, on: bool) -> egui::Response {
-    let ctx = ui.ctx().clone();
-    let color = if on { Color32::from_rgb(0x0c, 0x0c, 0x0e) } else { theme::GREY };
-    let g = galley(&ctx, "Quick clean", theme::rubik(15.0), color);
-    let sense = if on { egui::Sense::click() } else { egui::Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 44.0, 38.0), sense);
-    let fill = if on { theme::lerp_color(theme::WHITE, Color32::WHITE, hover_t(&ctx, &resp)) } else { theme::BUTTON_FILL.gamma_multiply(0.6) };
-    ui.painter().rect_filled(rect, 10.0, fill);
-    ui.painter().galley(rect.center() - g.size() * 0.5, g, color);
-    resp
-}
-
-/// Top centre while the showing board is online: state, who's here, and its actions.
+/// Beside the File button while the showing board is online: state, who's here, and its actions.
+/// Under it when the window is too narrow for the bar and some tabs.
 fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
     use crate::app::Link;
-    let Some(on) = app.online_here() else { return };
+    let Some(on) = app.online_here() else {
+        app.online_bar = (0.0, true);
+        return;
+    };
     let tex = backdrop(app, true);
     let time = ctx.input(|i| i.time) as f32;
     let live = on.link == Link::Live;
@@ -1912,7 +1907,10 @@ fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
     let following = app.follow.as_ref().map(|f| f.peer);
     let link = live.then(|| (on.addr.clone(), on.code.clone()));
 
-    egui::Area::new(egui::Id::unique("online-bar")).anchor(Align2::CENTER_TOP, [0.0, 30.0]).show(ctx, |ui| {
+    let beside = app.file_panel_right + 12.0;
+    let fits = beside + app.online_bar.0 + TABS_LEAST < ctx.content_rect().width();
+    let at = if fits { Pos2::new(beside, 30.0) } else { Pos2::new(29.0, 82.0) };
+    let area = egui::Area::new(egui::Id::unique("online-bar")).fixed_pos(at).show(ctx, |ui| {
         ui.set_max_width(1000.0); // areas start from last frame's size; don't wrap
         let bg = ui.painter().add(egui::Shape::Noop);
         let frame = egui::Frame::NONE.inner_margin(egui::Margin { left: 14, right: 6, top: 6, bottom: 6 }).show(ui, |ui| {
@@ -1986,6 +1984,7 @@ fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
         });
         ui.painter().set(bg, glass(ctx, &tex, frame.response.rect, 12.0, theme::FILE_PANEL));
     });
+    app.online_bar = (area.response.rect.width(), fits);
 }
 
 /// An .elmb that was shared was opened: the live board is the current version.
@@ -2202,68 +2201,97 @@ fn draw_join(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{Entry, FileRow};
 
-    /// Real clicks on the files inspector, without a window.
+    /// Real mouse input on the tabs, without a window.
     struct Clicks {
         ctx: egui::Context,
         time: f64,
+        tabs: Vec<TabInfo>,
+        drag: Option<TabDrag>,
+        clicked: Option<usize>,
     }
 
     impl Clicks {
-        fn frame(&mut self, insp: &Inspector, events: Vec<egui::Event>) -> Option<InspectAction> {
-            self.time += 0.1;
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 0.02;
             let raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
                 time: Some(self.time),
                 events,
                 ..Default::default()
             };
-            let mut action = None;
-            let mut out = self.ctx.run_ui(raw, |ui| action = draw_inspector(ui.ctx(), insp));
+            let mut actions = UiActions::default();
+            let mut out = self.ctx.run_ui(raw, |ui| {
+                let names: Vec<String> = self.tabs.iter().map(|t| t.name.clone()).collect();
+                let widths = vec![100.0; names.len()];
+                let shown: Vec<usize> = (0..names.len()).collect();
+                let x = ui.ctx().load_texture("x", egui::ColorImage::example(), Default::default());
+                egui::Area::new(egui::Id::unique("tabs")).fixed_pos(Pos2::new(50.0, 20.0)).show(ui.ctx(), |ui| {
+                    let strip = Strip { tabs: &self.tabs, names: &names, widths: &widths, shown: &shown, x_tex: &x };
+                    tab_strip(ui, strip, &mut self.drag, &mut actions);
+                });
+            });
             out.textures_delta.clear();
-            action
+            self.clicked = self.clicked.or(actions.switch_tab);
+            if let Some((from, to)) = actions.move_tab {
+                let t = self.tabs.remove(from);
+                self.tabs.insert(to, t);
+                (0..).zip(&mut self.tabs).for_each(|(i, t)| t.slot = i);
+            }
         }
 
-        fn click(&mut self, insp: &Inspector, pos: Pos2) -> Option<InspectAction> {
-            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-            let a = self.frame(insp, vec![egui::Event::PointerMoved(pos)]);
-            let b = self.frame(insp, vec![button(true)]);
-            let c = self.frame(insp, vec![button(false)]);
-            a.or(b).or(c)
+        fn button(&mut self, x: f32, pressed: bool) {
+            let pos = Pos2::new(x, 40.0);
+            self.frame(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+
+        fn drag(&mut self, from: f32, to: f32) {
+            self.frame(vec![egui::Event::PointerMoved(Pos2::new(from, 40.0))]);
+            self.button(from, true);
+            for i in 1..=20 {
+                self.frame(vec![egui::Event::PointerMoved(Pos2::new(from + (to - from) * i as f32 / 20.0, 40.0))]);
+            }
+            self.button(to, false);
+            self.frame(vec![]);
+            assert!(self.drag.is_none());
+        }
+
+        fn order(&self) -> String {
+            self.tabs.iter().map(|t| t.name.as_str()).collect()
         }
     }
 
     #[test]
-    fn files_inspector_buttons() {
+    fn tabs_are_dragged_like_in_a_browser() {
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx);
-        let mut ui = Clicks { ctx, time: 0.0 };
-        let row = |key: &str, bytes, on_board| FileRow { entry: Entry::Key(key.into()), name: format!("{key}.mp4"), bytes, on_board };
-        let mut insp = Inspector::default();
-        insp.rows = vec![row("a", 1_500_000_000, false), row("b", 15_000_000, true)];
-        for _ in 0..3 {
-            assert_eq!(ui.frame(&insp, vec![]), None);
-        }
-        // The popup is 588 x 492 or so, in the middle of 1200 x 800.
-        let (right, left) = (600.0 + 270.0 - 6.0 - 6.0 - 14.0, 600.0 - 270.0);
-        let rows: Vec<_> = (0..70).map(|i| 150.0 + i as f32 * 8.0).filter_map(|y| ui.click(&insp, Pos2::new(right, y))).collect();
-        let first = rows.iter().position(|a| *a == InspectAction::Trash(Entry::Key("a".into())));
-        let second = rows.iter().position(|a| *a == InspectAction::Trash(Entry::Key("b".into())));
-        assert!(first.is_some() && second > first, "{rows:?}");
-        let clean = |ui: &mut Clicks, insp: &Inspector| {
-            (0..70).filter_map(|i| ui.click(insp, Pos2::new(left + 30.0, 150.0 + i as f32 * 8.0))).any(|a| a == InspectAction::Clean)
+        let tab = |slot: usize, name: &str| TabInfo {
+            slot,
+            id: slot as u64 + 10,
+            name: name.into(),
+            dirty: false,
+            active: slot == 0,
+            saving: false,
+            path: None,
+            team: true,
         };
-        assert!(clean(&mut ui, &insp));
-        // Clicks inside don't close it, outside they do, and so does Esc.
-        assert_eq!(ui.click(&insp, Pos2::new(600.0, 400.0)), None);
-        assert_eq!(ui.click(&insp, Pos2::new(60.0, 60.0)), Some(InspectAction::Close));
-        let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
-        assert_eq!(ui.frame(&insp, vec![esc]), Some(InspectAction::Close));
-        // Where files can't be removed, only the one on the board has a trash button.
-        insp.blocked = Some("Only the host".into());
-        assert!(!clean(&mut ui, &insp));
-        let rows: Vec<_> = (0..70).filter_map(|i| ui.click(&insp, Pos2::new(right, 150.0 + i as f32 * 8.0))).collect();
-        assert!(rows.contains(&InspectAction::Trash(Entry::Key("b".into()))) && !rows.contains(&InspectAction::Trash(Entry::Key("a".into()))));
+        let tabs = ["a", "b", "c", "d"].iter().enumerate().map(|(i, n)| tab(i, n)).collect();
+        let mut ui = Clicks { ctx, time: 0.0, tabs, drag: None, clicked: None };
+        for _ in 0..3 {
+            ui.frame(vec![]);
+        }
+        // Tabs are 100 wide with 10 between them, from x = 50 on.
+        ui.drag(80.0, 190.0);
+        assert_eq!(ui.order(), "bacd");
+        ui.drag(80.0, 900.0); // past the end
+        assert_eq!(ui.order(), "acdb");
+        ui.drag(410.0, 180.0);
+        assert_eq!(ui.order(), "abcd");
+        ui.drag(80.0, 100.0); // not far enough
+        assert_eq!((ui.order(), ui.clicked), ("abcd".to_string(), None));
+        // A click still switches.
+        ui.button(190.0, true);
+        ui.button(190.0, false);
+        assert_eq!(ui.clicked, Some(1));
     }
 }

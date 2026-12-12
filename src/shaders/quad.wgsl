@@ -25,6 +25,7 @@ fn vs(
     @builtin(vertex_index) vi: u32,
     @location(0) rect: vec4<f32>,
     @location(1) color: vec4<f32>,
+    @location(2) uv: vec4<f32>,
 ) -> VOut {
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
@@ -34,7 +35,7 @@ fn vs(
     let px = rect.xy + c * rect.zw;
     var out: VOut;
     out.pos = vec4<f32>(px.x / g.viewport.x * 2.0 - 1.0, 1.0 - px.y / g.viewport.y * 2.0, 0.0, 1.0);
-    out.uv = c;
+    out.uv = mix(uv.xy, uv.zw, c);
     out.color = color;
     return out;
 }

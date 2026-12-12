@@ -25,6 +25,9 @@ pub struct Item {
     pub color: [f32; 3],
     /// Text content for notes (media == NOTE_MEDIA). Shared, so undo snapshots are cheap.
     pub note: Option<Arc<crate::notes::Note>>,
+    /// A cropped photo: the part of the picture that shows, as left, top, right, bottom in
+    /// 0..1 of it. `pos` and `size` are those of that part. None = all of it.
+    pub crop: Option<[f64; 4]>,
 }
 
 impl Item {
@@ -37,6 +40,44 @@ impl Item {
     pub fn max(&self) -> DVec2 {
         self.pos + self.size
     }
+
+    /// Where all of the picture would be: top left corner and size.
+    pub fn whole(&self) -> (DVec2, DVec2) {
+        let [u0, v0, u1, v1] = self.crop.unwrap_or(WHOLE);
+        let size = self.size / DVec2::new(u1 - u0, v1 - v0);
+        (self.pos - DVec2::new(u0, v0) * size, size)
+    }
+
+    /// Crop it: move the sides that `side` names (-1 = left / top, 1 = right / bottom, 0 = not
+    /// that way) to `p`. The picture stays where it is, and shows at most all of itself.
+    pub fn crop_to(&mut self, side: (i8, i8), p: DVec2) {
+        let (origin, full) = self.whole();
+        let least = (full * 0.02).min(self.size);
+        let (mut min, mut max) = (self.pos, self.max());
+        match side.0 {
+            -1 => min.x = p.x.min(max.x - least.x).max(origin.x),
+            1 => max.x = p.x.max(min.x + least.x).min(origin.x + full.x),
+            _ => {}
+        }
+        match side.1 {
+            -1 => min.y = p.y.min(max.y - least.y).max(origin.y),
+            1 => max.y = p.y.max(min.y + least.y).min(origin.y + full.y),
+            _ => {}
+        }
+        let (a, b) = ((min - origin) / full, (max - origin) / full);
+        (self.pos, self.size) = (min, max - min);
+        self.crop = good_crop([a.x, a.y, b.x, b.y]);
+    }
+}
+
+const WHOLE: [f64; 4] = [0.0, 0.0, 1.0, 1.0];
+
+/// A crop from a file or another app, if it makes sense. None for (nearly) the whole picture.
+pub fn good_crop(c: [f64; 4]) -> Option<[f64; 4]> {
+    let c = c.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { -1.0 });
+    let real = c.iter().all(|v| *v >= 0.0) && c[2] - c[0] > 1e-4 && c[3] - c[1] > 1e-4;
+    let whole = c.iter().zip(WHOLE).all(|(a, b)| (a - b).abs() < 1e-6);
+    (real && !whole).then_some(c)
 }
 
 /// Every app makes new item ids in its own range (`tag << 40`, `tag` = a random number kept in
@@ -168,7 +209,7 @@ impl Board {
     }
 
     pub fn new_item(&mut self, media: MediaId, pos: DVec2, size: DVec2) -> ItemId {
-        self.push_item(Item { id: 0, media, pos, size, color: [1.0; 3], note: None })
+        self.push_item(Item { id: 0, media, pos, size, color: [1.0; 3], note: None, crop: None })
     }
 
     /// Append an item on top (assigns a fresh id). O(1): the index is updated in place.
@@ -285,6 +326,10 @@ impl Board {
     }
 
     pub fn bring_to_front(&mut self, ids: &HashSet<ItemId>) {
+        let first = self.items.iter().position(|it| ids.contains(&it.id)).unwrap_or(self.items.len());
+        if self.items[first..].iter().all(|it| ids.contains(&it.id)) {
+            return; // they are already
+        }
         let (sel, mut rest): (Vec<Item>, Vec<Item>) = self.items.drain(..).partition(|it| ids.contains(&it.id));
         rest.extend(sel);
         self.items = rest;
@@ -350,6 +395,44 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crop_keeps_the_picture_in_place() {
+        let mut b = Board::new();
+        let id = b.new_item(1, DVec2::new(100.0, 200.0), DVec2::new(400.0, 300.0));
+        let mut it = b.get(id).unwrap().clone();
+        let whole = it.whole();
+        it.crop_to((-1, 0), DVec2::new(200.0, 0.0)); // left side
+        assert_eq!((it.pos, it.size), (DVec2::new(200.0, 200.0), DVec2::new(300.0, 300.0)));
+        assert_eq!(it.crop, Some([0.25, 0.0, 1.0, 1.0]));
+        it.crop_to((1, 1), DVec2::new(400.0, 350.0)); // bottom right corner
+        assert_eq!(it.crop, Some([0.25, 0.0, 0.75, 0.5]));
+        assert_eq!(it.whole(), whole);
+        // Moved and scaled: the same part shows.
+        (it.pos, it.size) = (it.pos * 2.0, it.size * 2.0);
+        assert_eq!(it.whole(), (whole.0 * 2.0, whole.1 * 2.0));
+        // Past the other side: a sliver stays. Outwards: only as far as the picture goes.
+        it.crop_to((1, 0), DVec2::new(-9999.0, 0.0));
+        assert!((it.size.x - 16.0).abs() < 1e-9, "{:?}", it.size);
+        it.crop_to((1, 1), DVec2::splat(9999.0));
+        it.crop_to((-1, -1), DVec2::splat(-9999.0));
+        assert_eq!(it.crop, None);
+        assert!((it.pos - whole.0 * 2.0).length() < 1e-9 && (it.size - whole.1 * 2.0).length() < 1e-9);
+        assert_eq!(good_crop([0.5, 0.0, 0.5, 1.0]), None);
+        assert_eq!(good_crop([f64::NAN, 0.0, 0.5, 1.0]), None);
+    }
+
+    #[test]
+    fn front_keeps_their_order() {
+        let mut b = Board::new();
+        let ids: Vec<ItemId> = (0..4).map(|_| b.new_item(1, DVec2::ZERO, DVec2::ONE)).collect();
+        let order = |b: &Board| b.items().iter().map(|it| it.id).collect::<Vec<_>>();
+        b.bring_to_front(&HashSet::from([ids[2], ids[0]]));
+        assert_eq!(order(&b), [ids[1], ids[3], ids[0], ids[2]]);
+        let edits = b.edits;
+        b.bring_to_front(&HashSet::from([ids[2]]));
+        assert_eq!(b.edits, edits, "nothing to do");
+    }
 
     #[test]
     fn undo_skips_files_that_are_gone() {

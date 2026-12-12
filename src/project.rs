@@ -91,6 +91,9 @@ pub struct ItemRec {
     pub color: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<NoteRec>,
+    /// The part of a photo that shows (see `board::Item::crop`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<[f64; 4]>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -125,12 +128,16 @@ pub struct SaveItem {
     pub h: f64,
     pub color: Option<[f32; 3]>,
     pub note: Option<NoteRec>,
+    pub crop: Option<[f64; 4]>,
 }
 
 pub struct SaveJob {
     pub path: PathBuf,
     /// Write a fresh compact file instead of appending.
     pub compact: bool,
+    /// Media in the file that nothing on the board shows any more. Not empty = write the file
+    /// anew without them; they're put aside first, so undo can still bring them back.
+    pub drop: Vec<SaveMedia>,
     pub camera: CameraRec,
     pub media: Vec<SaveMedia>,
     pub items: Vec<SaveItem>,
@@ -143,6 +150,8 @@ pub struct SaveOutcome {
     /// Where each media now lives in the saved file.
     pub located: Vec<(MediaId, [u8; 32], u64, u64)>,
     pub bytes_written: u64,
+    /// Where the ones in `SaveJob::drop` are now.
+    pub aside: Vec<(MediaId, PathBuf)>,
 }
 
 fn hex(h: &[u8; 32]) -> String {
@@ -187,7 +196,48 @@ fn copy_origin(origin: &Origin, out: &mut impl Write) -> Result<u64, String> {
     }
 }
 
-pub fn save(job: SaveJob) -> Result<SaveOutcome, String> {
+pub fn save(mut job: SaveJob) -> Result<SaveOutcome, String> {
+    let drop = std::mem::take(&mut job.drop);
+    if !drop.is_empty() && !job.compact {
+        // Without the files of deleted items. If that doesn't work out (disk full ...), it's
+        // saved the usual way.
+        job.compact = true;
+        match put_aside(&drop).and_then(|aside| Ok(SaveOutcome { aside, ..write_or_clear(&job)? })) {
+            Ok(out) => return Ok(out),
+            Err(e) => log::warn!("{}: couldn't drop deleted files: {e}", job.path.display()),
+        }
+        job.compact = false;
+    }
+    write_or_clear(&job)
+}
+
+/// Deleted media whose only copy is in the board file: into the cache (by hash).
+fn put_aside(drop: &[SaveMedia]) -> Result<Vec<(MediaId, PathBuf)>, String> {
+    let mut out = Vec::new();
+    for m in drop {
+        let Origin::Elmb { path, offset, len } = &m.origin else { continue };
+        let hash = m.hash.as_ref().ok_or("no hash")?;
+        // (Clips are there already: they play from it.)
+        let dir = if m.kind == MediaKind::Video { "media" } else { ASIDE };
+        out.push((m.id, crate::video::extract_range(path, *offset, *len, &hex(hash), &m.ext, dir)?));
+    }
+    Ok(out)
+}
+
+/// Cache folder for pictures that were deleted from a board file while it's open.
+const ASIDE: &str = "deleted";
+
+/// At the start: what earlier sessions put aside isn't needed any more.
+pub fn clear_aside() {
+    let old = |p: &Path| p.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 2 * 24 * 3600));
+    for f in std::fs::read_dir(crate::ffmpeg::cache_dir().join(ASIDE)).into_iter().flatten().flatten() {
+        if old(&f.path()) {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+}
+
+fn write_or_clear(job: &SaveJob) -> Result<SaveOutcome, String> {
     let tmp = tmp_path(&job.path);
     let r = write_board(job);
     if r.is_err() {
@@ -200,7 +250,7 @@ fn tmp_path(path: &Path) -> PathBuf {
     path.with_extension("elmb.tmp")
 }
 
-fn write_board(job: SaveJob) -> Result<SaveOutcome, String> {
+fn write_board(job: &SaveJob) -> Result<SaveOutcome, String> {
     // 1. Hash everything that doesn't have a hash yet.
     let mut hashes: HashMap<MediaId, [u8; 32]> = HashMap::new();
     for m in &job.media {
@@ -280,6 +330,7 @@ fn write_board(job: SaveJob) -> Result<SaveOutcome, String> {
             h: it.h,
             color: it.color,
             note: it.note.clone(),
+            crop: it.crop,
         })
         .collect();
     let board = BoardFile {
@@ -309,7 +360,7 @@ fn write_board(job: SaveJob) -> Result<SaveOutcome, String> {
         std::fs::rename(&tmp, &job.path).map_err(|e| e.to_string())?;
     }
 
-    Ok(SaveOutcome { path: job.path, revision: job.revision, located, bytes_written: pos - start_pos })
+    Ok(SaveOutcome { path: job.path.clone(), revision: job.revision, located, bytes_written: pos - start_pos, aside: Vec::new() })
 }
 
 // ---------------------------------------------------------------------------
@@ -397,9 +448,9 @@ mod tests {
         let items = media
             .iter()
             .enumerate()
-            .map(|(i, m)| SaveItem { id: i as u64 + 1, media: Some(m.id), x: i as f64, y: 0.0, w: 10.0, h: 10.0, color: None, note: None })
+            .map(|(i, m)| SaveItem { id: i as u64 + 1, media: Some(m.id), x: i as f64, y: 0.0, w: 10.0, h: 10.0, color: None, note: None, crop: (i == 1).then_some([0.25, 0.0, 1.0, 0.5]) })
             .collect();
-        SaveJob { path: path.to_path_buf(), compact, camera: CameraRec { x: 1.0, y: 2.0, zoom: 0.5 }, media, items, revision: 1 }
+        SaveJob { path: path.to_path_buf(), compact, drop: Vec::new(), camera: CameraRec { x: 1.0, y: 2.0, zoom: 0.5 }, media, items, revision: 1 }
     }
 
     fn mem(id: MediaId, bytes: &[u8]) -> SaveMedia {
@@ -416,7 +467,7 @@ mod tests {
         }
     }
 
-    /// Quick clean: the file is written anew over itself, reading from itself.
+    /// Files of deleted items: the file is written anew over itself, reading from itself.
     #[test]
     fn cleaning_a_file_in_place() {
         let dir = std::env::temp_dir().join(format!("elmb-clean-{}", std::process::id()));
@@ -452,6 +503,7 @@ mod tests {
         let b = load(&path).unwrap();
         assert_eq!(b.media.len(), 2);
         assert_eq!(b.items.len(), 3);
+        assert_eq!((b.items[0].crop, b.items[1].crop), (None, Some([0.25, 0.0, 1.0, 0.5])));
         assert_eq!(out.located[0].2, out.located[2].2, "duplicate shares storage");
         let size1 = std::fs::metadata(&path).unwrap().len();
 

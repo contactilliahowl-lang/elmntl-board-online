@@ -8,7 +8,7 @@ use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
 use crate::app::App;
-use crate::board::ItemId;
+use crate::board::{Item, ItemId};
 
 /// Handle size in logical pixels (multiplied by the display scale factor).
 pub const HANDLE_SIZE: f64 = 10.0;
@@ -17,8 +17,20 @@ pub enum Drag {
     None,
     Pan { last: DVec2 },
     Move { last_world: DVec2, started: bool, press_screen: DVec2 },
-    Scale { anchor: DVec2, corner: DVec2, start: Vec<(ItemId, DVec2, DVec2)> },
+    Scale { anchor: DVec2, corner: DVec2, start: Vec<(ItemId, DVec2, DVec2)>, crop: Option<CropDrag> },
     Marquee { start: DVec2, current: DVec2, base: HashSet<ItemId> },
+}
+
+/// A side or corner of a photo is being dragged: with Ctrl that crops it.
+pub struct CropDrag {
+    /// The photo as it was.
+    start: Item,
+    /// Which sides move (see `Item::crop_to`).
+    pub side: (i8, i8),
+    /// From the side's line to where it was grabbed.
+    off: DVec2,
+    /// It's being cropped right now (a corner without Ctrl scales).
+    on: bool,
 }
 
 /// Two left presses this close in time and space count as a double-click
@@ -66,6 +78,41 @@ impl App {
         corners.iter().position(|c| (screen - *c).abs().max_element() <= r)
     }
 
+    /// The selected photo, if it's only one (clips and notes can't be cropped).
+    fn selected_photo(&self) -> Option<&Item> {
+        let id = *self.selection.iter().next().filter(|_| self.selection.len() == 1)?;
+        let it = self.board.items().iter().find(|it| it.id == id)?;
+        let m = self.media.get(it.media)?;
+        (m.kind == crate::media::MediaKind::Image && m.texture.is_some()).then_some(it)
+    }
+
+    /// With Ctrl: which side or corner of the selected photo is at a screen point.
+    pub fn crop_side_at(&self, screen: DVec2) -> Option<(i8, i8)> {
+        if !self.cmd() {
+            return None;
+        }
+        let it = self.selected_photo()?;
+        let (a, b) = (self.camera.world_to_screen(it.pos), self.camera.world_to_screen(it.max()));
+        let r = HANDLE_SIZE * self.window.scale_factor() * 0.75;
+        if screen.cmplt(a - r).any() || screen.cmpgt(b + r).any() {
+            return None;
+        }
+        // (On a tiny photo both sides may be near: the nearer one.)
+        let near = |p: f64, lo: f64, hi: f64| match ((p - lo).abs(), (p - hi).abs()) {
+            (l, h) if l.min(h) > r => 0,
+            (l, h) => if l < h { -1 } else { 1 },
+        };
+        Some((near(screen.x, a.x, b.x), near(screen.y, a.y, b.y))).filter(|s| *s != (0, 0))
+    }
+
+    /// The photo that's being cropped right now.
+    pub fn cropping(&self) -> Option<ItemId> {
+        match &self.tool.drag {
+            Drag::Scale { crop: Some(c), .. } if c.on => Some(c.start.id),
+            _ => None,
+        }
+    }
+
     pub fn on_mouse_button(&mut self, button: MouseButton, state: ElementState) {
         self.window.request_redraw();
         if state == ElementState::Pressed {
@@ -107,6 +154,21 @@ impl App {
             return;
         }
 
+        // With Ctrl the sides and corners of a photo crop it.
+        let side = self.crop_side_at(self.cursor);
+        if side.is_some() && self.online.as_ref().is_some_and(|on| !on.can_crop()) {
+            self.set_status("The board server needs the newest version for cropping");
+            return;
+        }
+        if let Some(side @ (0, _) | side @ (_, 0)) = side
+            && let Some(start) = self.selected_photo().cloned()
+        {
+            self.board.checkpoint();
+            let crop = Some(self.crop_drag(&start, side, true));
+            self.tool.drag = Drag::Scale { anchor: start.pos, corner: start.max(), start: Vec::new(), crop };
+            return;
+        }
+
         // Scale handles take priority over items.
         if let Some(i) = self.handle_at(self.cursor)
             && let Some((min, max)) = self.board.bounds(Some(&self.selection)) {
@@ -119,7 +181,12 @@ impl App {
                     .filter(|it| self.selection.contains(&it.id))
                     .map(|it| (it.id, it.pos, it.size))
                     .collect();
-                self.tool.drag = Drag::Scale { anchor: corners[(i + 2) % 4], corner: corners[i], start };
+                // (Ctrl can also be pressed, or let go, while dragging the corner of a photo.)
+                let can = self.online.as_ref().is_none_or(|on| on.can_crop());
+                let photo = self.selected_photo().filter(|_| can).cloned();
+                let side = (if matches!(i, 0 | 3) { -1 } else { 1 }, if i < 2 { -1 } else { 1 });
+                let crop = photo.map(|it| self.crop_drag(&it, side, self.cmd()));
+                self.tool.drag = Drag::Scale { anchor: corners[(i + 2) % 4], corner: corners[i], start, crop };
                 return;
             }
 
@@ -168,10 +235,17 @@ impl App {
         }
     }
 
+    fn crop_drag(&self, it: &Item, side: (i8, i8), on: bool) -> CropDrag {
+        let at = |s: i8, lo: f64, hi: f64| if s < 0 { lo } else { hi };
+        let line = DVec2::new(at(side.0, it.pos.x, it.max().x), at(side.1, it.pos.y, it.max().y));
+        CropDrag { start: it.clone(), side, off: self.camera.screen_to_world(self.cursor) - line, on }
+    }
+
     pub fn on_cursor_moved(&mut self, p: DVec2) {
         self.cursor = p;
         self.cursor_in_window = true;
         self.window.request_redraw();
+        let cmd = self.cmd();
 
         match &mut self.tool.drag {
             Drag::None => {}
@@ -189,6 +263,7 @@ impl App {
                     *started = true;
                     self.tool.click_item = None;
                     self.board.checkpoint();
+                    self.board.bring_to_front(&self.selection); // what's moved is on top
                 }
                 let w = self.camera.screen_to_world(p);
                 let d = w - *last_world;
@@ -199,8 +274,23 @@ impl App {
                     }
                 }
             }
-            Drag::Scale { anchor, corner, start } => {
+            Drag::Scale { anchor, corner, start, crop } => {
                 let w = self.camera.screen_to_world(p);
+                if let Some(c) = crop {
+                    let was = std::mem::replace(&mut c.on, cmd || start.is_empty());
+                    if (was || c.on)
+                        && let Some(it) = self.board.get_mut(c.start.id)
+                    {
+                        let mut new = c.start.clone();
+                        if c.on {
+                            new.crop_to(c.side, w - c.off);
+                        }
+                        (it.pos, it.size, it.crop) = (new.pos, new.size, new.crop);
+                    }
+                    if c.on {
+                        return;
+                    }
+                }
                 let diag = *corner - *anchor;
                 let s = ((w - *anchor).dot(diag) / diag.length_squared().max(1e-9)).max(0.01);
                 for (id, pos, size) in start.iter() {
@@ -348,7 +438,7 @@ impl App {
         self.window.request_redraw();
     }
 
-    fn delete_selection(&mut self) {
+    pub fn delete_selection(&mut self) {
         if self.selection.is_empty() {
             return;
         }

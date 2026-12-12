@@ -174,7 +174,7 @@ fn prepare(id: MediaId, source: VideoSource) -> JobResult {
     };
     let play_path = match source {
         VideoSource::File(p) => p,
-        VideoSource::Range { path, offset, len, hash_hex, ext } => match extract_range(&path, offset, len, &hash_hex, &ext) {
+        VideoSource::Range { path, offset, len, hash_hex, ext } => match extract_range(&path, offset, len, &hash_hex, &ext, "media") {
             Ok(p) => p,
             Err(e) => return fail(e),
         },
@@ -191,9 +191,10 @@ fn prepare(id: MediaId, source: VideoSource) -> JobResult {
     }
 }
 
-fn extract_range(path: &Path, offset: u64, len: u64, hash_hex: &str, ext: &str) -> Result<PathBuf, String> {
+/// Copy a file out of a board file into the cache (`dir` in it).
+pub fn extract_range(path: &Path, offset: u64, len: u64, hash_hex: &str, ext: &str, dir: &str) -> Result<PathBuf, String> {
     use std::io::{Seek, SeekFrom};
-    let dir = ffmpeg::cache_dir().join("media");
+    let dir = ffmpeg::cache_dir().join(dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = dir.join(format!("{hash_hex}.{ext}"));
     if out.metadata().is_ok_and(|m| m.len() == len) {

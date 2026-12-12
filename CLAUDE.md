@@ -41,20 +41,31 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
   it out). Delete asks first, then renames the folder to `.deleted-<random>` (all or nothing:
   a file in use = nothing happens and the window says why) and removes it on a thread;
   leftovers go at the next start. `ELMNTL_TEST_SERVER=archive|delete|clean|clean-now` shows them in test copies.
-- Files of deleted items: the server keeps them 7 days (`BoardStore::tidy`, `KEEP_UNUSED`),
-  then deletes them while nobody has the board open. They aren't in `Welcome`; if an undo
-  needs one, `Room::introduce` tells people who don't know it yet (an item whose file is
-  unknown would be dropped). The app downloads only what items use (`want_used`).
-- **Files inspector** (File menu, `app/inspect.rs`, `ui::draw_inspector`; Illia's mockup): every
-  file of the board with its size and a trash button, biggest first, and "Quick clean". Trash on
-  a file that's on the board only takes its items off (undo works); on a "deleted" one, or Quick
-  clean, it's gone for good. Live boards: `ListFiles` / `CleanFiles` -> `Files` / `Cleaned`, and
-  `FilesGone` to everyone (who still has the file offers it again on undo; otherwise
-  `Board::forget_media` takes it out of undo). Only the host's PC may clean. These messages go
-  only to those who said they know them (`FEATS` in `Hello`/`Welcome`: an unknown message ends
-  the connection); older apps are disconnected after a clean and come back with a fresh list.
-  New messages: add a FEAT bit, don't bump `VERSION`. Board files: Quick clean = compact save
-  over the same file. `ELMNTL_TEST_FILES=open;trash:<name>;clean;undo;close` in test copies.
+- **Files go with their items** (Illia: no files inspector; it was removed after 0.6.8). Live
+  boards: the file of a deleted item leaves the server `KEEP_DELETED` (10 min) after it
+  (`Room::apply`, `clean_deleted`; `ELMNTL_DELETED_AFTER=<s>` in test copies), so undo works.
+  Files left over anyway (server restarted in between, boards from before this) go after 7 days
+  (`BoardStore::tidy`, `KEEP_UNUSED`) while nobody has the board open, or with Quick clean.
+  `FilesGone` tells everyone (who still has the file offers it again on undo; otherwise
+  `Board::forget_media` takes it out of undo). Unused files aren't in `Welcome`; if an undo needs
+  one, `Room::introduce` tells people who don't know it yet. The app downloads only what items
+  use (`want_used`). `.elmb`: a save writes the file anew without deleted files once they are
+  > 1 MB and > 10 % of it (`deleted_in_file`, `SaveJob::drop`); they're put aside in the cache
+  first (`project::put_aside`), so undo still works.
+- `ListFiles` / `CleanFiles` / `Files` / `Cleaned` are only for 0.6.5-0.6.8 apps. New messages or
+  fields: add a FEAT bit (`FEATS` in `Hello`/`Welcome`), don't bump `VERSION`: an unknown message
+  ends the connection.
+- **Crop photos** (Ctrl+drag a side or corner, like Figma; images and GIFs, not clips):
+  `Item::crop` = the part that shows (0..1 of the picture), `pos`/`size` are that part's, so
+  everything else stays simple. `crop_to` is the math, `tools::CropDrag` the drag (Ctrl can be
+  pressed or let go during a corner drag), the cut-off part shows at 25 % meanwhile
+  (`build_instances`). Ctrl+C copies the cropped part. Needs `FEAT_CROP` on the server; apps
+  without it show the part squeezed, and the server keeps the crop when they move the photo.
+- What's moved comes to the front (`Drag::Move` -> `bring_to_front`).
+- **Tabs can be dragged** (`ui::tab_strip`, `TabDrag`, `App::move_tab`); the order is in
+  session.json. The online bar is beside the File button and the tabs get the room it leaves
+  (`App::online_bar`); in a narrow window it goes under the File button.
+- `ELMNTL_TEST_DO=sel:7;ctrl:1;press:0,0.5;move:0.5,0.5;up;delete;undo;save` in test copies.
 - `src/online/`: `proto.rs` (protocol 3), `store.rs` (a folder per board: `board.json`,
   media, `.parts` = unfinished files, hourly `backups`), `server.rs` (one core thread),
   `client.rs` (`Conn`), `net.rs` (office search over UDP, public address + reachability
@@ -81,7 +92,8 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
   click on the board, anything that moves our view (pan, wheel, F, 0: the camera isn't where we
   left it, `Follow::at`), a tab switch, a note editor, or when they leave / the connection
   drops. While following, we send THEIR view on as ours, so two people following each other (or
-  a chain) stay put instead of zooming out forever. Views go out every 33 ms. `Cursor`/`PeerCursor` carry `view` = [centre x, y, width,
+  a chain) stay put instead of zooming out forever, and nobody sees our cursor (it would
+  travel along with their view). Views go out every 33 ms. `Cursor`/`PeerCursor` carry `view` = [centre x, y, width,
   height] in board units, optional, so older apps and servers still work (then only their
   cursor is known: jump there once at our own zoom, no following). Sent again when somebody joins.
 - **Illia's boards folder is `D:\ELMNTL BOARD SERVER`** (hard drive; since 2026-12-12, he
@@ -380,7 +392,7 @@ serde_json. **ffmpeg is used as an external executable, not linked.**
 Scroll = zoom to cursor (eased: `tools::Motion` glides to the target zoom, log-space,
 ~70 ms; trackpad pinch / Ctrl+scroll stay direct) · a thrown pan (middle/right/Space drag
 released while moving) glides on and slows down (`Motion::glide`, any click stops it) · middle/right drag or Space+drag = pan · click/shift/box select ·
-corner handles = scale · Ctrl+V = paste image/files/text (text → note; a single link →
+corner handles = scale · Ctrl+drag a side or corner of a photo = crop · Ctrl+V = paste image/files/text (text → note; a single link →
 download it) · Ctrl+C = copy the selected image (top one if several) at full original
 size with transparency (`copy_selection`: original bytes -> `media::decode_full` on a
 thread -> arboard, which writes PNG + DIBv5 on Windows; a note copies its text; clips

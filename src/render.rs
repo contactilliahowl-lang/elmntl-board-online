@@ -20,6 +20,8 @@ pub struct Instance {
     pub rect: [f32; 4],
     /// Multiplied with the texture (linear RGBA).
     pub color: [f32; 4],
+    /// The part of the texture: left, top, right, bottom (0..1).
+    pub uv: [f32; 4],
 }
 
 pub struct GpuTexture {
@@ -141,7 +143,7 @@ impl Renderer {
             cache: None,
         });
 
-        let instance_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
+        let instance_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
         let quad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("quad"),
             layout: Some(&quad_layout),

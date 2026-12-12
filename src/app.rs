@@ -24,13 +24,9 @@ use crate::ui;
 use crate::video::{self, DecodeSession, JobResult, Tier, VideoJobs, VideoSource};
 
 mod follow;
-mod inspect;
 mod studio;
 mod sync;
 pub use follow::Follow;
-pub use inspect::{Entry, InspectAction, Inspector};
-#[cfg(test)]
-pub use inspect::FileRow;
 pub use studio::{JoinDialog, LivePrompt, Studio};
 pub use sync::Link;
 
@@ -140,10 +136,15 @@ impl Doc {
     }
 }
 
+/// Less than this of deleted files stays in a board file.
+const DROP_FROM: u64 = 1_000_000;
+
 /// What the tab bar shows for one tab.
 pub struct TabInfo {
     /// Index in `App::tabs`.
     pub slot: usize,
+    /// Stays the same wherever the tab is (`MediaStore::owner`).
+    pub id: u64,
     pub name: String,
     pub dirty: bool,
     pub active: bool,
@@ -249,6 +250,10 @@ pub struct App {
     pub file_panel_right: f32,
     pub tabs_panel_width: f32,
     pub tabs_rect: egui::Rect,
+    /// The tab that's being dragged.
+    pub tab_drag: Option<ui::TabDrag>,
+    /// Width of the live bar, and whether it's beside the File button (or under it: no room).
+    pub online_bar: (f32, bool),
     /// Recently opened/saved boards, newest first ("Recent" menu).
     pub recent: Vec<PathBuf>,
     /// Open "Save / Don't Save / Cancel" dialog: what to do after, and its answer.
@@ -320,8 +325,6 @@ pub struct App {
     pub save_prompt: Option<String>,
     /// Whose view we're following.
     pub follow: Option<Follow>,
-    /// The files inspector popup.
-    pub inspector: Option<Inspector>,
     pub profile: crate::online::Profile,
     /// App updates from GitHub Releases.
     pub updater: crate::update::Updater,
@@ -436,6 +439,8 @@ impl App {
             file_panel_right: 120.0,
             tabs_panel_width: 0.0,
             tabs_rect: egui::Rect::NOTHING,
+            tab_drag: None,
+            online_bar: (0.0, true),
             session_sig: String::new(),
             recent: crate::recent::load(),
             unsaved_dialog: None,
@@ -485,7 +490,6 @@ impl App {
             join: None,
             save_prompt: None,
             follow: None,
-            inspector: None,
             profile,
             updater: crate::update::Updater::new(),
             splash: crate::splash::Splash::at_launch(),
@@ -514,7 +518,6 @@ impl App {
             || self.join.is_some()
             || self.save_prompt.is_some()
             || self.live_prompt.is_some()
-            || self.inspector.is_some()
             || self.updater.popup
     }
 
@@ -736,7 +739,6 @@ impl App {
             self.animating = true; // keep polling the helper / cuts and moving the progress
         }
         self.pump_online();
-        self.look_at_files();
         if let Some(msg) = self.updater.poll() {
             self.set_status(msg);
             if matches!(self.updater.state, crate::update::State::Installed) {
@@ -989,8 +991,8 @@ impl App {
         if a.update {
             self.updater.start_install();
         }
-        if let Some(i) = a.inspect {
-            self.inspect(i);
+        if let Some((from, to)) = a.move_tab {
+            self.move_tab(from, to);
         }
         if let Some(id) = a.go_to_peer {
             self.follow_peer(id);
@@ -1293,13 +1295,23 @@ impl App {
                 }
                 color[3] *= a;
             }
-            let p = self.camera.world_to_screen(it.pos);
-            let s = it.size * self.camera.zoom;
+            let rect = |pos: DVec2, size: DVec2| {
+                let (p, s) = (self.camera.world_to_screen(pos), size * self.camera.zoom);
+                [p.x as f32, p.y as f32, s.x as f32, s.y as f32]
+            };
             let i = instances.len() as u32;
-            instances.push(Instance { rect: [p.x as f32, p.y as f32, s.x as f32, s.y as f32], color });
+            // While it's being cropped, what's cut off shows faintly.
+            let cropping = key == BatchKey::Media(it.media) && self.cropping() == Some(it.id);
+            if cropping {
+                let (pos, size) = it.whole();
+                instances.push(Instance { rect: rect(pos, size), color: [1.0, 1.0, 1.0, 0.25], uv: [0.0, 0.0, 1.0, 1.0] });
+            }
+            let uv = it.crop.filter(|_| key != BatchKey::White).unwrap_or([0.0, 0.0, 1.0, 1.0]).map(|v| v as f32);
+            instances.push(Instance { rect: rect(it.pos, it.size), color, uv });
+            let end = instances.len() as u32;
             match batches.last_mut() {
-                Some((k, r)) if *k == key => r.end = i + 1,
-                _ => batches.push((key, i..i + 1)),
+                Some((k, r)) if *k == key => r.end = end,
+                _ => batches.push((key, i..end)),
             }
         }
         (instances, batches)
@@ -1418,6 +1430,7 @@ impl App {
                     size,
                     color: [1.0; 3],
                     note: Some(Arc::new(note)),
+                    crop: None,
                 });
                 self.selection.clear();
                 self.selection.insert(id);
@@ -1440,6 +1453,7 @@ impl App {
             size,
             color: [1.0; 3],
             note: Some(Arc::new(note)),
+            crop: None,
         });
         self.selection.clear();
         self.selection.insert(id);
@@ -1769,6 +1783,8 @@ struct GridBatch {
 
 /// Shrink an item to `aspect` (h / w) inside the box it has, keeping its centre.
 fn fit_aspect(it: &mut Item, aspect: f64) {
+    // (Of a cropped photo: the shape of the part that shows.)
+    let aspect = aspect * it.crop.map_or(1.0, |[u0, v0, u1, v1]| (v1 - v0) / (u1 - u0));
     let current = it.size.y / it.size.x.max(1e-9);
     if (current - aspect).abs() > aspect * 0.01 {
         let c = it.pos + it.size * 0.5;
@@ -2015,6 +2031,7 @@ impl App {
         let name = m.name.clone();
         let status = format!("Copying {name}…");
         let origin = m.origin.clone();
+        let crop = it.crop;
         let (tx, rx) = crossbeam_channel::bounded(1);
         let _ = std::thread::Builder::new().name("copy".into()).spawn(move || {
             let r = (|| -> Result<(u32, u32), String> {
@@ -2024,7 +2041,13 @@ impl App {
                     Origin::Elmb { path, offset, len } => media::read_range(&path, offset, len)?,
                     Origin::Pending => return Err("it's still loading".into()),
                 };
-                let img = media::decode_full(&bytes)?;
+                let mut img = media::decode_full(&bytes)?;
+                if let Some([u0, v0, u1, v1]) = crop {
+                    let (w, h) = (img.width() as f64, img.height() as f64);
+                    let (x, y) = ((u0 * w).round() as u32, (v0 * h).round() as u32);
+                    let (x1, y1) = ((u1 * w).round() as u32, (v1 * h).round() as u32);
+                    img = image::imageops::crop_imm(&img, x, y, (x1 - x).max(1), (y1 - y).max(1)).to_image();
+                }
                 let (w, h) = img.dimensions();
                 let data = arboard::ImageData { width: w as usize, height: h as usize, bytes: img.into_raw().into() };
                 arboard::Clipboard::new().and_then(|mut cb| cb.set_image(data)).map_err(|e| e.to_string())?;
@@ -2322,6 +2345,7 @@ impl App {
                     size,
                     color: [1.0; 3],
                     note: Some(Arc::new(note)),
+                    crop: None,
                 });
                 continue;
             }
@@ -2339,6 +2363,7 @@ impl App {
                 size: DVec2::new(it.w, it.h),
                 color,
                 note: None,
+                crop: it.crop.and_then(crate::board::good_crop),
             });
         }
         self.camera.center = DVec2::new(file.camera.x, file.camera.y);
@@ -2368,18 +2393,9 @@ impl App {
             if matches!(m.origin, Origin::Pending) {
                 return Err("a pasted image is still being processed — try again in a second".into());
             }
-            media.push(SaveMedia {
-                id,
-                hash: m.hash,
-                kind: m.kind,
-                name: m.name.clone(),
-                ext: m.ext.clone(),
-                origin: m.origin.clone(),
-                paused: m.video.as_ref().is_some_and(|v| v.paused),
-                time: m.video.as_ref().map_or(0.0, |v| v.media_time(Instant::now())),
-                speed: m.video.as_ref().map_or(1.0, |v| v.speed),
-            });
+            media.push(save_media(id, m));
         }
+        let drop = if compact { Vec::new() } else { self.deleted_in_file(&path, &seen) };
         let items = self
             .board
             .items()
@@ -2396,17 +2412,45 @@ impl App {
                     h: it.size.y,
                     color: solid.then_some(it.color),
                     note,
+                    crop: it.crop,
                 }
             })
             .collect();
         Ok(SaveJob {
             path,
             compact,
+            drop,
             camera: CameraRec { x: self.camera.center.x, y: self.camera.center.y, zoom: self.camera.zoom },
             media,
             items,
             revision: self.board.revision,
         })
+    }
+
+    /// Saving only adds to a board file. When files of deleted items make up a good part of it,
+    /// it's written anew without them: these are their media. (Not for every little picture: a
+    /// board of 5 GB would be written again each time.)
+    fn deleted_in_file(&self, path: &Path, used: &HashSet<MediaId>) -> Vec<SaveMedia> {
+        let mut gone = Vec::new();
+        let mut kept: HashMap<u64, u64> = HashMap::new(); // offset -> length
+        for (id, m) in self.media.map.iter().filter(|(_, m)| m.owner == self.media.owner) {
+            let Origin::Elmb { path: p, offset, len } = &m.origin else { continue };
+            if p != path {
+                continue;
+            }
+            // (Something still being read from the old file would find it changed.)
+            if matches!(m.state, MediaState::Loading) {
+                return Vec::new();
+            }
+            if used.contains(id) {
+                kept.insert(*offset, *len);
+            } else {
+                gone.push(save_media(*id, m));
+            }
+        }
+        let size = std::fs::metadata(path).map_or(0, |md| md.len());
+        let rest = size.saturating_sub(kept.values().sum());
+        if self.video_jobs.preparing > 0 || rest < DROP_FROM || rest < size / 10 { Vec::new() } else { gone }
     }
 
     fn start_save(&mut self, path: PathBuf, compact: bool) {
@@ -2436,7 +2480,6 @@ impl App {
         let Some(rx) = &self.save_rx else { return };
         let Ok(result) = rx.try_recv() else { return };
         self.save_rx = None;
-        self.clean_saved(&result);
         self.apply_save_result(result);
     }
 
@@ -2862,6 +2905,7 @@ impl App {
             .map(|(i, slot)| match slot {
                 Some(d) => TabInfo {
                     slot: i,
+                    id: d.id,
                     name: d.name(),
                     dirty: d.is_dirty(),
                     active: false,
@@ -2871,6 +2915,7 @@ impl App {
                 },
                 None => TabInfo {
                     slot: i,
+                    id: self.media.owner,
                     name: self.file_name(),
                     dirty: self.is_dirty(),
                     active: i == self.active_tab,
@@ -2880,6 +2925,16 @@ impl App {
                 },
             })
             .collect()
+    }
+
+    /// A tab was dragged: the board in slot `from` goes to slot `to`.
+    pub fn move_tab(&mut self, from: usize, to: usize) {
+        if from < self.tabs.len() && to < self.tabs.len() {
+            let t = self.tabs.remove(from);
+            self.tabs.insert(to, t);
+            self.active_tab = self.tabs.iter().position(|t| t.is_none()).unwrap_or(0);
+        }
+        self.window.request_redraw();
     }
 
     /// The tab's "x", middle-click or Ctrl+W: asks Save / Don't Save / Cancel if needed.
@@ -3095,7 +3150,7 @@ impl App {
             let size = DVec2::new(40.0 + rng.f64() * 80.0, 40.0 + rng.f64() * 80.0);
             let pos = origin + DVec2::new(cx * 140.0, cy * 140.0);
             let color = [rng.f32() * 0.5 + 0.05, rng.f32() * 0.5 + 0.05, rng.f32() * 0.5 + 0.05];
-            self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color, note: None });
+            self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color, note: None, crop: None });
         }
         self.set_status(format!("Stress test: added {n} items"));
         self.fit_view();
@@ -3148,7 +3203,26 @@ fn upload_frame(renderer: &Renderer, gpu: &Gpu, slot: &mut Option<GpuTexture>, w
 }
 
 /// After a save, the media lives in the board file: future saves/copies read it from there.
+fn save_media(id: MediaId, m: &media::Media) -> SaveMedia {
+    SaveMedia {
+        id,
+        hash: m.hash,
+        kind: m.kind,
+        name: m.name.clone(),
+        ext: m.ext.clone(),
+        origin: m.origin.clone(),
+        paused: m.video.as_ref().is_some_and(|v| v.paused),
+        time: m.video.as_ref().map_or(0.0, |v| v.media_time(Instant::now())),
+        speed: m.video.as_ref().map_or(1.0, |v| v.speed),
+    }
+}
+
 fn apply_located(media: &mut MediaStore, out: &SaveOutcome) {
+    for (id, path) in &out.aside {
+        if let Some(m) = media.map.get_mut(id) {
+            m.origin = Origin::File(path.clone());
+        }
+    }
     for (id, hash, offset, len) in &out.located {
         if let Some(m) = media.map.get_mut(id) {
             m.hash = Some(*hash);

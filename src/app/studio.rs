@@ -440,7 +440,9 @@ impl App {
     /// ELMNTL_TEST_VIEW=<x>,<y>,<zoom>[;<x>,<y>,<zoom>...] (look there, 3 s after the start, then
     /// glide to the next one every 3 s),
     /// ELMNTL_TEST_GOTO=<name> (click that person's picture, 6 s after the start),
-    /// ELMNTL_TEST_FILES=open;trash:<name>;clean;undo;close (the files inspector, a step every 3 s),
+    /// ELMNTL_TEST_DO=<step>;<step>... (a step every second, from 6 s on): sel:<n> (the item with
+    /// the n-th smallest id), delete, undo, save, ctrl:1|0, press:<u>,<v> / move:<u>,<v> (the mouse, in parts of
+    /// the selected item as it was at the last press), up,
     /// ELMNTL_TEST_NOTES=<ms> (a new note on the showing live board every <ms>).
     fn test_hooks(&mut self) {
         if !testing() {
@@ -463,7 +465,8 @@ impl App {
                     .unwrap_or_default(),
                 views_shown: 0,
                 goto: var("ELMNTL_TEST_GOTO"),
-                files: var("ELMNTL_TEST_FILES").map(|v| v.split(';').map(str::to_string).collect()).unwrap_or_default(),
+                steps: var("ELMNTL_TEST_DO").map(|v| v.split(';').map(str::to_string).collect()).unwrap_or_default(),
+                frame: None,
                 last_step: Instant::now(),
                 started: Instant::now(),
                 last: Instant::now(),
@@ -502,26 +505,41 @@ impl App {
             }
             return;
         }
-        if t.started.elapsed() > Duration::from_secs(6) && t.last_step.elapsed() > Duration::from_secs(3) && !t.files.is_empty() {
+        if t.started.elapsed() > Duration::from_secs(6) && t.last_step.elapsed() > Duration::from_secs(1) && !t.steps.is_empty() {
             t.last_step = Instant::now();
-            let step = t.files.remove(0);
-            log::info!("test: files inspector: {step}");
+            let step = t.steps.remove(0);
+            log::info!("test: {step}");
             self.save_prompt = None;
-            let trash = step.strip_prefix("trash:").and_then(|n| {
-                let i = self.inspector.as_ref()?;
-                i.rows.iter().find(|r| r.name == n).map(|r| r.entry.clone())
-            });
-            match step.as_str() {
-                "open" => self.inspect(InspectAction::Open),
-                "clean" => self.inspect(InspectAction::Clean),
-                "close" => self.inspect(InspectAction::Close),
+            let (what, arg) = step.split_once(':').unwrap_or((&step, ""));
+            let uv = arg.split_once(',').and_then(|(u, v)| Some(DVec2::new(u.parse().ok()?, v.parse().ok()?))).unwrap_or_default();
+            use winit::event::{ElementState::*, MouseButton::Left};
+            match what {
+                "sel" => {
+                    let mut ids: Vec<ItemId> = self.board.items().iter().map(|it| it.id).collect();
+                    ids.sort();
+                    self.selection = arg.parse::<usize>().ok().and_then(|n| ids.get(n)).into_iter().copied().collect();
+                }
+                "delete" => self.delete_selection(),
                 "undo" => {
                     self.board.undo();
                 }
-                _ => match trash {
-                    Some(e) => self.inspect(InspectAction::Trash(e)),
-                    None => log::warn!("test: no such file"),
-                },
+                "save" => self.save(),
+                "ctrl" => self.mods = if arg == "1" { winit::keyboard::ModifiersState::CONTROL } else { Default::default() },
+                "press" => {
+                    let frame = self.board.bounds(Some(&self.selection)).map(|(a, b)| (a, b - a));
+                    if let Some(t) = &mut self.test {
+                        t.frame = frame;
+                    }
+                    let Some((pos, size)) = frame else { return };
+                    self.on_cursor_moved(self.camera.world_to_screen(pos + size * uv));
+                    self.on_mouse_button(Left, Pressed);
+                }
+                "move" => {
+                    let Some((pos, size)) = t.frame else { return };
+                    self.on_cursor_moved(self.camera.world_to_screen(pos + size * uv));
+                }
+                "up" => self.on_mouse_button(Left, Released),
+                _ => log::warn!("test: what's that?"),
             }
             return;
         }
@@ -568,7 +586,7 @@ impl App {
             let text = format!("{} {}", self.profile.name, t.count);
             let pos = DVec2::new((t.count % 20) as f64 * 220.0, (t.count / 20) as f64 * 80.0);
             let note = Some(Arc::new(Note::new(text)));
-            self.board.push_item(Item { id: 0, media: NOTE_MEDIA, pos, size: DVec2::new(200.0, 40.0), color: [1.0; 3], note });
+            self.board.push_item(Item { id: 0, media: NOTE_MEDIA, pos, size: DVec2::new(200.0, 40.0), color: [1.0; 3], note, crop: None });
         }
     }
 }
@@ -584,7 +602,8 @@ pub struct TestPlan {
     view: Vec<Vec<f64>>,
     views_shown: u32,
     goto: Option<String>,
-    files: Vec<String>,
+    steps: Vec<String>,
+    frame: Option<(DVec2, DVec2)>,
     last_step: Instant,
     started: Instant,
     last: Instant,
@@ -592,5 +611,5 @@ pub struct TestPlan {
 }
 
 fn testing() -> bool {
-    ["ELMNTL_TEST_JOIN", "ELMNTL_TEST_SHARE", "ELMNTL_TEST_OPEN", "ELMNTL_TEST_NOTES", "ELMNTL_TEST_ADD", "ELMNTL_TEST_GRAB", "ELMNTL_TEST_MENU", "ELMNTL_TEST_FILES"].iter().any(|v| std::env::var_os(v).is_some())
+    ["ELMNTL_TEST_JOIN", "ELMNTL_TEST_SHARE", "ELMNTL_TEST_OPEN", "ELMNTL_TEST_NOTES", "ELMNTL_TEST_ADD", "ELMNTL_TEST_GRAB", "ELMNTL_TEST_MENU", "ELMNTL_TEST_DO"].iter().any(|v| std::env::var_os(v).is_some())
 }

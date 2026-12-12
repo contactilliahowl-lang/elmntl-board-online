@@ -30,7 +30,11 @@ const BACKUPS: usize = 48;
 /// This many wrong codes in a row from one address, then one try per `LOCKED_FOR`.
 const WRONG_CODES: u32 = 5;
 const LOCKED_FOR: Duration = Duration::from_secs(30);
-/// Files of deleted items stay this long (undo, people who were offline), then they go.
+/// The file of an item that's deleted goes this long after it (until then undo brings it back).
+pub const KEEP_DELETED: Duration = Duration::from_secs(10 * 60);
+/// One that's in use by a program, or still arriving, right then: tried again after this.
+const DELETE_AGAIN: Duration = Duration::from_secs(30);
+/// Files that were left over anyway (the server was restarted in between ...) go after this.
 const KEEP_UNUSED: Duration = Duration::from_secs(7 * 24 * 3600);
 const TIDY_EVERY: Duration = Duration::from_secs(600);
 /// Never fill the disk completely.
@@ -43,6 +47,8 @@ pub struct Options {
     pub port: u16,
     /// Proves a program runs on this PC as this user (it may point at local files).
     pub token: String,
+    /// Usually `KEEP_DELETED`.
+    pub keep_deleted: Duration,
     /// Called when `Status` changed.
     pub changed: Arc<dyn Fn() + Send + Sync>,
 }
@@ -166,6 +172,7 @@ pub fn start(o: Options) -> io::Result<Server> {
         boards_sent: Vec::new(),
         error: None,
         problem: None,
+        keep_deleted: o.keep_deleted,
     };
     {
         let root = o.root.clone();
@@ -334,6 +341,8 @@ struct Room {
     offers: HashMap<String, Vec<u32>>,
     /// Files being copied or checked on another thread.
     working: HashSet<String>,
+    /// Files whose last item was deleted, and when they go.
+    deleted: HashMap<String, Instant>,
 }
 
 impl Room {
@@ -348,6 +357,7 @@ impl Room {
             uploads: HashMap::new(),
             offers: HashMap::new(),
             working: HashSet::new(),
+            deleted: HashMap::new(),
         }
     }
 
@@ -421,24 +431,63 @@ impl Room {
         }
     }
 
-    /// For the files inspector: everything the board keeps on this disk.
+    /// For the files inspector of 0.6.5 to 0.6.8: everything the board keeps on this disk.
     fn send_files(&self, to: u32) {
         let Some(p) = self.peers.get(&to) else { return };
         p.out.send(&Msg::Files { files: self.store.media.iter().map(|m| m.info.clone()).collect(), clean: p.local });
     }
 
-    /// Remove files that no item uses (this one, or all), not the ones that are on their way.
+    /// A change of items: the files of those it deletes go in a while (`clean_deleted`).
+    fn apply(&mut self, upserts: &mut [proto::ItemRec], removes: &[u64], order: Option<&[u64]>, knows_crop: bool) {
+        if !knows_crop {
+            // An app that can't tell us about the crop of a photo: it's as it was.
+            for u in upserts.iter_mut().filter(|u| u.media.is_some()) {
+                u.crop = self.store.items.iter().find(|it| it.id == u.id).and_then(|it| it.crop);
+            }
+        }
+        let mut files: Vec<String> = if removes.is_empty() {
+            Vec::new()
+        } else {
+            self.store.items.iter().filter(|it| removes.contains(&it.id)).filter_map(|it| it.media.clone()).collect()
+        };
+        proto::apply_ops(&mut self.store.items, upserts, removes, order);
+        if !files.is_empty() {
+            let used = self.store.used();
+            files.retain(|k| !used.contains(k));
+            let now = Instant::now();
+            self.deleted.extend(files.into_iter().map(|k| (k, now)));
+        }
+    }
+
+    /// Files of items that were deleted `keep` ago go, unless an undo brought them back.
+    fn clean_deleted(&mut self, keep: Duration) {
+        let due: HashSet<String> = self.deleted.iter().filter(|(_, t)| t.elapsed() >= keep).map(|(k, _)| k.clone()).collect();
+        if due.is_empty() {
+            return;
+        }
+        self.clean(|k| due.contains(k));
+        let used = self.store.used();
+        for key in due {
+            if used.contains(&key) || self.store.media(&key).is_none() {
+                self.deleted.remove(&key);
+            } else {
+                self.deleted.insert(key, (Instant::now() + DELETE_AGAIN).checked_sub(keep).unwrap_or_else(Instant::now));
+            }
+        }
+    }
+
+    /// Remove files that no item uses (those `which` picks), not the ones that are on their way.
     /// Says how many went, their size, and how many are in use and stayed.
-    fn clean(&mut self, key: Option<&str>) -> (usize, u64, usize) {
+    fn clean(&mut self, which: impl Fn(&str) -> bool) -> (usize, u64, usize) {
         let (working, uploads) = (&self.working, &self.uploads);
-        let (gone, bytes, busy) =
-            self.store.clean(|k| key.is_none_or(|one| one == k) && !working.contains(k) && !uploads.contains_key(k));
+        let (gone, bytes, busy) = self.store.clean(|k| which(k) && !working.contains(k) && !uploads.contains_key(k));
         let files = gone.len();
         if files > 0 {
             log::info!("server: \"{}\": {files} files of deleted items cleaned ({:.1} MB), {busy} in use", self.store.name, bytes as f64 / 1e6);
             self.touch();
             for key in &gone {
                 self.offers.remove(key);
+                self.deleted.remove(key);
             }
             let m = Msg::FilesGone { keys: gone.clone() };
             for p in self.peers.values_mut() {
@@ -457,12 +506,12 @@ impl Room {
         (files, bytes, busy)
     }
 
-    /// "Quick clean" in an app. Only for the host: it's their disk, and it can't be undone.
+    /// "Quick clean" in an app (0.6.5 to 0.6.8 had a files inspector). Only for the host: it's their disk, and it can't be undone.
     fn clean_for(&mut self, from: u32, key: Option<&str>) {
         if !self.peers.get(&from).is_some_and(|p| p.local) {
             return;
         }
-        let (files, bytes, busy) = self.clean(key);
+        let (files, bytes, busy) = self.clean(|k| key.is_none_or(|one| one == k));
         if let Some(p) = self.peers.get(&from) {
             p.out.send(&Msg::Cleaned { files, bytes, busy });
         }
@@ -518,6 +567,7 @@ struct Core {
     boards_sent: Vec<BoardInfo>,
     error: Option<String>,
     problem: Option<String>,
+    keep_deleted: Duration,
 }
 
 impl Core {
@@ -532,6 +582,9 @@ impl Core {
             }
             if tick.elapsed() >= Duration::from_millis(100) {
                 tick = Instant::now();
+                for r in self.rooms.values_mut() {
+                    r.clean_deleted(self.keep_deleted);
+                }
                 self.save(SAVE_AFTER);
                 self.publish();
                 if tidied.is_none_or(|t| t.elapsed() >= TIDY_EVERY) {
@@ -661,7 +714,7 @@ impl Core {
             }
             Ev::Clean(id) => {
                 let Some(r) = self.rooms.get_mut(&id) else { return };
-                let (_, _, busy) = r.clean(None);
+                let (_, _, busy) = r.clean(|_| true);
                 let name = &r.store.name;
                 self.problem = (busy > 0).then(|| {
                     let files = if busy == 1 { "1 file is".to_string() } else { format!("{busy} files are") };
@@ -844,8 +897,9 @@ impl Core {
         let (tx, copy) = (self.tx.clone(), self.copy.clone());
         let Some(r) = self.room_of(from) else { return };
         match msg {
-            Msg::Ops { seq, upserts, removes, order } => {
-                proto::apply_ops(&mut r.store.items, &upserts, &removes, order.as_deref());
+            Msg::Ops { seq, mut upserts, removes, order } => {
+                let knows_crop = r.peers.get(&from).is_some_and(|p| p.feats & proto::FEAT_CROP != 0);
+                r.apply(&mut upserts, &removes, order.as_deref(), knows_crop);
                 r.touch();
                 r.introduce(from, &upserts);
                 if let Some(p) = r.peers.get_mut(&from) {

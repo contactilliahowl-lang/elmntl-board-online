@@ -10,7 +10,7 @@ use super::*;
 const CATCH_UP: f64 = 0.09;
 
 pub struct Follow {
-    /// The board it's on (`MediaStore::owner`).
+    /// The board it's on (`MediaStore::owner`). While following, nobody sees our cursor there.
     pub(super) tab: u64,
     pub peer: u32,
     pub name: String,

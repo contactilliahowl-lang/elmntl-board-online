@@ -19,9 +19,11 @@ pub const VERSION: u32 = 3;
 /// What this version can do on top of `VERSION`, told in `Hello` and `Welcome` (older apps and
 /// servers say 0). A message the other side doesn't know ends the connection, so the newer ones
 /// only go to those who said they know them.
-/// 1: the files inspector (`ListFiles`, `CleanFiles` and their answers).
-pub const FEATS: u32 = FEAT_FILES;
+/// 1: `FilesGone` (and `ListFiles`, `CleanFiles`: the files inspector of 0.6.5 to 0.6.8).
+/// 2: cropped photos (`ItemRec::crop`).
+pub const FEATS: u32 = FEAT_FILES | FEAT_CROP;
 pub const FEAT_FILES: u32 = 1;
+pub const FEAT_CROP: u32 = 2;
 pub const DEFAULT_PORT: u16 = 47800;
 
 /// The port we use (ELMNTL_PORT: another one, for test copies on one PC).
@@ -55,6 +57,9 @@ pub struct ItemRec {
     pub color: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<NoteRec>,
+    /// The part of a photo that shows (see `board::Item::crop`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<[f64; 4]>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

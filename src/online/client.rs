@@ -326,18 +326,23 @@ mod tests {
         dir: PathBuf,
         srv: Option<Server>,
         port: u16,
+        keep: Duration,
     }
 
     impl Studio {
         fn new() -> Studio {
+            Studio::keeping(server::KEEP_DELETED)
+        }
+
+        fn keeping(keep: Duration) -> Studio {
             let dir = std::env::temp_dir().join(format!("elmntl-online-{:016x}", random_u64()));
-            let mut s = Studio { dir, srv: None, port: 0 };
+            let mut s = Studio { dir, srv: None, port: 0, keep };
             s.start();
             s
         }
 
         fn start(&mut self) {
-            let o = || Options { root: self.dir.join("boards"), code: CODE.into(), port: self.port, token: "tok".into(), changed: Arc::new(|| {}) };
+            let o = || Options { root: self.dir.join("boards"), code: CODE.into(), port: self.port, token: "tok".into(), keep_deleted: self.keep, changed: Arc::new(|| {}) };
             // The port of a server that just stopped may take a moment to be free again.
             let end = Instant::now() + Duration::from_secs(10);
             let srv = loop {
@@ -433,7 +438,7 @@ mod tests {
     }
 
     fn item(id: u64, key: Option<&str>) -> ItemRec {
-        ItemRec { id, media: key.map(str::to_string), x: 1.0, y: 2.0, w: 3.0, h: 4.0, color: None, note: None }
+        ItemRec { id, media: key.map(str::to_string), x: 1.0, y: 2.0, w: 3.0, h: 4.0, color: None, note: None, crop: None }
     }
 
     fn ops(seq: u64, upserts: Vec<ItemRec>) -> Msg {
@@ -572,6 +577,57 @@ mod tests {
         assert_eq!(order, ["added true", "ready", "item"], "the file is known before its item comes");
         let (_x, items, media) = s.open("Anton", false, &board);
         assert!(items.len() == 2 && media.len() == 1);
+    }
+
+    /// Delete an item and its file goes after a while, unless an undo was quicker.
+    #[test]
+    fn files_go_with_their_items() {
+        let s = Studio::keeping(Duration::from_millis(1500));
+        let board = s.board("Finals");
+        let (a, key_a) = data(70_000);
+        let (b, key_b) = data(1234);
+        let (anna, _, _) = s.open("Anna", false, &board);
+        for (bytes, key, name) in [(&a, &key_a, "a.mp4"), (&b, &key_b, "b.mp4")] {
+            anna.send(&Msg::AddMedia { media: info(key, name, bytes.len()), local: None });
+            msg(&anna, |m| matches!(m, Msg::NeedMedia { .. }));
+            anna.upload(key.clone(), UploadSrc::Bytes(Arc::new(bytes.clone())), 0);
+            msg(&anna, |m| matches!(m, Msg::MediaReady { .. }));
+        }
+        // a.mp4 is on the board twice: deleting one of them changes nothing.
+        anna.send(&ops(1, vec![item(1, Some(&key_a)), item(2, Some(&key_b)), item(3, Some(&key_a))]));
+        anna.send(&Msg::Ops { seq: 2, upserts: vec![], removes: vec![1, 2], order: None });
+        msg(&anna, |m| matches!(m, Msg::Ack { seq: 2 }));
+        anna.send(&ops(3, vec![item(2, Some(&key_b))])); // undo
+        std::thread::sleep(Duration::from_millis(2500));
+        let left = || s.srv.as_ref().unwrap().status().boards[0].bytes;
+        assert_eq!(left(), 71_234);
+        anna.send(&Msg::Ops { seq: 4, upserts: vec![], removes: vec![3], order: None });
+        msg(&anna, |m| matches!(m, Msg::Ack { seq: 4 }));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(left(), 71_234, "not at once");
+        msg(&anna, |m| matches!(m, Msg::FilesGone { keys } if *keys == [key_a.clone()]));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(left(), 1234);
+    }
+
+    /// An app from before crops moves a cropped photo: it stays cropped.
+    #[test]
+    fn crops_survive_older_apps() {
+        let s = Studio::new();
+        let board = s.board("Finals");
+        let (bytes, key) = data(1234);
+        let (anna, _, _) = s.open("Anna", false, &board);
+        anna.send(&Msg::AddMedia { media: info(&key, "a.png", bytes.len()), local: None });
+        let crop = Some([0.25, 0.0, 1.0, 0.5]);
+        anna.send(&ops(1, vec![ItemRec { crop, ..item(1, Some(&key)) }]));
+        msg(&anna, |m| matches!(m, Msg::Ack { seq: 1 }));
+        let hello = Msg::Hello { version: proto::VERSION, code: CODE.into(), name: "Old".into(), local_token: None, open: Some(board.clone()), feats: proto::FEAT_FILES };
+        let old = Conn::connect(Target { addr: format!("127.0.0.1:{}", s.port), find: false }, hello, Arc::new(|| {}));
+        msg(&old, |m| matches!(m, Msg::Welcome { .. }));
+        old.send(&ops(1, vec![ItemRec { x: 50.0, ..item(1, Some(&key)) }]));
+        msg(&anna, |m| matches!(m, Msg::Remote { upserts, .. } if upserts[0].x == 50.0 && upserts[0].crop == crop));
+        anna.send(&ops(2, vec![item(1, Some(&key))])); // the new app takes the crop off
+        msg(&old, |m| matches!(m, Msg::Remote { upserts, .. } if upserts[0].crop.is_none()));
     }
 
     /// Quick clean: files of deleted items go at once, with people on the board, and an undo by

@@ -105,8 +105,6 @@ pub struct Online {
     pub(super) infos: HashMap<String, MediaInfo>,
     /// What the server can do (`proto::FEATS`).
     pub(super) server_feats: u32,
-    /// The server's files of this board, and whether we may clean them (files inspector).
-    pub(super) files: Option<(Vec<MediaInfo>, bool)>,
     /// Files of ours on their way to the server, and ones it couldn't take.
     sending: HashSet<String>,
     pub sent: usize,
@@ -194,7 +192,6 @@ impl Online {
             announced: HashSet::new(),
             infos: HashMap::new(),
             server_feats: 0,
-            files: None,
             sending: HashSet::new(),
             sent: 0,
             failed: HashSet::new(),
@@ -241,6 +238,11 @@ impl Online {
         self.conn.as_ref().map_or(0, |c| c.received.load(std::sync::atomic::Ordering::Relaxed))
     }
 
+    /// Cropped photos work here (an older server would lose the crop).
+    pub fn can_crop(&self) -> bool {
+        self.link != Link::Live || self.server_feats & proto::FEAT_CROP != 0
+    }
+
     /// Files of ours still going to the server.
     pub fn sending(&self) -> usize {
         self.sending.len()
@@ -272,7 +274,6 @@ impl Online {
     /// The connection is gone: what isn't on the server's disk is ours to bring back.
     fn lost(&mut self) {
         self.conn = None;
-        self.files = None;
         self.peers.clear();
         self.in_flight.clear();
         self.want.clear();
@@ -353,6 +354,7 @@ fn same_item(a: &Item, b: &Item) -> bool {
         && a.size == b.size
         && a.media == b.media
         && a.color == b.color
+        && a.crop == b.crop
         && match (&a.note, &b.note) {
             (None, None) => true,
             (Some(x), Some(y)) => Arc::ptr_eq(x, y) || (x.text == y.text && x.size == y.size && x.color == y.color),
@@ -768,14 +770,16 @@ impl App {
     }
 
     fn send_cursor(&mut self, on: &mut Online) {
-        let pos = (self.cursor_in_window && !self.in_background).then(|| {
+        let follow = self.follow.as_ref().filter(|f| f.tab == self.media.owner);
+        // (While following someone our cursor isn't shown: it would move along with their view.)
+        let pos = (self.cursor_in_window && !self.in_background && follow.is_none()).then(|| {
             let w = self.camera.screen_to_world(self.cursor);
             [w.x, w.y]
         });
         // Following someone: we see what they see, so whoever follows us gets their view. (Two
         // who follow each other would otherwise zoom out further and further, each to fit the
         // other's whole window.)
-        let theirs = self.follow.as_ref().filter(|f| f.tab == self.media.owner).and_then(|f| on.peers.get(&f.peer)?.view);
+        let theirs = follow.and_then(|f| on.peers.get(&f.peer)?.view);
         let (c, size) = theirs.unwrap_or((self.camera.center, self.camera.viewport / self.camera.zoom));
         let now = Some((pos, [c.x, c.y, size.x, size.y]));
         if now == on.cursor_sent {
@@ -815,7 +819,6 @@ impl App {
                 }
             }
             Event::Refused { reason, kind } => {
-                self.clean_cut_off();
                 let was = on.link == Link::Live;
                 on.lost();
                 log::info!("online: \"{}\" refused ({kind:?}): {reason}", on.board_name);
@@ -847,7 +850,6 @@ impl App {
                 // Lost by itself (server restarted, network hiccup, PC slept): try again soon.
                 let was = on.link == Link::Live;
                 on.lost();
-                self.clean_cut_off();
                 if was {
                     self.tell(on, format!("{} - reconnecting...", plain(&reason)));
                     self.save_team(on);
@@ -955,8 +957,6 @@ impl App {
                 on.failed.insert(key);
                 self.tell(on, format!("\"{name}\" didn't get to the server: {reason}"));
             }
-            Msg::Files { files, clean } => on.files = Some((files, clean)),
-            Msg::Cleaned { files, bytes, busy } => self.cleaned(files, bytes, busy),
             Msg::FilesGone { keys } => self.files_gone(on, &keys),
             Msg::PeerJoined { peer } => {
                 if !self.in_background {
@@ -1086,7 +1086,7 @@ impl App {
         self.window.request_redraw();
     }
 
-    /// The server removed files that nobody used. Those we have ourselves are offered again when
+    /// The server removed files whose items were deleted a while ago. Those we have ourselves are offered again when
     /// an undo brings them back; the others can't come back.
     fn files_gone(&mut self, on: &mut Online, keys: &[String]) {
         let mut lost = HashSet::new();
@@ -1240,7 +1240,7 @@ impl App {
         } else {
             (SOLID_MEDIA, None, r.color.unwrap_or([0.5; 3]))
         };
-        Some(Item { id: r.id, media, pos: DVec2::new(r.x, r.y), size: DVec2::new(r.w, r.h), color, note })
+        Some(Item { id: r.id, media, pos: DVec2::new(r.x, r.y), size: DVec2::new(r.w, r.h), color, note, crop: r.crop.and_then(crate::board::good_crop) })
     }
 
     // -----------------------------------------------------------------------
@@ -1340,7 +1340,7 @@ impl App {
 
 /// An item's place and size, without what it shows.
 fn plain_rec(it: &Item) -> ItemRec {
-    ItemRec { id: it.id, media: None, x: it.pos.x, y: it.pos.y, w: it.size.x, h: it.size.y, color: None, note: None }
+    ItemRec { id: it.id, media: None, x: it.pos.x, y: it.pos.y, w: it.size.x, h: it.size.y, color: None, note: None, crop: it.crop }
 }
 
 /// Without the technical part in brackets (that's for the log).
@@ -1385,7 +1385,7 @@ mod tests {
     }
 
     fn item(id: u64, x: f64) -> Item {
-        Item { id, media: SOLID_MEDIA, pos: DVec2::new(x, 0.0), size: DVec2::ONE, color: [1.0; 3], note: None }
+        Item { id, media: SOLID_MEDIA, pos: DVec2::new(x, 0.0), size: DVec2::ONE, color: [1.0; 3], note: None, crop: None }
     }
 
     /// Run the merge on a real board; gives (id, x) in draw order, and how many changes of
