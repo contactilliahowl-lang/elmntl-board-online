@@ -26,7 +26,7 @@ use crate::online::proto::{self, ItemRec, LocalSrc, MediaInfo, Msg, RefuseKind};
 
 /// Our changes go out at most this often (drags send ~30 updates a second).
 const SEND_EVERY: Duration = Duration::from_millis(33);
-const CURSOR_EVERY: Duration = Duration::from_millis(50);
+const CURSOR_EVERY: Duration = Duration::from_millis(33);
 /// Team copies are written to disk this often while they change.
 const TEAM_SAVE_EVERY: Duration = Duration::from_secs(5);
 /// Hidden tabs look for changes of their own this often.
@@ -772,7 +772,11 @@ impl App {
             let w = self.camera.screen_to_world(self.cursor);
             [w.x, w.y]
         });
-        let (c, size) = (self.camera.center, self.camera.viewport / self.camera.zoom);
+        // Following someone: we see what they see, so whoever follows us gets their view. (Two
+        // who follow each other would otherwise zoom out further and further, each to fit the
+        // other's whole window.)
+        let theirs = self.follow.as_ref().filter(|f| f.tab == self.media.owner).and_then(|f| on.peers.get(&f.peer)?.view);
+        let (c, size) = theirs.unwrap_or((self.camera.center, self.camera.viewport / self.camera.zoom));
         let now = Some((pos, [c.x, c.y, size.x, size.y]));
         if now == on.cursor_sent {
             return;
@@ -785,19 +789,6 @@ impl App {
         on.cursor_at = Instant::now();
         on.cursor_sent = now;
         on.send(&Msg::Cursor { pos, view: now.map(|(_, v)| v) });
-    }
-
-    /// Their picture in the online bar was clicked: look at what they look at.
-    pub fn go_to_peer(&mut self, id: u32) {
-        let Some(p) = self.online.as_ref().and_then(|o| o.peers.get(&id)) else { return };
-        let Some((center, zoom)) = view_of(p, &self.camera) else {
-            let msg = format!("Can't see where {} is yet: they or the server need the newest version", p.name);
-            self.set_status(msg);
-            return;
-        };
-        log::info!("online: going to {} ({:.1}, {:.1}, zoom {zoom:.4})", p.name, center.x, center.y);
-        self.motion.fly_to(&self.camera, center, zoom);
-        self.window.request_redraw();
     }
 
     fn on_event(&mut self, on: &mut Online, ev: Event) {
@@ -1371,7 +1362,7 @@ fn new_peer(id: u32, name: String) -> Peer {
 
 /// Where our camera goes to see what they see: all of it, as big as our window allows.
 /// Only their cursor is known (older version): there, at our own zoom.
-fn view_of(p: &Peer, camera: &crate::camera::Camera) -> Option<(DVec2, f64)> {
+pub(super) fn view_of(p: &Peer, camera: &crate::camera::Camera) -> Option<(DVec2, f64)> {
     let Some((center, size)) = p.view else { return p.cursor.map(|c| (c, camera.zoom)) };
     let zoom = (camera.viewport / size).min_element();
     Some((center, zoom.clamp(crate::camera::MIN_ZOOM, crate::camera::MAX_ZOOM)))

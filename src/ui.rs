@@ -64,8 +64,9 @@ pub struct UiActions {
     pub push_online: bool,
     pub save_local_copy: bool,
     pub copy_link: Option<String>,
-    /// A teammate's picture in the online bar was clicked.
+    /// A teammate's picture in the online bar was clicked (follow them, or stop) / "Stop following".
     pub go_to_peer: Option<u32>,
+    pub stop_following: bool,
     /// The files inspector: open it, or a button in it.
     pub inspect: Option<InspectAction>,
     /// "Update to Vx" clicked.
@@ -104,6 +105,7 @@ impl UiActions {
             || self.save_local_copy
             || self.copy_link.is_some()
             || self.go_to_peer.is_some()
+            || self.stop_following
             || self.inspect.is_some()
             || self.update
             || self.check_updates
@@ -139,6 +141,7 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     draw_crop(app, &ctx, &mut actions);
     draw_cursors(app, &ctx);
     draw_online_bar(app, &ctx, &mut actions);
+    draw_follow_frame(app, &ctx);
     draw_join(app, &ctx, &mut actions);
     draw_save_prompt(app, &ctx, &mut actions);
     draw_live_prompt(app, &ctx, &mut actions);
@@ -837,9 +840,28 @@ fn draw_bottom(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
     }
     app.strip = (strip, layers);
 
-    // Zoom pill (centre bottom).
+    // Centre bottom: the zoom pill, or "Stop following" while following someone.
     let tex = backdrop(app, true);
-    egui::Area::new(egui::Id::unique("zoom")).anchor(Align2::CENTER_BOTTOM, [0.0, -(BOTTOM_ROW - theme::BAR_H * 0.5)]).show(ctx, |ui| {
+    let follow = follow_look(app, ctx);
+    let place = egui::vec2(0.0, -(BOTTOM_ROW - theme::BAR_H * 0.5));
+    if let Some((name, color, shown)) = &follow {
+        let on = app.follow.is_some();
+        egui::Area::new(egui::Id::unique("stop-following")).anchor(Align2::CENTER_BOTTOM, place).interactable(on).show(ctx, |ui| {
+            ui.multiply_opacity(*shown);
+            let dark = Color32::from_rgb(0x14, 0x12, 0x22);
+            let g = galley(ctx, format!("Stop following @{name}"), theme::rubik(13.0), dark);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 30.0, theme::BAR_H), egui::Sense::click());
+            let fill = theme::lerp_color(*color, Color32::WHITE, hover_t(ctx, &resp) * 0.5);
+            ui.painter().rect_filled(rect, theme::BAR_H * 0.5, fill);
+            ui.painter().galley(rect.center() - g.size() * 0.5, g, dark);
+            if resp.on_hover_text("Or press Esc, or just move around yourself").clicked() {
+                actions.stop_following = true;
+            }
+        });
+    }
+    let zoom_shown = 1.0 - follow.map_or(0.0, |f| f.2);
+    egui::Area::new(egui::Id::unique("zoom")).anchor(Align2::CENTER_BOTTOM, place).interactable(zoom_shown >= 1.0).show(ctx, |ui| {
+        ui.multiply_opacity(zoom_shown);
         let font = theme::rubik(14.0);
         let num = galley(ctx, format!("{:.0}", app.camera.zoom * 100.0), font.clone(), theme::WHITE);
         let pct = galley(ctx, "%", font.clone(), theme::GREY);
@@ -1640,6 +1662,31 @@ fn draw_note_editor(app: &mut App, ctx: &egui::Context, ppp: f64, actions: &mut 
 // ---------------------------------------------------------------------------
 
 /// Teammates' cursors on the board, with their names.
+/// Who we're following (or just were): name, colour, and how visible that is (it fades).
+fn follow_look(app: &App, ctx: &egui::Context) -> Option<(String, Color32, f32)> {
+    let id = egui::Id::unique("follow-look");
+    let now = app.follow.as_ref().map(|f| (f.name.clone(), f.color));
+    let shown = ctx.animate_bool_with_time(id.with("fade"), now.is_some(), 0.18);
+    if let Some(look) = now {
+        ctx.data_mut(|d| d.insert_temp(id, look));
+    }
+    if shown <= 0.0 {
+        return None;
+    }
+    let (name, color) = ctx.data(|d| d.get_temp::<(String, Color32)>(id))?;
+    Some((name, color, shown))
+}
+
+/// A frame around the window in the colour of the one we're following.
+fn draw_follow_frame(app: &App, ctx: &egui::Context) {
+    let Some((_, color, shown)) = follow_look(app, ctx) else { return };
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("follow-frame")));
+    // Windows 11 rounds the bottom corners of a window that isn't maximized.
+    let round = if cfg!(windows) && !app.window.is_maximized() && app.window.fullscreen().is_none() { 8 } else { 0 };
+    let radius = egui::CornerRadius { nw: 0, ne: 0, sw: round, se: round };
+    painter.rect_stroke(ctx.content_rect(), radius, Stroke::new(3.0, color.gamma_multiply(shown)), StrokeKind::Inside);
+}
+
 fn draw_cursors(app: &App, ctx: &egui::Context) {
     let Some(on) = app.online_here() else { return };
     if on.peers.is_empty() {
@@ -1862,6 +1909,7 @@ fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
     let why = reason.clone().filter(|_| !on.auto && !on.by_choice);
     let peers: Vec<(u32, String, Color32)> = on.peers.iter().map(|(id, p)| (*id, p.name.clone(), p.color)).collect();
     let old_copy = on.old_copy();
+    let following = app.follow.as_ref().map(|f| f.peer);
     let link = live.then(|| (on.addr.clone(), on.code.clone()));
 
     egui::Area::new(egui::Id::unique("online-bar")).anchor(Align2::CENTER_TOP, [0.0, 30.0]).show(ctx, |ui| {
@@ -1885,14 +1933,17 @@ fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
                     for (id, name, color) in peers.iter().take(SHOWN_PEERS) {
                         let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::click());
                         let t = hover_t(ctx, &resp);
-                        if t > 0.0 {
-                            ui.painter().circle_stroke(r.center(), 12.5, Stroke::new(1.5, Color32::WHITE.gamma_multiply(t)));
+                        let followed = following == Some(*id);
+                        let ring = if followed { 1.0 } else { t };
+                        if ring > 0.0 {
+                            ui.painter().circle_stroke(r.center(), 12.5, Stroke::new(1.5, Color32::WHITE.gamma_multiply(ring)));
                         }
                         ui.painter().circle_filled(r.center(), 11.0, *color);
                         let initial: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
                         ui.painter().text(r.center(), Align2::CENTER_CENTER, initial, theme::rubik(12.0), Color32::from_rgb(0x14, 0x12, 0x22));
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if resp.on_hover_text(format!("{name}: click to see what they see")).clicked() {
+                        let tip = if followed { format!("Stop following {name}") } else { format!("{name}: click to follow them and see what they see") };
+                        if resp.on_hover_text(tip).clicked() {
                             actions.go_to_peer = Some(*id);
                         }
                     }

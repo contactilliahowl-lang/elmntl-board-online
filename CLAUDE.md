@@ -73,10 +73,17 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
 - Item ids are stable and saved in `.elmb`; every app makes new ids in its own range
   `profile.tag << 40` (`board::set_id_tag`). `Board::edits` counts every change (team copies
   save by it), `revision` only undoable steps.
-- **Click a person's picture** in the online bar = fly to what they see (`go_to_peer`,
-  `view_of`, `Motion::fly_to`). `Cursor`/`PeerCursor` carry `view` = [centre x, y, width,
+- **Click a person's picture** in the online bar = follow them, like Figma (`app/follow.rs`,
+  `App::follow`): fly to what they see (`view_of`, `Motion::fly_to`), then `chase` their view
+  every frame (`tick_view`, called instead of `motion.tick`). A 3 px frame in their colour runs
+  around the window and the zoom pill becomes "Stop following @name" (`follow_look`,
+  `draw_follow_frame`, `draw_bottom`). It ends on that button, their picture again, Esc, any
+  click on the board, anything that moves our view (pan, wheel, F, 0: the camera isn't where we
+  left it, `Follow::at`), a tab switch, a note editor, or when they leave / the connection
+  drops. While following, we send THEIR view on as ours, so two people following each other (or
+  a chain) stay put instead of zooming out forever. Views go out every 33 ms. `Cursor`/`PeerCursor` carry `view` = [centre x, y, width,
   height] in board units, optional, so older apps and servers still work (then only their
-  cursor is known: jump there at our own zoom). Sent again when somebody joins.
+  cursor is known: jump there once at our own zoom, no following). Sent again when somebody joins.
 - **Illia's boards folder is `D:\ELMNTL BOARD SERVER`** (hard drive; since 2026-12-12, he
   worried about SSD wear). Don't test on it. The old copy in `E:\ELMNTL_WORKS\Board test`
   isn't used any more. Moving again: `scripts\move-boards.ps1 -To <folder>` (run it in his

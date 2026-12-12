@@ -437,7 +437,8 @@ impl App {
     /// ELMNTL_TEST_MENU=file|join|update (open that / click Check for updates, 3 s after the start),
     /// ELMNTL_TEST_ADD=<file> (put it on the showing live board),
     /// ELMNTL_TEST_GRAB=<link> (download it onto the showing live board),
-    /// ELMNTL_TEST_VIEW=<x>,<y>,<zoom> (look there, 3 s after the start),
+    /// ELMNTL_TEST_VIEW=<x>,<y>,<zoom>[;<x>,<y>,<zoom>...] (look there, 3 s after the start, then
+    /// glide to the next one every 3 s),
     /// ELMNTL_TEST_GOTO=<name> (click that person's picture, 6 s after the start),
     /// ELMNTL_TEST_FILES=open;trash:<name>;clean;undo;close (the files inspector, a step every 3 s),
     /// ELMNTL_TEST_NOTES=<ms> (a new note on the showing live board every <ms>).
@@ -457,7 +458,10 @@ impl App {
                 add: var("ELMNTL_TEST_ADD").map(PathBuf::from),
                 grab: var("ELMNTL_TEST_GRAB"),
                 notes: var("ELMNTL_TEST_NOTES").and_then(|v| v.parse().ok()).map(Duration::from_millis),
-                view: var("ELMNTL_TEST_VIEW").map(|v| v.split(',').filter_map(|n| n.parse().ok()).collect()),
+                view: var("ELMNTL_TEST_VIEW")
+                    .map(|v| v.split(';').map(|v| v.split(',').filter_map(|n| n.parse().ok()).collect()).collect())
+                    .unwrap_or_default(),
+                views_shown: 0,
                 goto: var("ELMNTL_TEST_GOTO"),
                 files: var("ELMNTL_TEST_FILES").map(|v| v.split(';').map(str::to_string).collect()).unwrap_or_default(),
                 last_step: Instant::now(),
@@ -521,13 +525,17 @@ impl App {
             }
             return;
         }
-        if t.started.elapsed() > Duration::from_secs(3)
-            && let Some(v) = t.view.take()
-            && let [x, y, zoom] = v[..]
-        {
+        if !t.view.is_empty() && t.started.elapsed() > Duration::from_secs(3) * (t.views_shown + 1) {
+            let (v, first) = (t.view.remove(0), t.views_shown == 0);
+            t.views_shown += 1;
+            let [x, y, zoom] = v[..] else { return };
             self.save_prompt = None;
             self.motion.stop();
-            (self.camera.center, self.camera.zoom) = (DVec2::new(x, y), zoom);
+            if first {
+                (self.camera.center, self.camera.zoom) = (DVec2::new(x, y), zoom);
+            } else {
+                self.motion.fly_to(&self.camera, DVec2::new(x, y), zoom);
+            }
             return;
         }
         if t.started.elapsed() > Duration::from_secs(6)
@@ -535,7 +543,7 @@ impl App {
         {
             self.save_prompt = None;
             if let Some(id) = self.online.as_ref().and_then(|o| o.peers.iter().find(|(_, p)| p.name == who)).map(|(id, _)| *id) {
-                self.go_to_peer(id);
+                self.follow_peer(id);
             }
             return;
         }
@@ -573,7 +581,8 @@ pub struct TestPlan {
     add: Option<PathBuf>,
     grab: Option<String>,
     notes: Option<Duration>,
-    view: Option<Vec<f64>>,
+    view: Vec<Vec<f64>>,
+    views_shown: u32,
     goto: Option<String>,
     files: Vec<String>,
     last_step: Instant,

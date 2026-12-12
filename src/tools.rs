@@ -68,6 +68,9 @@ impl App {
 
     pub fn on_mouse_button(&mut self, button: MouseButton, state: ElementState) {
         self.window.request_redraw();
+        if state == ElementState::Pressed {
+            self.stop_following();
+        }
         match (button, state) {
             (MouseButton::Middle | MouseButton::Right, ElementState::Pressed) => {
                 self.motion.stop_glide();
@@ -333,6 +336,7 @@ impl App {
                 self.board.checkpoint();
                 self.board.send_to_back(&self.selection);
             }
+            KeyCode::Escape if self.follow.is_some() => self.stop_following(),
             KeyCode::Escape => {
                 if self.selection.is_empty() && self.grab.busy() {
                     self.cancel_grabs();
@@ -454,6 +458,18 @@ impl Motion {
         self.stop();
         self.last_tick = Instant::now();
         self.fly = Some(Fly { from: (camera.center, camera.zoom), to: (center, zoom), t: 0.0 });
+    }
+
+    /// On the way to another place (`fly_to`).
+    pub fn flying(&self) -> bool {
+        self.fly.is_some()
+    }
+
+    /// The place we're flying to has moved.
+    pub fn fly_on_to(&mut self, center: DVec2, zoom: f64) {
+        if let Some(f) = &mut self.fly {
+            f.to = (center, zoom);
+        }
     }
 
     pub fn stop(&mut self) {

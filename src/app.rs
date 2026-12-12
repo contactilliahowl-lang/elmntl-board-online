@@ -23,9 +23,11 @@ use crate::tools::ToolState;
 use crate::ui;
 use crate::video::{self, DecodeSession, JobResult, Tier, VideoJobs, VideoSource};
 
+mod follow;
 mod inspect;
 mod studio;
 mod sync;
+pub use follow::Follow;
 pub use inspect::{Entry, InspectAction, Inspector};
 #[cfg(test)]
 pub use inspect::FileRow;
@@ -316,6 +318,8 @@ pub struct App {
     pub join: Option<JoinDialog>,
     /// After joining a board: "Save it on this PC now?" (board name).
     pub save_prompt: Option<String>,
+    /// Whose view we're following.
+    pub follow: Option<Follow>,
     /// The files inspector popup.
     pub inspector: Option<Inspector>,
     pub profile: crate::online::Profile,
@@ -480,6 +484,7 @@ impl App {
             test: None,
             join: None,
             save_prompt: None,
+            follow: None,
             inspector: None,
             profile,
             updater: crate::update::Updater::new(),
@@ -697,7 +702,7 @@ impl App {
         self.pump_video_jobs();
         self.pump_save();
         self.update_tab_fade();
-        let moving = self.motion.tick(&mut self.camera);
+        let moving = self.tick_view();
         self.pump_inbox();
         self.pump_grab();
         self.pump_cuts();
@@ -988,7 +993,10 @@ impl App {
             self.inspect(i);
         }
         if let Some(id) = a.go_to_peer {
-            self.go_to_peer(id);
+            self.follow_peer(id);
+        }
+        if a.stop_following {
+            self.stop_following();
         }
         if let Some(link) = a.copy_link {
             self.copy_link(link);
