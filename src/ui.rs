@@ -1677,6 +1677,21 @@ pub(crate) fn bar_button(ui: &mut egui::Ui, label: &str, accent: bool) -> egui::
 /// People in the online bar; more are only counted.
 const SHOWN_PEERS: usize = 10;
 
+/// Like `bar_button`, for deleting: turns red under the mouse (half see-through red, red text).
+pub(crate) fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    const RED: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
+    let ctx = ui.ctx().clone();
+    let size = galley(&ctx, label, theme::rubik(14.0), theme::WHITE).size();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(size.x + 22.0, 28.0), egui::Sense::click());
+    let t = hover_t(&ctx, &resp);
+    let color = theme::lerp_color(theme::WHITE, RED, t);
+    let p = ui.painter();
+    p.rect_filled(rect, 8.0, theme::BUTTON_FILL.gamma_multiply(0.6 * (1.0 - t)));
+    p.rect_filled(rect, 8.0, Color32::from_rgba_unmultiplied(0xc8, 0x1e, 0x2d, (127.0 * t) as u8));
+    p.galley(rect.center() - size * 0.5, galley(&ctx, label, theme::rubik(14.0), color), color);
+    resp
+}
+
 /// Top centre while the showing board is online: state, who's here, and its actions.
 fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
     use crate::app::Link;

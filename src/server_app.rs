@@ -26,7 +26,7 @@ use crate::online::config::ServerConfig;
 use crate::online::server::{self, Server, Status};
 use crate::online::{net, proto};
 use crate::theme;
-use crate::ui::bar_button;
+use crate::ui::{bar_button, danger_button};
 use crate::update::{self, State, Updater};
 
 const TITLE: &str = "ELMNTL Board Server";
@@ -659,7 +659,7 @@ impl ServerApp {
                         s.set_archived(&b.id, true);
                     }
                 }
-                if bar_button(ui, "Delete", false).on_hover_text("Remove it and its files from this PC").clicked() {
+                if danger_button(ui, "Delete").on_hover_text("Remove it and its files from this PC").clicked() {
                     self.confirm = Some(Confirm::Delete { id: b.id.clone(), name: b.name.clone(), bytes: b.bytes });
                 }
             }
@@ -724,7 +724,8 @@ impl ServerApp {
             ui.label(text(title, 17.0, theme::WHITE));
             ui.label(text(body, 14.0, theme::GREY));
             ui.horizontal(|ui| {
-                if bar_button(ui, yes, true).clicked() {
+                let delete = matches!(c, Confirm::Delete { .. });
+                if (if delete { danger_button(ui, yes) } else { bar_button(ui, yes, true) }).clicked() {
                     answer = Some(true);
                 }
                 if bar_button(ui, "Cancel", false).clicked() {
