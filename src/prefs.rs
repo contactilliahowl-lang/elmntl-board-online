@@ -75,16 +75,14 @@ macro_rules! png {
 }
 
 /// The first one is everybody's until they pick another (and for ones this version doesn't know).
-pub static SKINS: [Skin; 8] = [
+pub static SKINS: [Skin; 6] = [
     Skin { id: "arrow", name: "Arrow", png: png!("arrow"), tip: [2.0, 2.0], tinted: true },
     // (Illia's own.)
     Skin { id: "block", name: "Block", png: png!("block"), tip: [0.5, 0.5], tinted: true },
     Skin { id: "cat", name: "Cat", png: png!("cat"), tip: [4.1, 0.6], tinted: true },
+    Skin { id: "paw", name: "Paw", png: png!("paw"), tip: [10.0, 0.3], tinted: false },
+    Skin { id: "palochka", name: "Palochka", png: png!("palochka"), tip: [3.5, 0.4], tinted: false },
     Skin { id: "round", name: "Round", png: png!("round"), tip: [2.6, 2.6], tinted: true },
-    Skin { id: "pixel", name: "Pixel", png: png!("pixel"), tip: [2.0, 2.0], tinted: true },
-    Skin { id: "pencil", name: "Pencil", png: png!("pencil"), tip: [2.5, 2.5], tinted: true },
-    Skin { id: "spark", name: "Spark", png: png!("spark"), tip: [16.0, 16.0], tinted: true },
-    Skin { id: "target", name: "Target", png: png!("target"), tip: [16.0, 16.0], tinted: true },
 ];
 
 pub fn skin(id: Option<&str>) -> &'static Skin {
@@ -279,7 +277,7 @@ fn profile(app: &mut App, ui: &mut egui::Ui, d: &mut Dialog) {
     let now = skin(app.profile.skin.as_deref()).id;
     ui.horizontal_wrapped(|ui| {
         for s in &SKINS {
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(54.5, 74.0), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(75.0, 74.0), Sense::click());
             let on = s.id == now;
             let t = hover_t(ui.ctx(), &resp);
             let p = ui.painter();
