@@ -433,7 +433,7 @@ impl App {
 
     /// ELMNTL_TEST_JOIN=<link>, ELMNTL_TEST_SHARE=1 (the board from the command line),
     /// ELMNTL_TEST_OPEN=<board name>[;<name>...] (as soon as a studio lists them),
-    /// ELMNTL_TEST_MENU=file|join (open that, 3 s after the start),
+    /// ELMNTL_TEST_MENU=file|join|update (open that / click Check for updates, 3 s after the start),
     /// ELMNTL_TEST_ADD=<file> (put it on the showing live board),
     /// ELMNTL_TEST_GRAB=<link> (download it onto the showing live board),
     /// ELMNTL_TEST_VIEW=<x>,<y>,<zoom> (look there, 3 s after the start),
@@ -485,7 +485,10 @@ impl App {
             && let Some(m) = t.menu.take()
         {
             self.save_prompt = None;
-            self.file_menu_open = m == "file";
+            self.file_menu_open = m == "file" || m == "update";
+            if m == "update" {
+                self.updater.ask();
+            }
             if m == "join" {
                 self.open_join_dialog(String::new());
             }

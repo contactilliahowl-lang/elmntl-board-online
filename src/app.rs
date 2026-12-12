@@ -315,6 +315,8 @@ pub struct App {
     pub profile: crate::online::Profile,
     /// App updates from GitHub Releases.
     pub updater: crate::update::Updater,
+    /// The welcome screen, until it has dissolved.
+    pub splash: Option<crate::splash::Splash>,
 }
 
 /// Tiny per-frame stage timer (only reported in the debug log for slow frames).
@@ -474,7 +476,12 @@ impl App {
             save_prompt: None,
             profile,
             updater: crate::update::Updater::new(),
+            splash: crate::splash::Splash::at_launch(),
         };
+        if app.splash.is_some() && app.blur.is_some() {
+            let gpu = crate::splash::SplashGpu::new(&app.gpu.device, app.gpu.config.format);
+            app.egui_renderer.callback_resources.insert(gpu);
+        }
 
         // Reopen the boards that were open when the app was last closed.
         app.load_studios();
@@ -524,7 +531,38 @@ impl App {
     // Events
     // -----------------------------------------------------------------------
 
+    /// While the welcome screen is there, the first press only dissolves it.
+    fn splash_takes(&mut self, event: &WindowEvent) -> bool {
+        use winit::event::{ElementState::Pressed, TouchPhase};
+        use winit::keyboard::{Key, NamedKey as N};
+        let Some(s) = &mut self.splash else { return false };
+        match event {
+            // (Alt+Tab, Win, screenshots aren't meant for us. Synthetic: held down before we came.)
+            WindowEvent::KeyboardInput { event: k, is_synthetic, .. } => {
+                let modifier = matches!(
+                    k.logical_key,
+                    Key::Named(N::Alt | N::AltGraph | N::Control | N::Shift | N::Super | N::PrintScreen)
+                );
+                let other = modifier || self.mods.alt_key() || self.mods.super_key();
+                k.state == Pressed && !k.repeat && !is_synthetic && !other && s.dismiss()
+            }
+            WindowEvent::MouseInput { state: Pressed, .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Touch(winit::event::Touch { phase: TouchPhase::Started, .. }) => s.dismiss(),
+            // Files were dropped, or there may be something to answer: get out of the way.
+            WindowEvent::DroppedFile(_) | WindowEvent::CloseRequested => {
+                s.dismiss();
+                false
+            }
+            _ => false,
+        }
+    }
+
     pub fn on_window_event(&mut self, _event_loop: &ActiveEventLoop, event: WindowEvent) {
+        if self.splash_takes(&event) {
+            self.window.request_redraw();
+            return;
+        }
         let response = self.egui_state.on_window_event(&self.window, &event);
         if response.repaint {
             self.window.request_redraw();
@@ -664,6 +702,14 @@ impl App {
         stages.mark("prep");
 
         self.animating = false;
+        if let Some(s) = &mut self.splash {
+            s.tick(dt);
+            self.animating = s.animating();
+            if s.done() {
+                self.splash = None;
+                self.egui_renderer.callback_resources.remove::<crate::splash::SplashGpu>();
+            }
+        }
         if moving
             || self.grab.busy()
             || !self.cut_jobs.is_empty()
@@ -787,6 +833,12 @@ impl App {
         if let Some(blur) = &self.blur {
             blur.run(device, &mut encoder, &view);
         }
+        if let Some(s) = &self.splash
+            && let Some(g) = self.egui_renderer.callback_resources.get_mut::<crate::splash::SplashGpu>()
+        {
+            let size = (self.gpu.config.width, self.gpu.config.height);
+            g.run(device, queue, &mut encoder, &view, size, s.look());
+        }
         // UI pass: egui on top, into the plain view.
         {
             let mut pass = encoder
@@ -830,6 +882,10 @@ impl App {
     }
 
     fn run_actions(&mut self, a: ui::UiActions) {
+        if a.check_updates {
+            self.updater.ask();
+            self.file_menu_open &= !self.updater.popup;
+        }
         if a.new_board {
             self.new_board();
         }

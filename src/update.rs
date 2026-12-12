@@ -54,6 +54,17 @@ pub struct Updater {
     pub popup: bool,
     /// When "Later" was clicked.
     later_at: Option<Instant>,
+    /// "Check for updates" was clicked: what to say about it, and since when.
+    asked: Option<(Asked, Instant)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Asked {
+    Checking,
+    Newest,
+    Failed,
+    /// This copy doesn't update itself.
+    Off,
 }
 
 pub fn enabled() -> bool {
@@ -83,7 +94,7 @@ impl Updater {
             }
         }
         let _ = std::fs::remove_dir_all(work_dir());
-        Updater { state: State::Idle, rx: None, next_check: enabled().then(|| Instant::now() + FIRST_CHECK), popup: false, later_at: None }
+        Updater { state: State::Idle, rx: None, next_check: enabled().then(|| Instant::now() + FIRST_CHECK), popup: false, later_at: None, asked: None }
     }
 
     /// Call every frame. Returns a message for the user when something happened.
@@ -106,7 +117,8 @@ impl Updater {
             Done::Checked(Ok(Some((version, url, size)))) => {
                 let new = !matches!(&self.state, State::Available { version: v, .. } if *v == version);
                 self.state = State::Available { version: version.clone(), url, size };
-                if new || self.later_at.is_some_and(|t| t.elapsed() >= ASK_AGAIN) {
+                let asked = self.asked.take().is_some_and(|(a, _)| a == Asked::Checking);
+                if new || asked || self.later_at.is_some_and(|t| t.elapsed() >= ASK_AGAIN) {
                     self.popup = true;
                     self.later_at = None;
                 }
@@ -114,10 +126,12 @@ impl Updater {
             }
             Done::Checked(Ok(None)) => {
                 log::info!("update check: up to date");
+                self.answer(Asked::Newest);
                 None
             }
             Done::Checked(Err(e)) => {
                 log::warn!("update check failed: {e}");
+                self.answer(Asked::Failed);
                 None // quiet: no internet etc.
             }
             Done::Installed(Ok(version)) => {
@@ -143,6 +157,47 @@ impl Updater {
         if enabled() && self.rx.is_none() {
             self.next_check = Some(Instant::now());
             self.later_at = self.later_at.and(Instant::now().checked_sub(ASK_AGAIN));
+        }
+    }
+
+    /// "Check for updates" clicked. A version that's known already is offered right away.
+    pub fn ask(&mut self) {
+        if matches!(self.state, State::Available { .. }) {
+            self.popup = true;
+            return;
+        }
+        if !matches!(self.state, State::Idle) || self.checking() {
+            return;
+        }
+        if !enabled() {
+            self.asked = Some((Asked::Off, Instant::now()));
+            return;
+        }
+        // (A check that's on its way already answers this one too.)
+        self.asked = Some((Asked::Checking, Instant::now()));
+        self.check_now();
+    }
+
+    fn answer(&mut self, a: Asked) {
+        if self.checking() {
+            self.asked = Some((a, Instant::now()));
+        }
+    }
+
+    fn checking(&self) -> bool {
+        matches!(self.asked, Some((Asked::Checking, _)))
+    }
+
+    /// The "Check for updates" button's text: the answer stays on it for a while.
+    pub fn ask_label(&self) -> &'static str {
+        match self.asked {
+            Some((Asked::Checking, _)) => "Checking for updates...",
+            Some((a, t)) if t.elapsed() < Duration::from_secs(20) => match a {
+                Asked::Newest => "You have the newest version",
+                Asked::Failed => "Couldn't check, try again",
+                _ => "This copy doesn't update itself",
+            },
+            _ => "Check for updates",
         }
     }
 
@@ -364,6 +419,34 @@ pub fn restart_if_asked() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asking_for_updates_gets_an_answer() {
+        let mut u = Updater { state: State::Idle, rx: None, next_check: None, popup: false, later_at: None, asked: None };
+        let answer = |u: &mut Updater, d: Done| {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            tx.send(d).unwrap();
+            u.rx = Some(rx);
+            u.poll();
+        };
+        answer(&mut u, Done::Checked(Ok(None)));
+        assert_eq!(u.ask_label(), "Check for updates", "nobody asked");
+        for (d, label) in [(Ok(None), "You have the newest version"), (Err("no internet".to_string()), "Couldn't check, try again")] {
+            u.asked = Some((Asked::Checking, Instant::now()));
+            assert_eq!(u.ask_label(), "Checking for updates...");
+            answer(&mut u, Done::Checked(d));
+            assert_eq!(u.ask_label(), label);
+        }
+        // Found: the popup opens, also if "Later" was clicked for this one before.
+        u.state = State::Available { version: "9.0.0".into(), url: String::new(), size: 1 };
+        u.later();
+        u.asked = Some((Asked::Checking, Instant::now()));
+        answer(&mut u, Done::Checked(Ok(Some(("9.0.0".into(), String::new(), 1)))));
+        assert!(u.popup);
+        u.later();
+        u.ask(); // known already
+        assert!(u.popup);
+    }
 
     #[test]
     fn versions_compare() {

@@ -68,6 +68,7 @@ pub struct UiActions {
     pub go_to_peer: Option<u32>,
     /// "Update to Vx" clicked.
     pub update: bool,
+    pub check_updates: bool,
 }
 
 impl UiActions {
@@ -102,6 +103,7 @@ impl UiActions {
             || self.copy_link.is_some()
             || self.go_to_peer.is_some()
             || self.update
+            || self.check_updates
     }
 }
 
@@ -180,8 +182,27 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
         painter.text(r.center(), Align2::CENTER_CENTER, "Drop to add to board", theme::rubik(22.0), theme::WHITE);
     }
 
-    ctx.set_cursor_icon(cursor_icon(app));
+    ctx.set_cursor_icon(if app.splash.is_some() { egui::CursorIcon::Default } else { cursor_icon(app) });
+    draw_splash(app, &ctx);
     actions
+}
+
+/// The welcome screen, over everything (splash.rs).
+fn draw_splash(app: &App, ctx: &egui::Context) {
+    let Some(s) = &app.splash else { return };
+    let look = s.look();
+    let r = ctx.content_rect();
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Debug, egui::Id::unique("splash")));
+    if app.glass_tex.is_some() {
+        p.add(egui_wgpu::Callback::new_paint_callback(r, crate::splash::Paint));
+    } else {
+        p.rect_filled(r, 0.0, theme::BG32.gamma_multiply(look.dark)); // (this graphics card can't blur)
+    }
+    if look.text > 0.0 {
+        let size = (r.width() * 0.0213).clamp(22.0, 48.0);
+        let g = galley(ctx, s.text, theme::rubik(size), theme::WHITE);
+        p.add(egui::epaint::TextShape::new(r.center() - g.size() * 0.5, g, theme::WHITE).with_opacity_factor(look.text));
+    }
 }
 
 /// Text laid out on one line.
@@ -385,6 +406,9 @@ fn draw_file_panel(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
                 {
                     actions.get_extension = true;
                     app.file_menu_open = false;
+                }
+                if row(ui, app.updater.ask_label(), concat!("V", env!("CARGO_PKG_VERSION")), false).clicked() {
+                    actions.check_updates = true; // (the menu stays: the answer shows right here)
                 }
                 let line = |ui: &mut egui::Ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::new(width, 19.0), egui::Sense::hover());
@@ -1842,6 +1866,7 @@ fn draw_update_popup(app: &mut App, ctx: &egui::Context, actions: &mut UiActions
     if !app.updater.popup {
         return;
     }
+    app.file_menu_open = false;
     let version = match &app.updater.state {
         State::Available { version, .. } => Some(version.clone()),
         State::Downloading { .. } | State::Installed => None,

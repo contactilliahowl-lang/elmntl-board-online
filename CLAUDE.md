@@ -23,6 +23,17 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
   `studio.json` (boards folder, so choosing the same folder again keeps the link). Only
   "Reset link" changes the code. `online/config.rs` also has `studios.json` (joined) and
   `shared.json` (.elmb path + fingerprint -> board id, for "Open live version").
+- **Welcome screen** (`splash.rs` + `shaders/splash.wgsl`, Illia's design): at every launch the
+  board is dark and very blurred with a greeting by the PC's clock (5-12 morning, 12-18 day,
+  18-23 evening, 23-5 late night). Any key, click or scroll dissolves it in 1.6 s (that press isn't
+  passed on; Alt/Ctrl/Shift/Win and Alt+Tab don't count). The blur really shrinks: `SplashGpu`
+  makes the two blur strengths around the current one each frame (16-bit textures + dither
+  against banding) and egui draws it as its top layer through a wgpu callback. The sharp board
+  + HUD only show through below the weakest blur, so nothing ghosts. Steps are capped at 1/30 s
+  per frame, so a hitch doesn't make it jump. Test copies show it only with
+  `ELMNTL_TEST_SPLASH=<hour>[,<seconds since the press>]` (the second one freezes it).
+- **Check for updates**: row in the File menu, button in the server window (`Updater::ask`,
+  `ask_label`: the answer shows on the button itself). Found = the update popup opens.
 - Server window, boards that aren't shared: **Share again / Archive / Delete**. Archive =
   `BoardStore.archived` (hidden under "Archived (n)", never shared; Restore or sharing takes
   it out). Delete asks first, then renames the folder to `.deleted-<random>` (all or nothing:

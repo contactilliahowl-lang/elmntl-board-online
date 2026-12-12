@@ -322,11 +322,14 @@ impl ServerApp {
             self.root = p.unwrap_or_else(|| self.root.clone());
             self.picking = None;
         }
-        // ELMNTL_TEST_SERVER=archive|delete (test copies): show that, to look at it.
+        // ELMNTL_TEST_SERVER=archive|delete|update (test copies): show that, to look at it.
         if crate::ffmpeg::test_copy()
             && let Ok(what) = std::env::var("ELMNTL_TEST_SERVER")
         {
             self.archive_open = true;
+            if what == "update" && self.updater.ask_label() == "Check for updates" {
+                self.updater.ask();
+            }
             if what == "delete"
                 && self.confirm.is_none()
                 && let Some(b) = self.status.boards.iter().find(|b| !b.shared)
@@ -610,29 +613,40 @@ impl ServerApp {
                 if bar_button(ui, "Quit server", false).clicked() {
                     self.ask_quit();
                 }
-                match &self.updater.state {
-                    State::Available { version, .. } => {
-                        if bar_button(ui, &format!("Update to V{version}"), true)
-                            .on_hover_text("Takes a few seconds; everyone reconnects by themselves")
-                            .clicked()
-                        {
-                            self.update_tried = Some(Instant::now());
-                            self.updater.start_install();
+            });
+            ui.horizontal(|ui| {
+                ui.set_min_height(28.0);
+                let mut on = self.autostart;
+                if ui.checkbox(&mut on, text("Start with Windows", 14.0, theme::WHITE)).changed() {
+                    match crate::install::set_autostart(on.then(exe).as_deref()) {
+                        Ok(()) => self.autostart = on,
+                        Err(e) => log::warn!("server: couldn't change Start with Windows: {e}"),
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    match &self.updater.state {
+                        State::Available { version, .. } => {
+                            if bar_button(ui, &format!("Update to V{version}"), true)
+                                .on_hover_text("Takes a few seconds; everyone reconnects by themselves")
+                                .clicked()
+                            {
+                                self.update_tried = Some(Instant::now());
+                                self.updater.start_install();
+                            }
+                        }
+                        State::Downloading { .. } => {
+                            let p = self.updater.progress().unwrap_or(0.0) * 100.0;
+                            ui.label(text(format!("Updating {p:.0}%"), 13.0, theme::LILAC));
+                        }
+                        _ => {
+                            if bar_button(ui, self.updater.ask_label(), false).clicked() {
+                                self.updater.ask();
+                            }
                         }
                     }
-                    State::Downloading { .. } => {
-                        ui.label(text(format!("Updating {:.0}%", self.updater.progress().unwrap_or(0.0) * 100.0), 13.0, theme::LILAC));
-                    }
-                    _ => {}
-                }
+                    ui.label(text(concat!("V", env!("CARGO_PKG_VERSION")), 13.0, theme::GREY));
+                });
             });
-            let mut on = self.autostart;
-            if ui.checkbox(&mut on, text("Start with Windows", 14.0, theme::WHITE)).changed() {
-                match crate::install::set_autostart(on.then(exe).as_deref()) {
-                    Ok(()) => self.autostart = on,
-                    Err(e) => log::warn!("server: couldn't change Start with Windows: {e}"),
-                }
-            }
         });
     }
 

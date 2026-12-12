@@ -37,6 +37,7 @@ mod theme;
 mod render;
 mod server_app;
 mod tools;
+mod splash;
 mod ui;
 mod install;
 mod update;
