@@ -9,7 +9,7 @@
 use crate::blur::{Kawase, Level};
 
 /// From the press until it's gone.
-const OUT_SECS: f32 = 1.6;
+const OUT_SECS: f32 = 1.07;
 /// The greeting fades in.
 const TEXT_IN_SECS: f32 = 0.9;
 /// A slow frame (big pictures arriving) doesn't make the animation jump.
@@ -337,7 +337,7 @@ mod tests {
             assert!(last.dark - l.dark < 0.06 && last.text - l.text < 0.06 && last.blur - l.blur < 0.06, "no jumps");
             (last, frames) = (l, frames + 1);
         }
-        assert!(frames >= 44);
+        assert!(frames >= 30);
         assert!(last.dark < 0.001 && last.text < 0.001 && last.blur == 0.0);
     }
 

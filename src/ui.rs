@@ -153,27 +153,6 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
         app.show_help = open;
     }
 
-    // Empty-board hint.
-    if app.board.is_empty() && !app.hovering_files {
-        egui::Area::new(egui::Id::unique("hint")).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).interactable(false).show(
-            &ctx,
-            |ui| {
-                ui.set_max_width(1400.0); // areas start from last frame's size; don't wrap
-                ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new("Drop images, GIFs or videos here").font(theme::rubik(18.0)).color(theme::WHITE));
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "or paste with {cmd}+V (images, files, text, or a post link to download) · open a board with {cmd}+O · scroll to zoom · middle/right-drag or Space+drag to pan · F1 for all shortcuts"
-                        ))
-                        .font(theme::rubik(13.0))
-                        .color(theme::GREY),
-                    );
-                });
-            },
-        );
-    }
-
     if app.hovering_files {
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
         let r = ctx.content_rect().shrink(10.0);

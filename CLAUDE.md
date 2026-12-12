@@ -25,7 +25,7 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
   `shared.json` (.elmb path + fingerprint -> board id, for "Open live version").
 - **Welcome screen** (`splash.rs` + `shaders/splash.wgsl`, Illia's design): at every launch the
   board is dark and very blurred with a greeting by the PC's clock (5-12 morning, 12-18 day,
-  18-23 evening, 23-5 late night). Any key, click or scroll dissolves it in 1.6 s (that press isn't
+  18-23 evening, 23-5 late night). Any key, click or scroll dissolves it in 1.07 s (that press isn't
   passed on; Alt/Ctrl/Shift/Win and Alt+Tab don't count). The blur really shrinks: `SplashGpu`
   makes the two blur strengths around the current one each frame (16-bit textures + dither
   against banding) and egui draws it as its top layer through a wgpu callback. The sharp board
