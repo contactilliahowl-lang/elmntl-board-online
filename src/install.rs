@@ -125,6 +125,22 @@ pub fn make_shortcuts(dir: &Path) -> Result<(), String> {
     run(c)
 }
 
+/// The board server was set up on this PC: its Start menu shortcut.
+pub fn server_shortcut(exe: &Path, icon: &Path) -> Result<(), String> {
+    let mut c = hidden("powershell.exe");
+    c.env("ELMNTL_EXE", exe).env("ELMNTL_DIR", exe.parent().unwrap_or(exe)).env("ELMNTL_ICON", icon);
+    c.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$s = New-Object -ComObject WScript.Shell; \
+         $l = $s.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs')) 'ELMNTL Board Server.lnk')); \
+         $l.TargetPath = $env:ELMNTL_EXE; $l.Arguments = '--server'; $l.WorkingDirectory = $env:ELMNTL_DIR; \
+         $l.IconLocation = $env:ELMNTL_ICON; $l.Description = 'Keeps shared boards online'; $l.Save()",
+    ]);
+    run(c)
+}
+
 fn remove_shortcuts() {
     let mut c = hidden("powershell.exe");
     c.args([

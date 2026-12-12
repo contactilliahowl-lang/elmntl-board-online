@@ -169,6 +169,9 @@ This folder also works as is: double-click "ELMNTL Board Online.exe" (it can liv
 - Drop images, GIFs and videos onto the board, or paste with Ctrl+V.
 - Save with Ctrl+S, send the .elmb file. Open boards with Ctrl+O or by dropping them in.
 - F1 shows all shortcuts.
+- Work together live: File > Join studio and paste the studio link (once).
+- To host boards yourself: File > Share online. The board server keeps running by the clock
+  when the app is closed.
 
 If Windows SmartScreen says "Windows protected your PC": click "More info" -> "Run anyway"
 (the app isn't code-signed).

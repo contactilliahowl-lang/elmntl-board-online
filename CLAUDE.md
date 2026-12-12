@@ -4,46 +4,50 @@
 ELMNTL Board (local version stays in `E:\ELMNTL_WORKS\BOARD WORKSPACE`, don't touch it from
 here). Differences: exe `elmntl-board-online.exe`, window/title/shortcut "ELMNTL Board
 Online", own settings folder `%LOCALAPPDATA%\ELMNTL Board Online` (`ffmpeg::app_dir()`:
-recent, session, profile, hosting codes); heavy caches (ffmpeg, proxies, crops) stay shared
+recent, session, profile, studios, server); heavy caches (ffmpeg, proxies, crops) stay shared
 in `%LOCALAPPDATA%\ELMNTL Board` (`ffmpeg::cache_dir()`, content-hashed). `.elmb` files still
 open in the local app. dev-run.ps1 / link-dev-build.ps1 / build-portable.ps1 here use the
 online names. Everything below that says ELMNTL Board applies to both.
 
-## Online boards (this version only)
-- `src/online/`: `proto.rs` (TCP frames: u32 len + kind 0 JSON `Msg` / kind 1 media chunk;
-  `ItemRec`, `MediaInfo`, `apply_ops`, invite links `elmntl://ip:port/CODE`), `server.rs`
-  (host's server: one core thread owns the master copy (items + media list), relays changes,
-  stores guests' uploads in the board's media folder, streams media from disk in 256 KB
-  pieces; guests wait until the host's app sends `HostReady`), `client.rs` (`Conn`: connect
-  thread, reader writes downloads straight to disk as `.part`, uploads stream from disk),
-  `mod.rs` (`Outbox`: ctrl queue first, bounded bulk queue for media = flat memory;
-  `Profile` {name, tag}; stable per-board `hosting_code`; `reachable_addresses` (LAN +
-  Tailscale 100.64/10 via UDP-connect trick); `team_root` = Documents\ELMNTL Board Online).
-- `src/app/sync.rs` (child module of app.rs, sees App's private fields): `Online` session
-  (one at a time, tied to a tab id `doc`; only syncs while that tab is showing). Host's own
-  app connects over localhost with a token and points the server at its local files (no
-  copy). Each frame `pump_online` diffs the board vs `base` (what the host knows) and sends
-  `Ops` (≤30/s); remote `Remote` ops go through `Board::apply_remote` (also patches undo
-  snapshots); items with an unacked change of ours ignore the host's older view (Figma
-  style), so all copies converge. Media key = blake3 content hash (hashing thread);
-  downloads nearest-to-view first, 2 at a time. Cursors 20/s, eased.
-- Item ids are stable and saved in `.elmb` (`ItemRec.id`, `Board::insert_with_id`); every
-  app makes new ids in its own range `profile.tag << 40` (`board::set_id_tag`).
-- Guests: joined board opens as a **team tab** (`Doc.team`/`App.team`: tab without a file,
-  never "dirty", never asks to save) whose copy lives in `Documents\ELMNTL Board
-  Online\<board>\` (media files + `team.json` with base + current items, saved every 5 s,
-  on switch/quit/disconnect). Offline (host gone / "Go offline" / opened from Join dialog's
-  team copies list) they keep working; **Push update to main** reconnects, applies their
-  changes vs base on top of the host's board (last write wins per item); **Save local copy**
-  = .elmb copy (board stays a team copy).
-- UI: File menu "Share online"/"Stop sharing", "Join online board" (dialog: invite, name,
-  team copies); top-centre online bar (state, people, Copy invite / Stop / Go offline /
-  Push / Save local copy); peers' cursors; notification "getting media from the host".
-  Ctrl+V of an `elmntl://` link opens the join dialog.
-- Test hooks: `ELMNTL_PROFILE=x` (other profile), `ELMNTL_HOST=<file>` (share on start,
-  write invite), `ELMNTL_JOIN=<invite|file>`. Run two exes with these + `RUST_LOG` and
-  stderr redirected; capture both windows with PrintWindow. ELMNTL_HOST also copies the
-  invite to the clipboard.
+## Online boards (this version only), since v0.5.0
+Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
+- **ELMNTL Board Server** (`src/server_app.rs`): hosting is its own process, so closing,
+  updating or rebuilding the app drops nobody. Same exe with `--server [--tray]`, but run
+  from its own copy `<app_dir>\server\ELMNTL Board Server.exe` (refreshed by `launch()`
+  when it isn't running, never to an older version). Window + tray icon; closing the window
+  frees window and GPU and keeps serving. One per user: `server\server.lock`; other
+  processes drop a file `server\show` / `server\quit` (polled every second). Port 47800
+  only, never another one; if taken it names the program and retries. Updates itself from
+  GitHub when nobody has a board open.
+- **One permanent link** `elmntl://<address>/<10-char code>`: `server.json` (app_dir) and
+  `studio.json` (boards folder, so choosing the same folder again keeps the link). Only
+  "Reset link" changes the code. `online/config.rs` also has `studios.json` (joined) and
+  `shared.json` (.elmb path + fingerprint -> board id, for "Open live version").
+- `src/online/`: `proto.rs` (protocol 3), `store.rs` (a folder per board: `board.json`,
+  media, `.parts` = unfinished files, hourly `backups`), `server.rs` (one core thread),
+  `client.rs` (`Conn`), `net.rs` (office search over UDP, public address + reachability
+  check, who uses a port). Transfers continue where they stopped, checked by blake3.
+- `src/app/studio.rs`: a light "lobby" connection per studio (board list + people), join,
+  share. `src/app/sync.rs`: one `Online` session per tab (`App.online` / `Doc.online`);
+  hidden tabs tick through `in_tab` with `in_background` set. Reconnects for ever (max 15 s
+  apart); link reset / not shared / app too old stop it until the studio lists the board
+  again. A change counts as safe only after the server's `Saved` (it's on disk); until then
+  it stays in `unsaved` and goes on top after a reconnect (`merge_offline`, unit-tested).
+  An item whose media can't be sent yet must never look deleted (`send_changes`).
+- Live tabs are team copies in `Documents\ELMNTL Board Online\<board>\` (media +
+  `team.json`), reopened on launch (`SessionTab.live`). On the server's PC the app reads
+  media from the server's folder. Disconnect = offline copy; Push = reconnect + merge.
+  The shared .elmb itself stays as it was.
+- Item ids are stable and saved in `.elmb`; every app makes new ids in its own range
+  `profile.tag << 40` (`board::set_id_tag`). `Board::edits` counts every change (team copies
+  save by it), `revision` only undoable steps.
+- Logs: `<app_dir>\logs\app.log` + `server.log` (`logfile.rs`, 2 MB + one old, no codes).
+- **Testing with real copies:** `ELMNTL_DATA_DIR=<dir>` (own settings, caches, documents;
+  listens on 127.0.0.1 only, no focus stealing, no update/public checks), `ELMNTL_PORT`,
+  `ELMNTL_TEST_JOIN/SHARE/OPEN/ADD/NOTES/MENU` (see `studio::test_hooks`). Never test on
+  the real data folders or port.
+- Windows Firewall asks once when the server first starts (Allow). Illia's router forwards
+  47800 to his PC.
 - **App updates (GitHub)**: public repo `contactilliahowl-lang/elmntl-board-online` (Illia
   chose public on 2026-12-11, Guaruja font included, his call). `src/update.rs`: checks
   `releases/latest` a few s after start + every 6 h (curl, no token), "Update to Vx" lilac
@@ -65,12 +69,6 @@ online names. Everything below that says ELMNTL Board applies to both.
   `exe --uninstall` (keeps boards). The app updates DisplayVersion on launch when installed.
   `ELMNTL_SETUP_TEST_DIR=<dir>` = unpack only (for checks: this session's %LOCALAPPDATA%/HKCU
   are virtualized, so real installs must be tested by Illia).
-- Online links hold several addresses (`ip:port,ip:port`), tried in parallel; heartbeat
-  `Ping` every 4 s, 20 s silence = gone (protocol VERSION 2); dropped sessions reconnect by
-  themselves (`Online::auto`), Disconnect stops that; a host that quits while sharing
-  shares again on next launch (`sharing.json`); joining asks to save a copy (`save_prompt`).
-- Windows Firewall asks once when hosting starts (Allow on private networks). Remote
-  teammates need the same network or Tailscale.
 
 Infinite-canvas moodboard app (like PureRef/Miro) built for Illia (creative director of
 ELMNTL WORKS, a design studio doing esports/broadcast visuals). Main use: collecting

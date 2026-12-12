@@ -133,8 +133,9 @@ If he opens a live board while the server is off, the app offers "Start server".
 - It updates by itself when nobody is connected, otherwise from a button. A server restart
   takes a few seconds and everyone reconnects.
 - Versions that can't talk to each other say which side has to update.
-- `dev-run.ps1` must never stop the server. Illia's server runs from the installed copy, the
-  test build from the project folder.
+- `dev-run.ps1` must never stop the server. The server runs from its own copy of the program
+  (`%LOCALAPPDATA%\ELMNTL Board Online\server\ELMNTL Board Server.exe`), refreshed from the
+  app when it's started, so builds, the installer and app updates never hit a file in use.
 
 **Log:** the app and the server each write a small log of connects, drops and reasons (no
 codes), kept to a few MB. Open folder leads to it.

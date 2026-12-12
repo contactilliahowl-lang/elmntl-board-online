@@ -24,7 +24,8 @@ fn proof(tag: &[u8; 8], code: &str, nonce: &[u8]) -> [u8; 32] {
 
 /// Answer searches on our port until `stop`. `code` is asked each time (it can be reset).
 pub fn serve_lan(port: u16, code: Arc<dyn Fn() -> String + Send + Sync>, stop: Arc<AtomicBool>) {
-    let sock = match UdpSocket::bind(("0.0.0.0", port)) {
+    let ip = if crate::ffmpeg::test_copy() { "127.0.0.1" } else { "0.0.0.0" };
+    let sock = match UdpSocket::bind((ip, port)) {
         Ok(s) => s,
         Err(e) => {
             log::warn!("server: the office search is off: {e}");

@@ -448,7 +448,7 @@ impl App {
 
     /// Status text about a live board; from a hidden tab it says which one.
     fn tell(&mut self, on: &Online, msg: String) {
-        if self.in_background && !on.board_name.is_empty() {
+        if self.in_background && !on.board_name.is_empty() && !msg.contains(&on.board_name) {
             self.set_status(format!("{}: {msg}", on.board_name));
         } else {
             self.set_status(msg);
@@ -532,7 +532,7 @@ impl App {
         let items: Vec<Item> = team.items.iter().filter_map(|r| self.item_from_rec(&on, r)).collect();
         self.board.apply_remote(items, &HashSet::new(), None);
         self.saved_revision = self.board.revision;
-        on.team_rev = self.board.revision;
+        on.team_rev = self.board.edits;
         on.changes = changes;
         if team.offline || on.old_copy() {
             on.auto = false;
@@ -583,9 +583,7 @@ impl App {
     pub(super) fn flush_team(&mut self) {
         let Some(mut on) = self.online.take() else { return };
         on.poke();
-        if self.board.revision != on.team_rev {
-            self.save_team(&mut on);
-        }
+        self.save_team(&mut on);
         self.online = Some(on);
     }
 
@@ -672,7 +670,7 @@ impl App {
                 }
             }
         }
-        if on.has_copy() && self.board.revision != on.team_rev {
+        if on.has_copy() && self.board.edits != on.team_rev {
             if on.team_at.elapsed() > TEAM_SAVE_EVERY {
                 self.save_team(on);
             } else if !on.save_soon {
@@ -828,10 +826,10 @@ impl App {
                 let was = on.link == Link::Live;
                 on.lost();
                 if was {
-                    self.tell(on, format!("{reason} - reconnecting..."));
+                    self.tell(on, format!("{} - reconnecting...", plain(&reason)));
                     self.save_team(on);
                 }
-                on.link = Link::Offline(reason.clone());
+                on.link = Link::Offline(plain(&reason).to_string());
                 if on.auto {
                     let d = retry_delay(on.retries + 1, on.local);
                     if was || on.retries < 3 || on.retries % 20 == 0 {
@@ -884,7 +882,12 @@ impl App {
                     on.pending.retain(|_, s| *s > acked);
                 }
             }
-            Msg::Saved { seq } => on.unsaved.retain(|(s, _, _)| *s > seq),
+            Msg::Saved { seq } => {
+                on.unsaved.retain(|(s, _, _)| *s > seq);
+                if on.unsaved.is_empty() {
+                    on.team_rev = u64::MAX; // the copy must not bring these back later
+                }
+            }
             Msg::MediaAdded { media } => {
                 on.announced.insert(media.key.clone());
                 self.placeholder_media(on, &media);
@@ -1244,7 +1247,7 @@ impl App {
         if let Err(e) = r {
             log::warn!("online: couldn't write {}: {e}", path.display());
         }
-        on.team_rev = self.board.revision;
+        on.team_rev = self.board.edits;
         on.team_at = Instant::now();
         self.saved_revision = self.board.revision;
     }
@@ -1258,6 +1261,11 @@ impl App {
 /// An item's place and size, without what it shows.
 fn plain_rec(it: &Item) -> ItemRec {
     ItemRec { id: it.id, media: None, x: it.pos.x, y: it.pos.y, w: it.size.x, h: it.size.y, color: None, note: None }
+}
+
+/// Without the technical part in brackets (that's for the log).
+pub(super) fn plain(reason: &str) -> &str {
+    reason.split(" (").next().unwrap_or(reason)
 }
 
 /// Put a file on the download list.

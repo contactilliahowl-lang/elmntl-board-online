@@ -106,10 +106,13 @@ fn refresh_copy() -> Result<PathBuf, String> {
     Ok(exe)
 }
 
-/// The uninstaller: stop the server and wait until it has saved everything.
+/// The uninstaller: stop the server, wait until it has saved everything, and remove its
+/// copy of the program (its boards and link stay).
 pub fn stop_running() {
     for _ in 0..40 {
         if lock().is_some() {
+            std::thread::sleep(Duration::from_millis(500)); // (the process is just ending)
+            let _ = std::fs::remove_file(exe());
             return;
         }
         ask_running("quit");
@@ -250,6 +253,15 @@ impl ServerApp {
         cfg.save();
         self.cfg = Some(cfg);
         self.start();
+        if cfg!(windows) && !crate::ffmpeg::test_copy() {
+            std::thread::spawn(|| {
+                let icon = folder().join("icon.ico");
+                let _ = std::fs::write(&icon, include_bytes!("../assets/icon.ico"));
+                if let Err(e) = crate::install::server_shortcut(&exe(), &icon) {
+                    log::warn!("server: no Start menu shortcut: {e}");
+                }
+            });
+        }
     }
 
     fn start(&mut self) {
@@ -445,9 +457,9 @@ impl ServerApp {
         ));
         ui.add_space(10.0);
         ui.label(text("Shared boards and their media are kept in", 13.0, theme::GREY));
+        ui.label(text(self.root.display().to_string(), 15.0, theme::WHITE));
         ui.horizontal(|ui| {
-            ui.label(text(self.root.display().to_string(), 15.0, theme::WHITE));
-            if bar_button(ui, "Change", false).clicked() && self.picking.is_none() {
+            if bar_button(ui, "Change folder", false).clicked() && self.picking.is_none() {
                 let (tx, rx) = crossbeam_channel::bounded(1);
                 let wake = self.wake();
                 // (On its own thread: a dialog can't open on one that keeps drawing.)
@@ -506,6 +518,7 @@ impl ServerApp {
         ui.add_space(4.0);
         ui.label(text("Studio link (teammates paste it once)", 13.0, theme::GREY));
         ui.horizontal(|ui| {
+            ui.set_min_height(28.0);
             match &link {
                 Some(l) => {
                     ui.add(egui::Label::new(text(l.as_str(), 15.0, theme::WHITE)).truncate().selectable(true));
@@ -538,7 +551,7 @@ impl ServerApp {
         ui.label(text("Shared boards", 13.0, theme::GREY));
         let list_h = (ui.available_height() - 104.0).max(60.0);
         egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
-            if self.status.boards.is_empty() {
+            if self.status.boards.is_empty() && matches!(self.run, Run::Up(_)) {
                 ui.label(text("None yet. In ELMNTL Board Online, open a board and choose File > Share online.", 14.0, theme::WHITE));
             }
             for b in self.status.boards.clone() {
@@ -571,6 +584,7 @@ impl ServerApp {
         });
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 12.0;
             ui.label(text("Closing this window keeps the server running: its icon is by the clock.", 13.0, theme::GREY));
             ui.horizontal(|ui| {
                 if bar_button(ui, "Open folder", false).clicked()
@@ -844,6 +858,7 @@ impl View {
     fn new(event_loop: &ActiveEventLoop) -> View {
         let attrs = Window::default_attributes()
             .with_title(TITLE)
+            .with_active(!crate::ffmpeg::test_copy())
             .with_window_icon(crate::app::window_icon())
             .with_min_inner_size(winit::dpi::LogicalSize::new(600.0, 420.0))
             .with_inner_size(winit::dpi::LogicalSize::new(680.0, 540.0));

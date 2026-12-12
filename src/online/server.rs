@@ -102,7 +102,7 @@ impl Server {
 
 /// Start the server. The port is used as given, never another one (0 = any, for tests).
 pub fn start(o: Options) -> io::Result<Server> {
-    let listener = TcpListener::bind(("0.0.0.0", o.port))?;
+    let listener = TcpListener::bind((super::listen_on(), o.port))?;
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
     std::fs::create_dir_all(&o.root)?;
@@ -238,6 +238,7 @@ fn handle(mut stream: TcpStream, tx: Sender<Ev>, gate: &Gate) {
     if let Err((kind, reason)) = gate.check(version, &code, ip) {
         log::info!("server: {ip} refused ({kind:?}, app protocol {version})");
         let _ = proto::write_msg(&mut stream, &Msg::Refused { reason, kind });
+        super::close_gently(&stream);
         return;
     }
     let local = ip.is_loopback() && local_token.as_deref() == Some(&gate.token);

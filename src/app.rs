@@ -350,6 +350,7 @@ impl App {
 
         let attrs = Window::default_attributes()
             .with_title("ELMNTL Board Online")
+            .with_active(!ffmpeg::test_copy())
             .with_window_icon(window_icon())
             .with_inner_size(winit::dpi::LogicalSize::new(1440.0, 900.0));
         let window = Arc::new(event_loop.create_window(attrs).expect("failed to create window"));

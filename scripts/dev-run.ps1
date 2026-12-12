@@ -15,7 +15,8 @@ Set-Location $root
 
 # Windows locks a running exe, so close it first. Close it like the X button does, so a
 # board with unsaved changes shows "Save / Don't Save / Cancel" instead of losing work.
-# -Force kills it without asking.
+# -Force kills it without asking. ("ELMNTL Board Server" runs from its own copy of the exe
+# under another name: it's never stopped here, and teammates stay connected.)
 Get-Process -Name "elmntl-board-online" -ErrorAction SilentlyContinue | ForEach-Object {
     Write-Host "Closing running ELMNTL Board Online (pid $($_.Id))"
     if ($Force) {
