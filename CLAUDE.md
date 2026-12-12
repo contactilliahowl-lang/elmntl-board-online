@@ -61,11 +61,15 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
   pressed or let go during a corner drag), the cut-off part shows at 25 % meanwhile
   (`build_instances`). Ctrl+C copies the cropped part. Needs `FEAT_CROP` on the server; apps
   without it show the part squeezed, and the server keeps the crop when they move the photo.
+- **Links in notes** (http://, https://, www.; `notes::links`): bright purple (`LINK_COLOR`) and
+  underlined, in the editor too (`ui::note_job`). Only Ctrl+click opens one (`App::link_at`,
+  `open_link`, `grab::open_in_browser`: web links only); double-click edits as always. Nothing is
+  stored, the text alone decides. Test copies only log the link.
 - What's moved comes to the front (`Drag::Move` -> `bring_to_front`).
 - **Tabs can be dragged** (`ui::tab_strip`, `TabDrag`, `App::move_tab`); the order is in
   session.json. The online bar is beside the File button and the tabs get the room it leaves
   (`App::online_bar`); in a narrow window it goes under the File button.
-- `ELMNTL_TEST_DO=sel:7;ctrl:1;press:0,0.5;move:0.5,0.5;up;delete;undo;save` in test copies.
+- `ELMNTL_TEST_DO=sel:7;ctrl:1;press:0,0.5;move:0.5,0.5;up;ctrlclick:0.2,0.1;delete;undo;save` in test copies.
 - `src/online/`: `proto.rs` (protocol 3), `store.rs` (a folder per board: `board.json`,
   media, `.parts` = unfinished files, hourly `backups`), `server.rs` (one core thread),
   `client.rs` (`Conn`), `net.rs` (office search over UDP, public address + reachability

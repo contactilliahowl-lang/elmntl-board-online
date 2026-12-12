@@ -601,7 +601,10 @@ impl App {
                 self.window.request_redraw();
             }
             WindowEvent::RedrawRequested => self.frame(),
-            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
+                self.window.request_redraw(); // (the mouse cursor shows what Ctrl does here)
+            }
             WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(DVec2::new(position.x, position.y)),
             WindowEvent::CursorLeft { .. } => self.cursor_in_window = false,
             WindowEvent::CursorEntered { .. } => self.cursor_in_window = true,

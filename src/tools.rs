@@ -105,6 +105,17 @@ impl App {
         Some((near(screen.x, a.x, b.x), near(screen.y, a.y, b.y))).filter(|s| *s != (0, 0))
     }
 
+    /// With Ctrl: the link in a note at a screen point.
+    pub fn link_at(&self, screen: DVec2) -> Option<String> {
+        if !self.cmd() {
+            return None;
+        }
+        let p = self.camera.screen_to_world(screen);
+        let it = self.board.items().iter().rev().find(|it| p.cmpge(it.pos).all() && p.cmple(it.max()).all())?;
+        let note = it.note.as_ref()?;
+        note.link_at((p - it.pos) / it.size * note.natural_size())
+    }
+
     /// The photo that's being cropped right now.
     pub fn cropping(&self) -> Option<ItemId> {
         match &self.tool.drag {
@@ -151,6 +162,12 @@ impl App {
         self.motion.stop_glide();
         if self.space_down {
             self.tool.drag = Drag::Pan { last: self.cursor };
+            return;
+        }
+
+        if let Some(link) = self.link_at(self.cursor) {
+            self.tool.last_press = None;
+            self.open_link(&link);
             return;
         }
 

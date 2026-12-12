@@ -442,7 +442,8 @@ impl App {
     /// ELMNTL_TEST_GOTO=<name> (click that person's picture, 6 s after the start),
     /// ELMNTL_TEST_DO=<step>;<step>... (a step every second, from 6 s on): sel:<n> (the item with
     /// the n-th smallest id), delete, undo, save, ctrl:1|0, press:<u>,<v> / move:<u>,<v> (the mouse, in parts of
-    /// the selected item as it was at the last press), up,
+    /// the selected item as it was at the last press), up, edit (the selected note),
+    /// ctrlclick:<u>,<v>, dblclick:<u>,<v>,
     /// ELMNTL_TEST_NOTES=<ms> (a new note on the showing live board every <ms>).
     fn test_hooks(&mut self) {
         if !testing() {
@@ -539,6 +540,24 @@ impl App {
                     self.on_cursor_moved(self.camera.world_to_screen(pos + size * uv));
                 }
                 "up" => self.on_mouse_button(Left, Released),
+                // (In one go, so a hand on the real mouse doesn't get in between.)
+                "ctrlclick" | "dblclick" => {
+                    let Some((pos, size)) = self.board.bounds(Some(&self.selection)).map(|(a, b)| (a, b - a)) else { return };
+                    let ctrl = what == "ctrlclick";
+                    let was = std::mem::replace(&mut self.mods, if ctrl { winit::keyboard::ModifiersState::CONTROL } else { Default::default() });
+                    self.on_cursor_moved(self.camera.world_to_screen(pos + size * uv));
+                    for _ in 0..if ctrl { 1 } else { 2 } {
+                        self.on_mouse_button(Left, Pressed);
+                        self.on_mouse_button(Left, Released);
+                    }
+                    self.mods = was;
+                    log::info!("test: done, editing: {}", self.editing.is_some());
+                }
+                "edit" => {
+                    if let Some(id) = self.selection.iter().next().copied() {
+                        self.start_edit(id);
+                    }
+                }
                 _ => log::warn!("test: what's that?"),
             }
             return;
@@ -608,6 +627,19 @@ pub struct TestPlan {
     started: Instant,
     last: Instant,
     count: u64,
+}
+
+impl App {
+    /// A link in a note was clicked.
+    pub fn open_link(&mut self, url: &str) {
+        log::info!("link: {url}");
+        if testing() {
+            return; // (no browser windows from test copies)
+        }
+        if let Err(e) = crate::grab::open_in_browser(url) {
+            self.set_status(format!("Couldn't open the link: {e}"));
+        }
+    }
 }
 
 fn testing() -> bool {

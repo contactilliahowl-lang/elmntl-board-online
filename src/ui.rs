@@ -806,6 +806,7 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         ("Delete".into(), "Delete selection"),
         ("T".into(), "New note (or edit the selected note)"),
         ("Enter".into(), "Edit selected note (Esc or click away to finish)"),
+        (format!("{cmd}+click a link in a note"), "Open it in the browser"),
         ("P / Shift+P".into(), "Pause/play selected videos / all videos"),
         ("Left / Right".into(), "Previous / next frame (selected video)"),
         ("Shift+Left / Right, Home".into(), "-1 s / +1 s, back to start"),
@@ -828,6 +829,7 @@ fn cursor_icon(app: &App) -> CursorIcon {
         Drag::Scale { anchor, corner, .. } => resize_icon(*corner - *anchor),
         Drag::Move { started: true, .. } => CursorIcon::Move,
         _ if app.space_down => CursorIcon::Grab,
+        _ if app.link_at(app.cursor).is_some() => CursorIcon::PointingHand,
         _ => match app.handle_at(app.cursor) {
             Some(0 | 2) => CursorIcon::ResizeNwSe,
             Some(_) => CursorIcon::ResizeNeSw,
@@ -1679,6 +1681,27 @@ fn draw_crop(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
 // Note editor
 // ---------------------------------------------------------------------------
 
+/// A note's text, never wrapped, with its links as the finished note shows them.
+pub fn note_job(text: &str, font: egui::FontId, color: Color32) -> egui::text::LayoutJob {
+    let [r, g, b] = notes::LINK_COLOR;
+    let link = Color32::from_rgb(r, g, b);
+    let line = Stroke::new(notes::link_line(font.size), link);
+    let plain = egui::TextFormat::simple(font.clone(), color);
+    let linked = egui::TextFormat { underline: line, ..egui::TextFormat::simple(font, link) };
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    let mut at = 0;
+    for r in notes::links(text) {
+        job.append(&text[at..r.start], 0.0, plain.clone());
+        job.append(&text[r.clone()], 0.0, linked.clone());
+        at = r.end;
+    }
+    if at < text.len() || text.is_empty() {
+        job.append(&text[at..], 0.0, plain);
+    }
+    job
+}
+
 /// In-place text editor drawn exactly where the note sits, with the same font/size and
 /// backdrop, so the note doesn't jump when you finish typing. Its frame is the
 /// selection box while editing, and it grows with the text (never wraps).
@@ -1694,11 +1717,10 @@ fn draw_note_editor(app: &mut App, ctx: &egui::Context, ppp: f64, actions: &mut 
 
     // Measure with egui's own text layout so the box always hugs the text exactly.
     let shown = if ed.text.is_empty() { "Type a note…".to_string() } else { ed.text.clone() };
-    let measured = ctx.fonts_mut(|f| f.layout_no_wrap(shown, font_id.clone(), color));
+    let measured = ctx.fonts_mut(|f| f.layout_job(note_job(&shown, font_id.clone(), color)));
     let text_w = measured.size().x + (font_pt * 0.08).max(2.0); // room for the cursor
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
-        let job = egui::text::LayoutJob::simple(buf.as_str().to_owned(), font_id.clone(), color, f32::INFINITY);
-        ui.ctx().fonts_mut(|f| f.layout_job(job))
+        ui.ctx().fonts_mut(|f| f.layout_job(note_job(buf.as_str(), font_id.clone(), color)))
     };
 
     let area = egui::Area::new(egui::Id::unique("note-editor")).fixed_pos(tl).order(egui::Order::Foreground).show(

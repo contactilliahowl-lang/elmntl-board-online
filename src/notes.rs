@@ -9,6 +9,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::sync::OnceLock;
 use std::thread;
 
@@ -26,6 +27,9 @@ pub const DEFAULT_COLOR: [u8; 4] = [242, 242, 242, 255];
 pub const PAD_EM: f32 = 0.35;
 /// Dark backdrop behind note text (alpha as egui draws it in the editor).
 pub const BACKDROP_ALPHA: u8 = 80;
+/// Links in the text: this colour and underlined.
+pub const LINK_COLOR: [u8; 3] = [0xb4, 0x5c, 0xff];
+const LINK_LINE_EM: f32 = 0.06;
 const MAX_SIDE: f32 = 8192.0;
 const MAX_PIXELS: f32 = 24_000_000.0;
 
@@ -57,6 +61,56 @@ impl Note {
         let h = l.lines as f32 * l.line_h + 2.0 * l.pad;
         DVec2::new(w as f64, h as f64)
     }
+
+    /// The link at a point of the note's box (world units at scale 1).
+    pub fn link_at(&self, p: DVec2) -> Option<String> {
+        let l = layout(&self.text, self.size);
+        let (x, y) = (p.x as f32 - l.pad, p.y as f32 - l.pad);
+        let hit = l.links.iter().find(|r| (r.x0..=r.x1).contains(&x) && (0.0..l.line_h).contains(&(y - r.line as f32 * l.line_h)))?;
+        let link = &self.text[hit.range.clone()];
+        Some(if link.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("www.")) { format!("https://{link}") } else { link.to_string() })
+    }
+}
+
+/// Width of the line under links, for a font size.
+pub fn link_line(px: f32) -> f32 {
+    (px * LINK_LINE_EM).max(1.0)
+}
+
+/// Where the web links are in a text (bytes): http://, https:// or www., up to the next space,
+/// without the punctuation of the sentence around them.
+pub fn links(text: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some((i, start)) = text[from..].char_indices().map(|(i, _)| from + i).find_map(|i| {
+        let rest = &text.as_bytes()[i..];
+        let begins = ["https://", "http://", "www."].into_iter().find(|s| rest.get(..s.len()).is_some_and(|r| r.eq_ignore_ascii_case(s.as_bytes())))?;
+        // (Not in the middle of a word.)
+        let before = text[..i].chars().next_back();
+        (!before.is_some_and(char::is_alphanumeric)).then_some((i, begins.len()))
+    }) {
+        let mut end = text[i..]
+            .find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>' | '`' | '«' | '»' | '“' | '”'))
+            .map_or(text.len(), |n| i + n);
+        while let Some(c) = text[i..end].chars().next_back() {
+            let part = &text[i..end];
+            let drop = match c {
+                '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' | '…' => true,
+                ')' => part.matches(')').count() > part.matches('(').count(),
+                ']' => part.matches(']').count() > part.matches('[').count(),
+                _ => false,
+            };
+            if !drop {
+                break;
+            }
+            end -= c.len_utf8();
+        }
+        if end > i + start {
+            out.push(i..end);
+        }
+        from = end.max(i + start);
+    }
+    out
 }
 
 fn font() -> &'static FontRef<'static> {
@@ -71,8 +125,18 @@ fn px_scale(px: f32) -> PxScale {
     PxScale::from(px * f.height_unscaled() / f.units_per_em().unwrap_or(1000.0))
 }
 
+/// A link in a laid out text.
+struct LinkRun {
+    range: Range<usize>,
+    line: usize,
+    x0: f32,
+    x1: f32,
+}
+
 struct Layout {
-    glyphs: Vec<(GlyphId, f32, usize)>,
+    /// Glyph, x, line, part of a link.
+    glyphs: Vec<(GlyphId, f32, usize, bool)>,
+    links: Vec<LinkRun>,
     width: f32,
     lines: usize,
     line_h: f32,
@@ -86,11 +150,14 @@ fn layout(text: &str, px: f32) -> Layout {
     let mut glyphs = Vec::new();
     let mut width = 0.0f32;
     let mut lines = 0;
+    let mut runs: Vec<LinkRun> = links(text).into_iter().map(|range| LinkRun { range, line: 0, x0: 0.0, x1: 0.0 }).collect();
+    let mut run = 0; // the next one
+    let mut line_start = 0;
     for (li, line) in text.split('\n').enumerate() {
         lines = li + 1;
         let mut x = 0.0f32;
         let mut prev: Option<GlyphId> = None;
-        for c in line.chars() {
+        for (i, c) in line.char_indices() {
             if c == '\r' {
                 continue;
             }
@@ -98,13 +165,26 @@ fn layout(text: &str, px: f32) -> Layout {
             if let Some(p) = prev {
                 x += sf.kern(p, id);
             }
-            glyphs.push((id, x, li));
+            let at = line_start + i;
+            while runs.get(run).is_some_and(|r| r.range.end <= at) {
+                run += 1;
+            }
+            let link = runs.get_mut(run).filter(|r| r.range.start <= at);
+            glyphs.push((id, x, li, link.is_some()));
+            let start = x;
             x += sf.h_advance(id) * if c == '\t' { 4.0 } else { 1.0 };
+            if let Some(r) = link {
+                if r.range.start == at {
+                    (r.line, r.x0) = (li, start);
+                }
+                r.x1 = x;
+            }
             prev = Some(id);
         }
         width = width.max(x);
+        line_start += line.len() + 1;
     }
-    Layout { glyphs, width, lines: lines.max(1), line_h, ascent: sf.ascent(), pad: px * PAD_EM }
+    Layout { glyphs, links: runs, width, lines: lines.max(1), line_h, ascent: sf.ascent(), pad: px * PAD_EM }
 }
 
 /// Largest raster scale that keeps the texture within GPU/memory limits.
@@ -121,8 +201,17 @@ pub fn rasterize(note: &Note, scale: f32) -> Vec<MipLevel> {
     let nat = note.natural_size();
     let w = ((nat.x as f32 * scale).ceil() as u32).max(1);
     let h = ((nat.y as f32 * scale).ceil() as u32).max(1);
+    // (Negative = part of a link.)
     let mut coverage = vec![0f32; (w * h) as usize];
-    for (id, x, line) in &l.glyphs {
+    let mut ink = |x: i64, y: i64, c: f32, link: bool| {
+        if x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h {
+            let a = &mut coverage[(y as u32 * w + x as u32) as usize];
+            if c > a.abs() {
+                *a = if link { -c } else { c };
+            }
+        }
+    };
+    for (id, x, line, link) in &l.glyphs {
         let glyph = id.with_scale_and_position(
             px_scale(px),
             point(l.pad + x, l.pad + l.ascent + *line as f32 * l.line_h),
@@ -130,13 +219,21 @@ pub fn rasterize(note: &Note, scale: f32) -> Vec<MipLevel> {
         if let Some(outline) = font().outline_glyph(glyph) {
             let b = outline.px_bounds();
             outline.draw(|gx, gy, c| {
-                let x = b.min.x as i64 + gx as i64;
-                let y = b.min.y as i64 + gy as i64;
-                if x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h {
-                    let a = &mut coverage[(y as u32 * w + x as u32) as usize];
-                    *a = a.max(c);
-                }
+                ink(b.min.x as i64 + gx as i64, b.min.y as i64 + gy as i64, c, *link);
             });
+        }
+    }
+    // The lines under links, where egui draws them in the editor.
+    for r in &l.links {
+        let mid = l.pad + r.line as f32 * l.line_h + font().as_scaled(px_scale(px)).height();
+        let half = link_line(px) * 0.5;
+        let (y0, y1) = (mid - half, mid + half);
+        let (x0, x1) = (l.pad + r.x0, l.pad + r.x1);
+        for y in y0.floor() as i64..y1.ceil() as i64 {
+            let c = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
+            for x in x0.round() as i64..x1.round() as i64 {
+                ink(x, y, c, true);
+            }
         }
     }
     // Composite the text over the same dark backdrop the editor shows. egui blends in
@@ -152,18 +249,20 @@ pub fn rasterize(note: &Note, scale: f32) -> Vec<MipLevel> {
     };
     let [r, g, bl, alpha] = note.color;
     let bg_a = 1.0 - (1.0 - BACKDROP_ALPHA as f32 / 255.0).powf(2.2);
-    let text_lin = [to_lin(r), to_lin(g), to_lin(bl)];
-    let lut: Vec<[u8; 4]> = (0..256)
-        .map(|i| {
+    let table = |rgb: [u8; 3]| -> Vec<[u8; 4]> {
+        let text_lin = rgb.map(to_lin);
+        (0..256).map(|i| {
             let ta = i as f32 / 255.0 * alpha as f32 / 255.0;
             let out_a = ta + bg_a * (1.0 - ta);
             let k = if out_a > 0.0 { ta / out_a } else { 0.0 }; // backdrop is black
             [to_srgb(text_lin[0] * k), to_srgb(text_lin[1] * k), to_srgb(text_lin[2] * k), (out_a * 255.0).round() as u8]
-        })
-        .collect();
+        }).collect()
+    };
+    let (lut, link_lut) = (table([r, g, bl]), table(LINK_COLOR));
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);
     for c in coverage {
-        rgba.extend_from_slice(&lut[(c.clamp(0.0, 1.0) * 255.0).round() as usize]);
+        let lut = if c < 0.0 { &link_lut } else { &lut };
+        rgba.extend_from_slice(&lut[(c.abs().min(1.0) * 255.0).round() as usize]);
     }
     let img = image::RgbaImage::from_raw(w, h, rgba).expect("buffer size");
     build_mips(img)
@@ -255,17 +354,65 @@ mod tests {
         crate::theme::install_fonts(&ctx);
         let _ = ctx.run_ui(Default::default(), |_| {});
         for text in ["Hello world", "Привіт, ґїє!
-Second line", "ELMNTL WORKS 2026"] {
+Second line", "ELMNTL WORKS 2026", "see https://www.behance.net/a_b?c=1 ok"] {
             let size = 32.0;
-            let g = ctx.fonts_mut(|f| {
-                f.layout_no_wrap(text.to_string(), crate::theme::note_font(size), egui::Color32::WHITE)
-            });
+            let job = crate::ui::note_job(text, crate::theme::note_font(size), egui::Color32::WHITE);
+            let g = ctx.fonts_mut(|f| f.layout_job(job));
             let l = layout(text, size);
             let (ew, eh) = (g.size().x, g.size().y);
             let (nw, nh) = (l.width, l.lines as f32 * l.line_h);
             assert!((ew - nw).abs() < nw * 0.02 + 1.0, "{text:?}: width egui {ew} vs note {nw}");
             assert!((eh - nh).abs() < nh * 0.02 + 1.0, "{text:?}: height egui {eh} vs note {nh}");
         }
+    }
+
+    #[test]
+    fn finds_links() {
+        let found = |t: &'static str| links(t).into_iter().map(|r| &t[r]).collect::<Vec<_>>();
+        assert_eq!(found("ref: https://x.com/a/1, і ще (www.behance.net/b)."), ["https://x.com/a/1", "www.behance.net/b"]);
+        assert_eq!(found("HTTP://a.com/b_(c)\nhttps://www.d.com/?q=a&b=%20#z"), ["HTTP://a.com/b_(c)", "https://www.d.com/?q=a&b=%20#z"]);
+        assert_eq!(found("привітhttps://a.com https:// www. awww.x file.png http\\x"), [""; 0]);
+        assert_eq!(found("\"https://a.com\"<https://b.com>"), ["https://a.com", "https://b.com"]);
+    }
+
+    /// Several links in a big note, with text after them and empty lines between.
+    #[test]
+    fn each_link_of_a_big_note_is_its_own() {
+        let text = "https://www.behance.net/gallery/1 - the grid\n\n\nhttps://x.com/a - motion, also www.b.com\r\n\nплан: https://c.com/план\nno link here";
+        let n = Note::new(text.into());
+        let l = layout(text, n.size);
+        let open = |line: usize, x: f32| n.link_at(DVec2::new((l.pad + x) as f64, (l.pad + (line as f32 + 0.5) * l.line_h) as f64));
+        let want = [(0, "https://www.behance.net/gallery/1"), (3, "https://x.com/a"), (3, "https://www.b.com"), (5, "https://c.com/план")];
+        assert_eq!(l.links.len(), want.len());
+        for (r, (line, url)) in l.links.iter().zip(want) {
+            assert_eq!(r.line, line);
+            for x in [r.x0 + 1.0, (r.x0 + r.x1) * 0.5, r.x1 - 1.0] {
+                assert_eq!(open(line, x).as_deref(), Some(url));
+            }
+            // Just beside it there's text, or nothing.
+            assert_eq!(open(line, r.x1 + 4.0), None);
+            assert_eq!(open(line, r.x0 - 4.0), None);
+        }
+        for line in [1, 2, 4, 6] {
+            assert_eq!(open(line, 30.0), None, "line {line}");
+        }
+    }
+
+    #[test]
+    fn links_are_coloured_and_clickable() {
+        let n = Note::new("Привіт\nsee www.a.com/b ok".into());
+        let s = n.natural_size();
+        let pad = (n.size * PAD_EM) as f64;
+        let row = |line: f64| pad + (s.y - 2.0 * pad) * (line + 0.5) / 2.0;
+        assert_eq!(n.link_at(DVec2::new(s.x * 0.5, row(1.0))).as_deref(), Some("https://www.a.com/b"));
+        for (x, line) in [(0.5, 0.0), (0.1, 1.0), (0.95, 1.0)] {
+            assert_eq!(n.link_at(DVec2::new(s.x * x, row(line))), None, "{x} {line}");
+        }
+        let purple = |n: &Note| {
+            rasterize(n, 1.0)[0].data.chunks(4).filter(|p| p[2] > 200 && p[1] < 120).count()
+        };
+        assert!(purple(&n) > 200, "{}", purple(&n));
+        assert_eq!(purple(&Note::new("no link".into())), 0);
     }
 
     #[test]

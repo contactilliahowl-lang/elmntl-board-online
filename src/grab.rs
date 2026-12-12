@@ -386,6 +386,15 @@ pub fn installed() -> bool {
 
 /// Start the download in the normal browser.
 pub fn open_download() -> Result<(), String> {
+    open_in_browser(DOWNLOAD)
+}
+
+/// Open a web page (http or https, nothing else) in the normal browser.
+pub fn open_in_browser(url: &str) -> Result<(), String> {
+    let web = |s: &str| url.get(..s.len()).is_some_and(|u| u.eq_ignore_ascii_case(s));
+    if !web("https://") && !web("http://") {
+        return Err("not a web link".into());
+    }
     let mut c = if cfg!(windows) {
         let mut c = Command::new("rundll32.exe");
         c.arg("url.dll,FileProtocolHandler");
@@ -393,7 +402,7 @@ pub fn open_download() -> Result<(), String> {
     } else {
         Command::new("open")
     };
-    c.arg(DOWNLOAD).spawn().map(|_| ()).map_err(|e| e.to_string())
+    c.arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// How to start the helper: from the browser's native-messaging manifest that the
