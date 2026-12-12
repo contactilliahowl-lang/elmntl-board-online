@@ -30,6 +30,9 @@ const BACKUPS: usize = 48;
 /// This many wrong codes in a row from one address, then one try per `LOCKED_FOR`.
 const WRONG_CODES: u32 = 5;
 const LOCKED_FOR: Duration = Duration::from_secs(30);
+/// Files of deleted items stay this long (undo, people who were offline), then they go.
+const KEEP_UNUSED: Duration = Duration::from_secs(7 * 24 * 3600);
+const TIDY_EVERY: Duration = Duration::from_secs(600);
 /// Never fill the disk completely.
 const KEEP_FREE: u64 = 1 << 30;
 
@@ -277,6 +280,8 @@ struct Peer {
     /// Last change they sent, and the last one we told them is on disk.
     seq: u64,
     saved: u64,
+    /// Files they were told about (only ones the board uses, when they opened it).
+    known: HashSet<String>,
 }
 
 struct Upload {
@@ -318,6 +323,24 @@ impl Room {
         let frame = proto::encode_msg(m);
         for p in self.peers.values().filter(|p| p.info.id != except) {
             let _ = p.out.ctrl.send(frame.clone());
+        }
+    }
+
+    /// Before others get these items: tell those who don't know their files yet (an undo can
+    /// bring back a file that nobody used when they opened the board).
+    fn introduce(&mut self, from: u32, items: &[proto::ItemRec]) {
+        for key in items.iter().filter_map(|it| it.media.as_ref()) {
+            let Some(media) = self.store.media(key).map(|m| m.info.clone()) else { continue };
+            let new: Vec<u32> =
+                self.peers.values_mut().filter_map(|p| (p.known.insert(key.clone()) && p.info.id != from).then_some(p.info.id)).collect();
+            for id in new {
+                if let Some(p) = self.peers.get(&id) {
+                    p.out.send(&Msg::MediaAdded { media: media.clone() });
+                }
+                if media.ready {
+                    self.send_ready(key, Some(id));
+                }
+            }
         }
     }
 
@@ -419,6 +442,7 @@ struct Core {
 impl Core {
     fn run(mut self, rx: Receiver<Ev>, stop: Arc<AtomicBool>) {
         let mut tick = Instant::now();
+        let mut tidied: Option<Instant> = None;
         while !stop.load(Ordering::Relaxed) {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(ev) => self.handle(ev),
@@ -429,6 +453,10 @@ impl Core {
                 tick = Instant::now();
                 self.save(SAVE_AFTER);
                 self.publish();
+                if tidied.is_none_or(|t| t.elapsed() >= TIDY_EVERY) {
+                    tidied = Some(tick);
+                    self.tidy();
+                }
             }
         }
         self.save(Duration::ZERO);
@@ -436,6 +464,19 @@ impl Core {
             let _ = p.stream.shutdown(std::net::Shutdown::Both);
         }
         log::info!("server: stopped");
+    }
+
+    /// Remove files that no item has used for a week, on boards nobody has open now.
+    fn tidy(&mut self) {
+        for r in self.rooms.values_mut().filter(|r| r.peers.is_empty() && r.working.is_empty() && r.uploads.is_empty()) {
+            let (changed, files, bytes) = r.store.tidy(SystemTime::now(), KEEP_UNUSED);
+            if files > 0 {
+                log::info!("server: \"{}\": removed {files} files of deleted items ({:.1} MB)", r.store.name, bytes as f64 / 1e6);
+            }
+            if changed {
+                r.dirty.get_or_insert_with(Instant::now);
+            }
+        }
     }
 
     fn save(&mut self, older: Duration) {
@@ -462,12 +503,13 @@ impl Core {
         let mut boards: Vec<BoardStatus> = self
             .rooms
             .values()
-            .map(|r| BoardStatus {
+            .map(|r| (r, r.store.used()))
+            .map(|(r, used)| BoardStatus {
                 id: r.store.id.clone(),
                 name: r.store.name.clone(),
                 shared: r.store.shared,
-                files: r.store.media.len(),
-                arriving: r.store.media.iter().filter(|m| !m.info.ready).count(),
+                files: used.len(),
+                arriving: r.store.media.iter().filter(|m| !m.info.ready && used.contains(&m.info.key)).count(),
                 people: r.people(),
             })
             .collect();
@@ -566,7 +608,7 @@ impl Core {
     fn join(&mut self, name: String, local: bool, open: Option<String>, out: Outbox, stream: TcpStream) -> Option<u32> {
         let id = self.next_peer;
         self.next_peer += 1;
-        let peer = Peer { info: PeerInfo { id, name }, out, stream, local, seq: 0, saved: 0 };
+        let mut peer = Peer { info: PeerInfo { id, name }, out, stream, local, seq: 0, saved: 0, known: HashSet::new() };
         let here = if local { ", this PC" } else { "" };
         let Some(board) = open else {
             self.publish();
@@ -581,20 +623,28 @@ impl Core {
             peer.out.send(&Msg::Refused { reason: gone(&name), kind: RefuseKind::Gone });
             return None; // dropping `peer` closes the connection after that
         };
+        // Files of deleted items stay on the server for a while: nobody needs to get them.
+        let used = r.store.used();
         peer.out.send(&Msg::Welcome {
             peer: id,
             board: name.clone(),
             peers: r.peers.values().map(|p| p.info.clone()).collect(),
             items: r.store.items.clone(),
-            media: r.store.media.iter().map(|m| m.info.clone()).collect(),
+            media: r.store.media.iter().filter(|m| used.contains(&m.info.key)).map(|m| m.info.clone()).collect(),
         });
         r.send_others(id, &Msg::PeerJoined { peer: peer.info.clone() });
         log::info!("server: {} opened \"{name}\" (peer {id}{here})", peer.info.name);
-        r.peers.insert(id, peer);
         if local {
-            for m in r.store.media.iter().filter(|m| m.info.ready) {
+            r.peers.insert(id, peer);
+            for m in r.store.media.iter().filter(|m| m.info.ready && used.contains(&m.info.key)) {
                 r.send_ready(&m.info.key, Some(id));
             }
+            if let Some(p) = r.peers.get_mut(&id) {
+                p.known = used;
+            }
+        } else {
+            peer.known = used;
+            r.peers.insert(id, peer);
         }
         self.place.insert(id, Some(board));
         Some(id)
@@ -651,6 +701,7 @@ impl Core {
             Msg::Ops { seq, upserts, removes, order } => {
                 proto::apply_ops(&mut r.store.items, &upserts, &removes, order.as_deref());
                 r.touch();
+                r.introduce(from, &upserts);
                 if let Some(p) = r.peers.get_mut(&from) {
                     p.seq = p.seq.max(seq);
                     p.out.send(&Msg::Ack { seq });
@@ -745,7 +796,10 @@ fn add_media(r: &mut Room, from: u32, mut media: MediaInfo, local: Option<LocalS
         media.ready = false;
         media.size = need;
         r.send_others(from, &Msg::MediaAdded { media: media.clone() });
-        r.store.media.push(Stored { info: media, file: None, source: None });
+        for p in r.peers.values_mut() {
+            p.known.insert(key.clone());
+        }
+        r.store.media.push(Stored { info: media, file: None, source: None, unused_since: None });
         r.touch();
     }
     if r.working.contains(&key) {

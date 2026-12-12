@@ -111,6 +111,8 @@ pub struct Online {
     want: Vec<String>,
     in_flight: HashSet<String>,
     tries: HashMap<String, u32>,
+    /// The board's `edits` when we last looked which files it needs (MAX = look again).
+    want_rev: u64,
     pub dl_done: usize,
     pub dl_total: usize,
     /// The team copy's folder (media + team.json).
@@ -193,6 +195,7 @@ impl Online {
             want: Vec::new(),
             in_flight: HashSet::new(),
             tries: HashMap::new(),
+            want_rev: u64::MAX,
             dl_done: 0,
             dl_total: 0,
             folder: PathBuf::new(),
@@ -652,6 +655,7 @@ impl App {
                 break;
             }
         }
+        self.want_used(on);
         self.start_downloads(on);
         if on.link == Link::Live {
             self.send_cursor(on);
@@ -909,8 +913,7 @@ impl App {
                             m.origin = Origin::File(p);
                         }
                     }
-                    None if pending => want(on, &key),
-                    None => {}
+                    None => on.want_rev = u64::MAX, // downloaded if the board uses it
                 }
             }
             Msg::NeedMedia { key, from } => {
@@ -980,12 +983,13 @@ impl App {
         }
         on.announced = media.iter().map(|m| m.key.clone()).collect();
         (on.dl_done, on.dl_total, on.sent) = (0, 0, 0);
+        on.tries.clear();
+        on.want_rev = u64::MAX;
         for m in &media {
             let mid = self.placeholder_media(on, m);
             on.infos.insert(m.key.clone(), m.clone());
             let pending = self.media.get(mid).is_some_and(|m| matches!(m.origin, Origin::Pending));
             match (m.ready, pending) {
-                (true, true) if !on.local => want(on, &m.key), // (this PC gets paths instead)
                 (false, false) => self.offer(on, &m.key, mid),
                 _ => {}
             }
@@ -1051,6 +1055,28 @@ impl App {
             MediaKind::Video => self.video_jobs.prepare(mid, VideoSource::File(path)),
         }
         self.window.request_redraw();
+    }
+
+    /// Put the files that the board's items need on the download list, and take those of
+    /// deleted items off it. (On the server's PC they come as paths instead.)
+    fn want_used(&mut self, on: &mut Online) {
+        if on.link != Link::Live || on.local || on.want_rev == self.board.edits {
+            return;
+        }
+        on.want_rev = self.board.edits;
+        let used: HashSet<MediaId> = self.board.items().iter().map(|it| it.media).collect();
+        let before = on.want.len();
+        let media_of = &on.media_of;
+        on.want.retain(|k| media_of.get(k).is_some_and(|m| used.contains(m)));
+        on.dl_total = on.dl_total.saturating_sub(before - on.want.len());
+        for mid in used {
+            let Some(key) = on.key_of.get(&mid).cloned() else { continue };
+            let pending = self.media.get(mid).is_some_and(|m| matches!(m.origin, Origin::Pending));
+            let here = on.infos.get(&key).is_some_and(|i| i.ready);
+            if pending && here && on.tries.get(&key).is_none_or(|n| *n < DOWNLOAD_TRIES) {
+                want(on, &key);
+            }
+        }
     }
 
     /// Download what's missing: what's nearest the middle of the screen first.

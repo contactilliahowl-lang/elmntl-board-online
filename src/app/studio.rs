@@ -435,6 +435,7 @@ impl App {
     /// ELMNTL_TEST_OPEN=<board name>[;<name>...] (as soon as a studio lists them),
     /// ELMNTL_TEST_MENU=file|join (open that, 3 s after the start),
     /// ELMNTL_TEST_ADD=<file> (put it on the showing live board),
+    /// ELMNTL_TEST_GRAB=<link> (download it onto the showing live board),
     /// ELMNTL_TEST_NOTES=<ms> (a new note on the showing live board every <ms>).
     fn test_hooks(&mut self) {
         if !testing() {
@@ -450,6 +451,7 @@ impl App {
                 open: var("ELMNTL_TEST_OPEN").map(|v| v.split(';').map(str::to_string).collect()).unwrap_or_default(),
                 menu: var("ELMNTL_TEST_MENU"),
                 add: var("ELMNTL_TEST_ADD").map(PathBuf::from),
+                grab: var("ELMNTL_TEST_GRAB"),
                 notes: var("ELMNTL_TEST_NOTES").and_then(|v| v.parse().ok()).map(Duration::from_millis),
                 last: Instant::now(),
                 count: 0,
@@ -490,6 +492,12 @@ impl App {
             self.import_files_beside(vec![f], None);
             return;
         }
+        if self.online.as_ref().is_some_and(|o| o.ever_live)
+            && let Some(url) = t.grab.take()
+        {
+            self.start_grab(url);
+            return;
+        }
         if let Some(every) = t.notes
             && t.last.elapsed() >= every
             && self.online.as_ref().is_some_and(|o| o.ever_live)
@@ -510,11 +518,12 @@ pub struct TestPlan {
     open: Vec<String>,
     menu: Option<String>,
     add: Option<PathBuf>,
+    grab: Option<String>,
     notes: Option<Duration>,
     last: Instant,
     count: u64,
 }
 
 fn testing() -> bool {
-    ["ELMNTL_TEST_JOIN", "ELMNTL_TEST_SHARE", "ELMNTL_TEST_OPEN", "ELMNTL_TEST_NOTES", "ELMNTL_TEST_ADD", "ELMNTL_TEST_MENU"].iter().any(|v| std::env::var_os(v).is_some())
+    ["ELMNTL_TEST_JOIN", "ELMNTL_TEST_SHARE", "ELMNTL_TEST_OPEN", "ELMNTL_TEST_NOTES", "ELMNTL_TEST_ADD", "ELMNTL_TEST_GRAB", "ELMNTL_TEST_MENU"].iter().any(|v| std::env::var_os(v).is_some())
 }

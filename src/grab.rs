@@ -239,6 +239,46 @@ impl Helper {
 pub const DOWNLOAD: &str =
     "https://github.com/contactilliahowl-lang/elmntl-board-online/releases/download/grab-v1.5.3/ELMNTL-Grab-Chrome.zip";
 
+/// The newest helper travels with the app, so a fix reaches everyone with the app's update
+/// (the browser extension uses the same file).
+const HELPER: &str = include_str!("../assets/grab/grab_host.py");
+
+/// Replace an older installed helper. Returns the new version if it did.
+pub fn update_helper() -> Option<String> {
+    let cmd = helper_command().ok()?;
+    let script = cmd.get_args().map(PathBuf::from).find(|p| p.extension().is_some_and(|e| e == "py"))?;
+    match replace_older(&script, HELPER) {
+        Ok(Some(v)) => {
+            log::info!("ELMNTL Grab helper updated to {v}");
+            Some(v)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            log::warn!("couldn't update the ELMNTL Grab helper: {e}");
+            None
+        }
+    }
+}
+
+fn replace_older(script: &Path, new: &str) -> std::io::Result<Option<String>> {
+    let version = |text: &str| {
+        let line = text.lines().find_map(|l| l.strip_prefix("VERSION = "))?;
+        Some(line.trim().trim_matches('"').to_string())
+    };
+    let old = std::fs::read_to_string(script)?;
+    let (Some(have), Some(ours)) = (version(&old), version(new)) else { return Ok(None) };
+    if crate::update::parse_version(&have) >= crate::update::parse_version(&ours) {
+        return Ok(None);
+    }
+    let tmp = script.with_extension(format!("{}.new", std::process::id()));
+    std::fs::write(&tmp, new)?;
+    if let Err(e) = std::fs::rename(&tmp, script) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(Some(ours))
+}
+
 /// Is ELMNTL Grab set up here? (Its helper; browsers don't tell other programs which
 /// extensions they have.)
 pub fn installed() -> bool {
@@ -277,8 +317,12 @@ fn helper_command() -> Result<Command, String> {
 fn manifest_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if cfg!(windows) {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-            let dir = local.join("ELMNTL Grab");
+        // (ELMNTL_GRAB_DIR: another helper, for testing. Test copies never touch the real one.)
+        let dir = match std::env::var_os("ELMNTL_GRAB_DIR") {
+            Some(d) => Some(PathBuf::from(d)),
+            None => std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("ELMNTL Grab")),
+        };
+        if let Some(dir) = dir {
             out.push(dir.join("works.elmntl.grab.chrome.json"));
             out.push(dir.join("works.elmntl.grab.json"));
         }
@@ -375,6 +419,24 @@ mod tests {
         let msg = h.rx.recv_timeout(std::time::Duration::from_secs(60)).expect("answer").expect("message");
         assert_eq!(msg["type"], "pong", "{msg}");
         println!("helper: {msg}");
+    }
+
+    #[test]
+    fn older_helper_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("elmntl-grab-update-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("grab_host.py");
+        std::fs::write(&script, "import os\nVERSION = \"1.5.3\"\n").unwrap();
+        assert!(replace_older(&script, HELPER).unwrap().is_some());
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), HELPER);
+        assert_eq!(replace_older(&script, HELPER).unwrap(), None);
+        for other in ["VERSION = \"99.0\"\n", "something else"] {
+            std::fs::write(&script, other).unwrap();
+            assert_eq!(replace_older(&script, HELPER).unwrap(), None);
+            assert_eq!(std::fs::read_to_string(&script).unwrap(), other);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing left behind");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

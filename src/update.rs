@@ -1,8 +1,8 @@
 //! Updates from GitHub Releases (Windows).
 //!
-//! The repo is public: no token needed (the API allows 60 calls an hour per PC; we check
-//! every 6 hours).
-//! A check runs a few seconds after start and every 6 hours. When a newer release has the
+//! The repo is public: no token needed. The API allows 60 calls an hour per internet address
+//! (shared by everyone behind it); if it refuses, the website's "latest" link answers.
+//! A check runs a few seconds after start and every 10 minutes. When a newer release has the
 //! portable zip, the HUD shows "Update to Vx"; clicking it downloads the zip (curl),
 //! unpacks it (tar), swaps the exe (the running exe is renamed to .old, which Windows
 //! allows; the new one is copied in its place) and restarts the app through the normal
@@ -60,6 +60,11 @@ pub fn enabled() -> bool {
     cfg!(windows) && ((!is_dev_build() && !crate::ffmpeg::test_copy()) || std::env::var("ELMNTL_UPDATE_TEST").is_ok())
 }
 
+/// (ELMNTL_UPDATE_EVERY=30: seconds, for testing.)
+fn check_every() -> Duration {
+    std::env::var("ELMNTL_UPDATE_EVERY").ok().and_then(|s| s.parse().ok()).map_or(CHECK_EVERY, Duration::from_secs)
+}
+
 fn is_dev_build() -> bool {
     std::env::current_exe().is_ok_and(|p| p.components().any(|c| c.as_os_str() == "target"))
 }
@@ -88,7 +93,7 @@ impl Updater {
             && self.rx.is_none()
             && matches!(self.state, State::Idle | State::Available { .. })
         {
-            self.next_check = Some(Instant::now() + CHECK_EVERY);
+            self.next_check = Some(Instant::now() + check_every());
             let (tx, rx) = crossbeam_channel::bounded(1);
             std::thread::spawn(move || {
                 let _ = tx.send(Done::Checked(check()));
@@ -107,7 +112,10 @@ impl Updater {
                 }
                 new.then(|| format!("Update V{version} is available"))
             }
-            Done::Checked(Ok(None)) => None,
+            Done::Checked(Ok(None)) => {
+                log::info!("update check: up to date");
+                None
+            }
             Done::Checked(Err(e)) => {
                 log::warn!("update check failed: {e}");
                 None // quiet: no internet etc.
@@ -123,6 +131,11 @@ impl Updater {
                 Some(format!("Update failed: {e}"))
             }
         }
+    }
+
+    /// When the next check is due (the app has to be awake for it, also when nothing moves).
+    pub fn due(&self) -> Option<Instant> {
+        self.next_check.filter(|_| self.rx.is_none() && matches!(self.state, State::Idle | State::Available { .. }))
     }
 
     /// Look right now (a studio said this app is too old).
@@ -194,10 +207,45 @@ pub fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
     Some((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)))
 }
 
-/// The latest release, if it's newer than this app: (version, asset API url, size).
+/// The latest release, if it's newer than this app: (version, download url, size).
 fn check() -> Result<Option<(String, String, u64)>, String> {
+    check_api().or_else(|e| {
+        log::info!("update check: asking the website, the API said: {e}");
+        check_web().map_err(|w| format!("{e}; {w}"))
+    })
+}
+
+/// Same answer from the website's "latest" download link (no limit per address).
+fn check_web() -> Result<Option<(String, String, u64)>, String> {
     let mut c = curl();
-    c.args(["-H", "Accept: application/vnd.github+json"]).arg(format!("https://api.github.com/repos/{REPO}/releases/latest"));
+    c.args(["-I", "--max-time", "30"]).arg(format!("https://github.com/{REPO}/releases/latest/download/{ASSET}"));
+    let heads = String::from_utf8_lossy(&run(c)?).into_owned();
+    let (version, size) = read_redirects(&heads).ok_or("no version in the answer")?;
+    if parse_version(&version) <= parse_version(&current_version()) {
+        return Ok(None);
+    }
+    let url = format!("https://github.com/{REPO}/releases/download/v{version}/{ASSET}");
+    Ok(Some((version, url, size)))
+}
+
+/// Version and size from the headers of the redirects to the file.
+fn read_redirects(heads: &str) -> Option<(String, u64)> {
+    let field = |name: &str| {
+        let name = name.to_string();
+        heads.lines().filter_map(move |l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(&name).then(|| v.trim().to_string())
+        })
+    };
+    let tag = field("location").find_map(|l| l.split_once("/releases/download/v")?.1.split('/').next().map(str::to_string))?;
+    parse_version(&tag)?;
+    Some((tag, field("content-length").last().and_then(|n| n.parse().ok()).unwrap_or(0)))
+}
+
+fn check_api() -> Result<Option<(String, String, u64)>, String> {
+    let mut c = curl();
+    // (a check that never ends would block all later ones)
+    c.args(["--max-time", "30", "-H", "Accept: application/vnd.github+json"]).arg(format!("https://api.github.com/repos/{REPO}/releases/latest"));
     let body = run(c)?;
     let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     let tag = v["tag_name"].as_str().ok_or("no releases yet")?;
@@ -310,6 +358,30 @@ mod tests {
         assert_eq!(parse_version("1.2"), Some((1, 2, 0)));
         assert!(parse_version("v0.10.0") > parse_version("0.9.9"));
         assert_eq!(parse_version("beta"), None);
+    }
+
+    #[test]
+    fn website_answer_has_version_and_size() {
+        let heads = "HTTP/1.1 302 Found\r\nLocation: https://github.com/a/b/releases/download/v0.5.1/x.zip\r\nContent-Length: 0\r\n\r\n\
+                     HTTP/1.1 302 Found\r\nlocation: https://release-assets.example.com/1?sp=r\r\nContent-Length: 0\r\n\r\n\
+                     HTTP/1.1 200 OK\r\ncontent-length: 49894616\r\n\r\n";
+        assert_eq!(read_redirects(heads), Some(("0.5.1".to_string(), 49894616)));
+        assert_eq!(read_redirects("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n"), None);
+    }
+
+    /// Asks GitHub both ways (needs internet, and ELMNTL_FAKE_VERSION=0.1.0).
+    #[test]
+    #[ignore]
+    fn both_checks_agree() {
+        let (a, w) = (check_api().unwrap().unwrap(), check_web().unwrap().unwrap());
+        assert_eq!((&a.0, a.2), (&w.0, w.2));
+        let dir = std::env::temp_dir().join(format!("elmntl-update-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut c = curl();
+        c.args(["-H", "Accept: application/octet-stream", "-o"]).arg(dir.join("u.zip")).arg(&w.1);
+        run(c).unwrap();
+        assert_eq!(std::fs::metadata(dir.join("u.zip")).unwrap().len(), w.2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

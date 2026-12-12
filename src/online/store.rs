@@ -4,10 +4,11 @@
 //!   <root>\<board name>\.parts\<key>        files still arriving (continued after a drop)
 //!   <root>\<board name>\backups\<time>.json hourly copies of board.json
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +25,9 @@ pub struct Stored {
     /// Being copied from here (the host's own app); continued if the server restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<LocalSrc>,
+    /// Since when no item uses it (seconds since 1970). See `BoardStore::tidy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unused_since: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -112,6 +116,45 @@ impl BoardStore {
 
     pub fn media_mut(&mut self, key: &str) -> Option<&mut Stored> {
         self.media.iter_mut().find(|m| m.info.key == key)
+    }
+
+    /// The files that items on the board use.
+    pub fn used(&self) -> HashSet<String> {
+        self.items.iter().filter_map(|it| it.media.clone()).collect()
+    }
+
+    /// Files of deleted items stay for `keep` (undo, people who were offline), then they're
+    /// removed from the disk. Nobody may have the board open. Says if anything changed, and
+    /// what was removed: (files, bytes).
+    pub fn tidy(&mut self, now: SystemTime, keep: Duration) -> (bool, usize, u64) {
+        let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let used = self.used();
+        let (mut changed, mut files, mut bytes) = (false, 0, 0);
+        let dir = self.dir.clone();
+        self.media.retain_mut(|m| {
+            if used.contains(&m.info.key) {
+                changed |= m.unused_since.take().is_some();
+                return true;
+            }
+            let since = *m.unused_since.get_or_insert_with(|| {
+                changed = true;
+                now
+            });
+            if now.saturating_sub(since) < keep.as_secs() {
+                return true;
+            }
+            let path = m.file.as_ref().map(|f| dir.join("media").join(f));
+            let size = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map_or(0, |md| md.len());
+            if let Some(Err(e)) = path.map(std::fs::remove_file)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return true; // in use: next time
+            }
+            let _ = std::fs::remove_file(part_path(&dir, &m.info.key));
+            (changed, files, bytes) = (true, files + 1, bytes + size);
+            false
+        });
+        (changed, files, bytes)
     }
 
     /// The finished file of a medium.
@@ -231,7 +274,7 @@ mod tests {
         let mut b = BoardStore::create(&t.0, "Фінал: 2026").unwrap();
         b.items.push(item(7));
         let info = MediaInfo { key: "abc".into(), name: "clip.mp4".into(), kind: "video".into(), ext: "mp4".into(), size: 5, ready: false };
-        b.media.push(Stored { info, file: None, source: None });
+        b.media.push(Stored { info, file: None, source: None, unused_since: None });
         std::fs::create_dir_all(b.part_path("abc").parent().unwrap()).unwrap();
         std::fs::write(b.part_path("abc"), b"hello").unwrap();
         let path = b.finish_part("abc").unwrap();
@@ -246,6 +289,37 @@ mod tests {
 
         std::fs::remove_file(path).unwrap(); // deleted by hand: wanted again
         assert!(!load_all(&t.0)[0].media[0].info.ready);
+    }
+
+    #[test]
+    fn files_of_deleted_items_go_after_a_week() {
+        let t = Tmp::new();
+        let mut b = BoardStore::create(&t.0, "Refs").unwrap();
+        for key in ["used", "gone"] {
+            let info = MediaInfo { key: key.into(), name: format!("{key}.mp4"), kind: "video".into(), ext: "mp4".into(), size: 5, ready: false };
+            b.media.push(Stored { info, file: None, source: None, unused_since: None });
+            std::fs::create_dir_all(b.part_path(key).parent().unwrap()).unwrap();
+            std::fs::write(b.part_path(key), b"hello").unwrap();
+            b.finish_part(key).unwrap();
+        }
+        b.items.push(ItemRec { media: Some("used".into()), ..item(1) });
+        let day = |d: u64| UNIX_EPOCH + Duration::from_secs(1_700_000_000 + d * 86400);
+        let week = Duration::from_secs(7 * 86400);
+        assert_eq!(b.tidy(day(0), week), (true, 0, 0), "the week starts");
+        assert_eq!(b.tidy(day(6), week), (false, 0, 0));
+
+        // Undone in time: the week starts again when it's deleted again.
+        b.items.push(ItemRec { media: Some("gone".into()), ..item(2) });
+        assert_eq!(b.tidy(day(6), week), (true, 0, 0));
+        b.items.pop();
+        assert_eq!(b.tidy(day(8), week), (true, 0, 0));
+        b.save().unwrap();
+
+        let mut b = load_all(&t.0).remove(0);
+        let (used, gone) = (b.media_path("used").unwrap(), b.media_path("gone").unwrap());
+        assert_eq!(b.tidy(day(14), week), (false, 0, 0), "remembered over a restart");
+        assert_eq!(b.tidy(day(15), week), (true, 1, 5));
+        assert!(used.is_file() && !gone.exists() && b.media.len() == 1);
     }
 
     #[test]

@@ -23,6 +23,10 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
   `studio.json` (boards folder, so choosing the same folder again keeps the link). Only
   "Reset link" changes the code. `online/config.rs` also has `studios.json` (joined) and
   `shared.json` (.elmb path + fingerprint -> board id, for "Open live version").
+- Files of deleted items: the server keeps them 7 days (`BoardStore::tidy`, `KEEP_UNUSED`),
+  then deletes them while nobody has the board open. They aren't in `Welcome`; if an undo
+  needs one, `Room::introduce` tells people who don't know it yet (an item whose file is
+  unknown would be dropped). The app downloads only what items use (`want_used`).
 - `src/online/`: `proto.rs` (protocol 3), `store.rs` (a folder per board: `board.json`,
   media, `.parts` = unfinished files, hourly `backups`), `server.rs` (one core thread),
   `client.rs` (`Conn`), `net.rs` (office search over UDP, public address + reachability
@@ -177,6 +181,13 @@ serde_json. **ffmpeg is used as an external executable, not linked.**
   `Downloads\ELMNTL Grabs\<site>` and are imported onto the board that asked.
   `installed()` = helper found; if not, the File menu shows "Download Chrome extension"
   (`DOWNLOAD` = the zip on the `grab-v1.5.3` release: replace the file there, keep its name).
+  `assets/grab/grab_host.py` is the helper's source (raise its VERSION with every change):
+  it's built into the app, which replaces an older installed one at start (`update_helper`),
+  so fixes reach everyone. Put it in the zip on GitHub too. Helper rules: each download works
+  in its own `.grab-tmp-*` folder and finished files are moved out (never overwrite: a clip
+  may be open on a board); gallery-dl with the login, then without, then the site's public
+  list (Instagram, X), then yt-dlp; if all fail the engines are updated once (max. every 2
+  days) and it tries again; 2 downloads at a time. `ELMNTL_GRAB_DIR` = a test helper.
 - `theme.rs` — the HUD look from Illia's Figma design: colour constants, fonts (Rubik for
   UI and notes — family `note` for the note editor —, Guaruja Neue Medium for
   version/zoom), egui visuals, gradient helpers, and a tiny SVG rasterizer (absolute M/L/H/V/Z

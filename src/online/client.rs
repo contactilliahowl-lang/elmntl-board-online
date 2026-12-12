@@ -536,6 +536,43 @@ mod tests {
         assert!(path.ends_with("a (2).mp4"), "doesn't replace the first one");
     }
 
+    /// Files of deleted items aren't sent to people who open the board; an undo brings them.
+    #[test]
+    fn deleted_items_files_are_not_sent() {
+        let s = Studio::new();
+        let board = s.board("Finals");
+        let (bytes, key) = data(1000);
+        let (anna, _, _) = s.open("Anna", false, &board);
+        anna.send(&Msg::AddMedia { media: info(&key, "a.mp4", bytes.len()), local: None });
+        msg(&anna, |m| matches!(m, Msg::NeedMedia { .. }));
+        anna.upload(key.clone(), UploadSrc::Bytes(Arc::new(bytes)), 0);
+        msg(&anna, |m| matches!(m, Msg::MediaReady { .. }));
+        anna.send(&ops(1, vec![item(1, Some(&key)), item(2, None)]));
+        msg(&anna, |m| matches!(m, Msg::Ack { seq: 1 }));
+        let (_old, _, media) = s.open("Old", false, &board);
+        assert_eq!(media.len(), 1);
+
+        anna.send(&Msg::Ops { seq: 2, upserts: vec![], removes: vec![1], order: None });
+        msg(&anna, |m| matches!(m, Msg::Ack { seq: 2 }));
+        let (max, items, media) = s.open("Max", false, &board);
+        assert!(items.len() == 1 && media.is_empty(), "nothing to download");
+
+        anna.send(&ops(3, vec![item(1, Some(&key))])); // undo
+        let mut order = Vec::new();
+        event(&max, |e| {
+            match e {
+                Event::Msg(Msg::MediaAdded { media }) => order.push(format!("added {}", media.ready)),
+                Event::Msg(Msg::MediaReady { .. }) => order.push("ready".into()),
+                Event::Msg(Msg::Remote { .. }) => order.push("item".into()),
+                _ => {}
+            }
+            order.last().is_some_and(|o| o == "item")
+        });
+        assert_eq!(order, ["added true", "ready", "item"], "the file is known before its item comes");
+        let (_x, items, media) = s.open("Anton", false, &board);
+        assert!(items.len() == 2 && media.len() == 1);
+    }
+
     /// The uploader drops half way; a second person has the same file and finishes it.
     #[test]
     fn uploads_continue_by_anyone() {
@@ -599,11 +636,11 @@ mod tests {
         msg(&max, |m| matches!(m, Msg::MediaFailed { .. }));
         max.send(&Msg::AddMedia { media: info(&key, "a.mp4", 5000), local: None });
         msg(&max, |m| matches!(m, Msg::NeedMedia { from: 0, .. }));
-        max.upload(key, UploadSrc::Bytes(Arc::new(bytes)), 0);
+        max.upload(key.clone(), UploadSrc::Bytes(Arc::new(bytes)), 0);
         msg(&max, |m| matches!(m, Msg::MediaReady { .. }));
         // Names that aren't fingerprints are ignored.
         max.send(&Msg::AddMedia { media: info("../../evil", "x", 1), local: None });
-        max.send(&ops(1, vec![]));
+        max.send(&ops(1, vec![item(1, Some(&key))]));
         msg(&max, |m| matches!(m, Msg::Saved { .. })); // (the status is refreshed by then)
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(s.srv.as_ref().unwrap().status().boards[0].files, 1);
