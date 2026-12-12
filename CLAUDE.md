@@ -61,6 +61,10 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
   (exe under `target\`) unless `ELMNTL_UPDATE_TEST=1`. Publish: `scripts\release.ps1
   -Version X.Y.Z -Notes "..."` (bumps Cargo.toml, build-portable -NoOpen, commit+tag+push,
   `gh release create`). Teammates install the zip once; updates come through the app.
+- Installing looks once more for the newest release first (`newest`), so a version found
+  minutes ago is never a step in between. The zip comes from the website's link (the API's
+  link fails once the 60 calls an hour are used). Don't test updates in a loop: GitHub then
+  refuses this address for a while.
 - **Update popup**: checks every 10 min (`CHECK_EVERY`); a found version opens a modal
   "Update to Vx" (Update now / Later = ask again in 1 h, `ui::draw_update_popup`), progress
   bar while downloading, then restart. `ELMNTL_FAKE_VERSION=0.4.0` makes a copy think it's
@@ -174,6 +178,20 @@ serde_json. **ffmpeg is used as an external executable, not linked.**
   `ui::draw_crop` (egui `Modal`; Esc / x closes, backdrop click doesn't; Space = play).
   While it's open the canvas gets no clicks/keys/wheel. `ELMNTL_OPEN_CROP=1` env var
   opens it on the first ready clip (for window-capture checks without clicking).
+- `grab_setup.rs` - the app's own download tools, so **the extension isn't needed** (Windows):
+  8 s after the start (or at the first link) Python embeddable + pip (both pinned by blake3),
+  yt-dlp and gallery-dl go into `<app_dir>\grab\python` (~60 MB, ~20 s; built in `setup-<pid>`,
+  renamed when complete; links wait meanwhile). `grab.rs` uses these first and the extension's
+  helper only if the setup fails; tools that don't run are thrown away and fetched again. That
+  Python ignores PYTHON* variables (`._pth`), so grab_host.py always runs `PY` (`-X utf8`).
+  `ELMNTL_FFMPEG` = the app's ffmpeg. Login-only posts still need a Zen/Firefox login there
+  or the extension. Test: `cargo test -- --ignored sets_up` (downloads them).
+- `inbox.rs` - the extension's "send to board" arrow (Behance): the helper's action `board`
+  writes `<app_dir>\inbox\job-<id>.json`; the app takes the file within 0.4 s (= the answer)
+  and downloads with its own helper onto the showing board (`Grabber::start_picked`). Nobody
+  took it in 3 s: the helper starts the exe named in `inbox\app.json` (the installed app).
+- `extension/` - source of ELMNTL-Grab-Chrome.zip without the helper: zip it with
+  `assets/grab/grab_host.py` added to "1 - Helper (install first)".
 - `grab.rs` — download from socials: starts the ELMNTL Grab helper (`grab_host.py`, found
   via its native-messaging manifest in `%LOCALAPPDATA%\ELMNTL Grab`, the .bat unwrapped to
   run python directly) and speaks its protocol (4-byte LE length + JSON on stdin/stdout:
@@ -371,7 +389,7 @@ at 140 % (fixed width, sized for "6400 %"); session restore on launch; Rubik not
 - Zero-copy GPU video decode not implemented (frames go GPU→CPU→GPU); fine with proxies.
 - Double-clicking an `.elmb` while the app is running starts a second app window instead
   of opening a tab in the running one (no single-instance handoff yet).
-- Download from socials needs the ELMNTL Grab helper installed (it comes with the
+- (Outdated since 0.6: see `grab_setup.rs`.) Download from socials needs the ELMNTL Grab helper installed (it comes with the
   extension); teammates without it get a message. Logins (Instagram, X...) come from his
   Zen profile cookies (`browser: "zen"`), not Helium (yt-dlp can't read Helium's); if he's
   logged out there, login-only posts fail with the helper's login hint. Quality is always

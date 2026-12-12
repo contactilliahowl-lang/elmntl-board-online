@@ -11,8 +11,8 @@ Rust: winit (window), wgpu (GPU: DX12/Vulkan on Windows, Metal on Mac), egui (UI
 | **ELMNTL Board Online** (Windows app) | [**Download installer**](https://github.com/contactilliahowl-lang/elmntl-board-online/releases/latest/download/ELMNTL-Board-Online-Setup.exe) · [portable zip](https://github.com/contactilliahowl-lang/elmntl-board-online/releases/latest/download/ELMNTL-Board-Online-win64.zip) |
 | **ELMNTL Grab** (Chrome extension: download media from X, Instagram, YouTube, Behance...) | [**Download extension**](https://github.com/contactilliahowl-lang/elmntl-board-online/releases/download/grab-v1.5.3/ELMNTL-Grab-Chrome.zip) · [how to install](https://github.com/contactilliahowl-lang/elmntl-board-online/releases/tag/grab-v1.5.3) |
 
-To paste post links straight onto a board, install the helper from the extension zip too
-(steps are in `START HERE.txt`).
+Pasting post links straight onto a board (Ctrl+V) works without the extension. The extension
+adds buttons in the browser: download, half size, and on Behance "send to board".
 
 ## Status
 

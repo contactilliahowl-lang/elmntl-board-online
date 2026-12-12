@@ -24,6 +24,8 @@ mod crop;
 mod ffmpeg;
 mod gpu;
 mod grab;
+mod grab_setup;
+mod inbox;
 mod logfile;
 mod media;
 mod notes;
@@ -62,6 +64,13 @@ fn main() {
     logfile::init("app");
     if !ffmpeg::test_copy() || std::env::var_os("ELMNTL_GRAB_DIR").is_some() {
         std::thread::spawn(grab::update_helper);
+    }
+    // Have the download tools ready before the first link is pasted.
+    if !ffmpeg::test_copy() {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            grab_setup::start();
+        });
     }
 
     let event_loop = EventLoop::new().expect("failed to create event loop");

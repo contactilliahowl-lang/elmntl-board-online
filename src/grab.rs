@@ -1,8 +1,9 @@
 //! "Download media from socials": the same downloader as the ELMNTL Grab browser extension.
 //!
-//! The extension talks to a small local helper (`grab_host.py`, installed with it) that runs
-//! yt-dlp (video) and gallery-dl (photos / mixed posts). The board starts that same helper
-//! and speaks its protocol: each message is a 4-byte little-endian length + UTF-8 JSON, on
+//! A small helper script (`grab_host.py`) runs yt-dlp (video) and gallery-dl (photos / mixed
+//! posts). The app has its own copy of all that (`grab_setup.rs`), so the extension isn't
+//! needed; if that can't be set up, the helper installed with the extension is used. The
+//! helper's protocol: each message is a 4-byte little-endian length + UTF-8 JSON, on
 //! the helper's stdin (to it) and stdout (from it). Downloaded files land in the helper's
 //! usual folder (Downloads\ELMNTL Grabs\<site>) and are then imported onto the board.
 //!
@@ -38,6 +39,10 @@ pub enum Event {
 
 pub struct Grabber {
     helper: Option<Helper>,
+    /// For the helper, as soon as it can run (the download tools are still on their way).
+    waiting: Vec<Value>,
+    /// Those tools failed in this session: use the extension's helper.
+    no_own: bool,
     pub jobs: Vec<Job>,
     next_id: u64,
     /// When the first job of the current batch started (for the purple fade-in).
@@ -50,6 +55,9 @@ struct Helper {
     child: Child,
     stdin: ChildStdin,
     rx: Receiver<Option<Value>>, // None = helper exited
+    own: bool,
+    /// It said something: so it works.
+    heard: bool,
 }
 
 impl Drop for Helper {
@@ -61,11 +69,16 @@ impl Drop for Helper {
 
 impl Grabber {
     pub fn new() -> Self {
-        Self { helper: None, jobs: Vec::new(), next_id: 1, busy_since: None, idle_since: None }
+        Self { helper: None, waiting: Vec::new(), no_own: false, jobs: Vec::new(), next_id: 1, busy_since: None, idle_since: None }
     }
 
     pub fn busy(&self) -> bool {
         !self.jobs.is_empty()
+    }
+
+    /// The download tools are being set up (once) and a download waits for them.
+    pub fn preparing(&self) -> bool {
+        !self.waiting.is_empty()
     }
 
     /// Start downloading `url`. Err = couldn't start (message for the user).
@@ -74,13 +87,30 @@ impl Grabber {
         if !is_link(&url) {
             return Err("That doesn't look like a link".into());
         }
-        if self.helper.is_none() {
-            self.helper = Some(Helper::spawn()?);
+        self.submit(json!({ "action": "download" }), &url, owner, anchor)
+    }
+
+    /// Media picked on a page with the extension ("send to board"), see `inbox.rs`.
+    /// Ok = how many.
+    pub fn start_picked(&mut self, picked: &Value, owner: u64, anchor: DVec2) -> Result<usize, String> {
+        let url = picked["url"].as_str().unwrap_or_default().to_string();
+        let media = picked["media"].as_array().filter(|m| !m.is_empty()).ok_or("Nothing to download")?;
+        if !is_link(&url) {
+            return Err("That doesn't look like a link".into());
         }
+        let msg = json!({
+            "action": "media",
+            "media": media,
+            "title": picked["title"].as_str().unwrap_or_default(),
+            "platform": platform_of(&url),
+        });
+        self.submit(msg, &url, owner, anchor).map(|()| media.len())
+    }
+
+    fn submit(&mut self, mut msg: Value, url: &str, owner: u64, anchor: DVec2) -> Result<(), String> {
         let id = format!("board-{}-{}", std::process::id(), self.next_id);
         self.next_id += 1;
-        let msg = json!({
-            "action": "download",
+        let common = json!({
             "id": id,
             "url": url,
             "quality": "full",
@@ -89,16 +119,20 @@ impl Grabber {
             "browser": "zen",
             "cookies": null,
         });
-        if let Err(e) = self.helper.as_mut().expect("just set").send(&msg) {
-            self.helper = None;
-            return Err(format!("Download helper stopped: {e}"));
+        for (k, v) in common.as_object().into_iter().flatten() {
+            msg[k] = v.clone();
+        }
+        self.waiting.push(msg);
+        if let Err(e) = self.send_waiting() {
+            self.waiting.clear();
+            return Err(e);
         }
         if self.jobs.is_empty() {
             self.busy_since = Some(Instant::now());
         }
         self.jobs.push(Job {
             id,
-            platform: platform_of(&url),
+            platform: platform_of(url),
             percent: None,
             text: "Starting…".into(),
             owner,
@@ -107,9 +141,59 @@ impl Grabber {
         Ok(())
     }
 
+    /// Give the helper what's waiting; start it first if needed. If the download tools aren't
+    /// there yet, they're being fetched: called again every frame until then.
+    fn send_waiting(&mut self) -> Result<(), String> {
+        if self.waiting.is_empty() {
+            return Ok(());
+        }
+        if self.helper.is_none() {
+            use crate::grab_setup::{self as setup, State};
+            match setup::state() {
+                State::Ready if !self.no_own => self.helper = Some(Helper::spawn(setup::command(), true)?),
+                State::Missing if !self.no_own => {
+                    setup::start();
+                    return Ok(());
+                }
+                State::Working if !self.no_own => return Ok(()),
+                s => {
+                    self.no_own = true;
+                    match Helper::spawn(helper_command(), false) {
+                        Ok(h) => self.helper = Some(h),
+                        Err(_) => {
+                            self.no_own = false; // the next link tries again
+                            if matches!(s, State::Failed(_)) {
+                                setup::start();
+                            }
+                            return Err("couldn't get the download tools (is the internet on?). Try again in a minute".into());
+                        }
+                    }
+                }
+            }
+        }
+        let helper = self.helper.as_mut().expect("just set");
+        for msg in std::mem::take(&mut self.waiting) {
+            if let Err(e) = helper.send(&msg) {
+                self.helper = None;
+                return Err(format!("the download helper stopped: {e}"));
+            }
+        }
+        Ok(())
+    }
+
     /// Read what the helper said since last frame.
     pub fn poll(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
+        if let Err(e) = self.send_waiting() {
+            self.waiting.clear();
+            for job in std::mem::take(&mut self.jobs) {
+                events.push(Event::Failed { job, message: e.clone() });
+            }
+            if self.busy_since.take().is_some() {
+                self.idle_since = Some(Instant::now());
+            }
+            return events;
+        }
         let Some(helper) = self.helper.as_mut() else { return events };
         let mut exited = false;
         let mut msgs = Vec::new();
@@ -123,13 +207,24 @@ impl Grabber {
                 Err(TryRecvError::Empty) => break,
             }
         }
+        helper.heard |= !msgs.is_empty();
+        let broken = exited && helper.own && !helper.heard;
         for msg in msgs {
             self.handle(msg, &mut events);
         }
         if exited {
             self.helper = None;
+            let message = if broken {
+                std::thread::spawn(|| {
+                    crate::grab_setup::discard();
+                    crate::grab_setup::start();
+                });
+                "the download tools don't run: getting them again. Try it once more in a minute"
+            } else {
+                "the download helper stopped"
+            };
             for job in std::mem::take(&mut self.jobs) {
-                events.push(Event::Failed { job, message: "the download helper stopped".into() });
+                events.push(Event::Failed { job, message: message.into() });
             }
         }
         if self.jobs.is_empty() && self.busy_since.take().is_some() {
@@ -179,6 +274,7 @@ impl Grabber {
                 let _ = h.send(&json!({ "action": "cancel", "id": j.id }));
             }
         }
+        self.waiting.clear();
         self.jobs.clear();
         if self.busy_since.take().is_some() {
             self.idle_since = Some(Instant::now());
@@ -187,8 +283,11 @@ impl Grabber {
 }
 
 impl Helper {
-    fn spawn() -> Result<Self, String> {
-        let mut cmd = helper_command()?;
+    fn spawn(cmd: Option<Command>, own: bool) -> Result<Self, String> {
+        let mut cmd = cmd.ok_or("Couldn't start the download helper")?;
+        if let crate::ffmpeg::Status::Ready(ff) = crate::ffmpeg::status() {
+            cmd.env("ELMNTL_FFMPEG", ff);
+        }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)]
         {
@@ -223,8 +322,8 @@ impl Helper {
                 let _ = tx.send(None);
             })
             .map_err(|e| e.to_string())?;
-        log::info!("grab helper started");
-        Ok(Self { child, stdin, rx })
+        log::info!("grab helper started ({})", if own { "the app's own" } else { "the extension's" });
+        Ok(Self { child, stdin, rx, own, heard: false })
     }
 
     fn send(&mut self, msg: &Value) -> std::io::Result<()> {
@@ -239,13 +338,13 @@ impl Helper {
 pub const DOWNLOAD: &str =
     "https://github.com/contactilliahowl-lang/elmntl-board-online/releases/download/grab-v1.5.3/ELMNTL-Grab-Chrome.zip";
 
-/// The newest helper travels with the app, so a fix reaches everyone with the app's update
-/// (the browser extension uses the same file).
-const HELPER: &str = include_str!("../assets/grab/grab_host.py");
+/// The helper script: for the app's own download tools, and to keep the one installed with
+/// the browser extension up to date.
+pub const HELPER: &str = include_str!("../assets/grab/grab_host.py");
 
 /// Replace an older installed helper. Returns the new version if it did.
 pub fn update_helper() -> Option<String> {
-    let cmd = helper_command().ok()?;
+    let cmd = helper_command()?;
     let script = cmd.get_args().map(PathBuf::from).find(|p| p.extension().is_some_and(|e| e == "py"))?;
     match replace_older(&script, HELPER) {
         Ok(Some(v)) => {
@@ -282,7 +381,7 @@ fn replace_older(script: &Path, new: &str) -> std::io::Result<Option<String>> {
 /// Is ELMNTL Grab set up here? (Its helper; browsers don't tell other programs which
 /// extensions they have.)
 pub fn installed() -> bool {
-    helper_command().is_ok()
+    helper_command().is_some()
 }
 
 /// Start the download in the normal browser.
@@ -299,7 +398,7 @@ pub fn open_download() -> Result<(), String> {
 
 /// How to start the helper: from the browser's native-messaging manifest that the
 /// ELMNTL Grab installer wrote (its "path" is a .bat on Windows, a script on macOS).
-fn helper_command() -> Result<Command, String> {
+fn helper_command() -> Option<Command> {
     for manifest in manifest_candidates() {
         let Ok(text) = std::fs::read_to_string(&manifest) else { continue };
         let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
@@ -308,10 +407,10 @@ fn helper_command() -> Result<Command, String> {
             continue;
         }
         if let Some(cmd) = command_for(&path) {
-            return Ok(cmd);
+            return Some(cmd);
         }
     }
-    Err("ELMNTL Grab isn't set up on this PC: File > Download Chrome extension, then follow START HERE in the zip".into())
+    None
 }
 
 fn manifest_candidates() -> Vec<PathBuf> {
@@ -414,7 +513,7 @@ mod tests {
     #[test]
     #[ignore]
     fn helper_answers_ping() {
-        let mut h = Helper::spawn().expect("helper starts");
+        let mut h = Helper::spawn(helper_command(), false).expect("helper starts");
         h.send(&json!({ "action": "ping", "id": "t1" })).unwrap();
         let msg = h.rx.recv_timeout(std::time::Duration::from_secs(60)).expect("answer").expect("message");
         assert_eq!(msg["type"], "pong", "{msg}");

@@ -1,0 +1,30 @@
+ELMNTL Grab for Chrome (also Edge, Brave, Helium, Arc) - Windows
+
+First: move this whole folder to a place where it can stay.
+If it's moved or deleted later, the extension stops working.
+
+1. Install Python if you don't have it. In a terminal:
+   winget install Python.Python.3.13
+
+2. Open "1 - Helper (install first)" and double-click "Install (Windows).bat".
+   Wait until it says Done.
+
+3. In Chrome open  chrome://extensions
+   Turn on "Developer mode" (top right), click "Load unpacked"
+   and choose the folder "2 - Chrome extension".
+
+4. Restart Chrome and click the ELMNTL Grab icon (under the puzzle piece).
+   The dot in the top right should say "ready".
+
+Use it: open a post and press Alt+Shift+D, or right-click > ELMNTL Grab.
+Files go to Downloads\ELMNTL Grabs.
+
+Behance: every picture and video in a project gets three buttons:
+download, half size, and the arrow = send to ELMNTL Board.
+(The arrow needs ELMNTL Board Online 0.6 or newer.)
+
+Updating from an older version: replace the files in the folder you chose
+in step 3, then press the round arrow on ELMNTL Grab in chrome://extensions.
+
+Mac: in the helper folder, double-click "Install (Mac).command"
+(if it's blocked: right-click > Open), then do steps 3 and 4.

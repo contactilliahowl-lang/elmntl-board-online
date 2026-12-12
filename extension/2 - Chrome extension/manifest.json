@@ -1,0 +1,74 @@
+{
+  "manifest_version": 3,
+  "name": "ELMNTL Grab",
+  "version": "1.6.0",
+  "description": "Download posts from X, Instagram, Pinterest, YouTube, Vimeo, TikTok, Behance and more, or send Behance media to ELMNTL Board.",
+  "author": "ELMNTL WORKS",
+  "homepage_url": "https://elmntl.works",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAx/ejqeWP2khjNUWB8buj/szXBdJS9p4Dseh+qNyxZVXnmZ7A1BL2tFnNeyciQyOdPWwW+1hH23YUksFwCZ2NmBG/I0bOhIgUVwj97LzYY6qfgoeNAfIEffGZiJPSp6nJmRIJ8xEbRO731P/poC8it/OBj5DNxsAUkMnlI7TRtJ7BCcjnSw/5EEL3xDUEoq2OcQMoNgg6q0MXtCV/7dDClgnKJbOpm5Ayhs8liOu4cXBQOjpwHNzixAykCrHo4I1DoWVegHc1zwy2FFBJEeFKeAPcVZLeKg3+Nli8ubr5ByY5pOv5VtFvDaw1JsA/kDjswq5pIFAN6RcpqxXKvmUsWwIDAQAB",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "96": "icons/icon-96.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "ELMNTL Grab",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "nativeMessaging",
+    "storage",
+    "activeTab",
+    "contextMenus",
+    "notifications",
+    "clipboardRead",
+    "cookies"
+  ],
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+D",
+        "mac": "Alt+Shift+D"
+      },
+      "description": "Open ELMNTL Grab"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.behance.net/*"
+      ],
+      "js": [
+        "content/behance.js"
+      ],
+      "css": [
+        "content/behance.css"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "fonts/*.woff2"
+      ],
+      "matches": [
+        "https://*.behance.net/*"
+      ]
+    }
+  ],
+  "minimum_chrome_version": "116",
+  "host_permissions": [
+    "<all_urls>"
+  ]
+}
