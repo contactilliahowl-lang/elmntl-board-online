@@ -1016,7 +1016,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "elmntl-board-online"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "ab_glyph",
  "arboard",
