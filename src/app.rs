@@ -586,7 +586,15 @@ impl App {
         // Frame cap: never redraw sooner than MIN_FRAME after the last frame.
         let next = self.last_frame + MIN_FRAME;
         if !busy {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            // Asleep until something happens, or the next look for updates is due.
+            match self.updater.due() {
+                Some(t) if Instant::now() >= t.max(next) => {
+                    event_loop.set_control_flow(ControlFlow::Wait);
+                    self.window.request_redraw();
+                }
+                Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t.max(next))),
+                None => event_loop.set_control_flow(ControlFlow::Wait),
+            }
         } else if Instant::now() >= next {
             self.redraw_deferred = false;
             event_loop.set_control_flow(ControlFlow::Wait);

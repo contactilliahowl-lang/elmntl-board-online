@@ -60,6 +60,9 @@ fn main() {
         std::thread::spawn(|| install::set_version(env!("CARGO_PKG_VERSION")));
     }
     logfile::init("app");
+    if !ffmpeg::test_copy() || std::env::var_os("ELMNTL_GRAB_DIR").is_some() {
+        std::thread::spawn(grab::update_helper);
+    }
 
     let event_loop = EventLoop::new().expect("failed to create event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
