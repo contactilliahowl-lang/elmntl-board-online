@@ -37,7 +37,7 @@ if (-not (Test-Path $setup)) { throw "No setup was made" }
 
 # 3. Commit + tag + push.
 git add -A
-git commit -m "Release v$Version" | Out-Null
+git commit --allow-empty -m "Release v$Version" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "git commit failed" }
 git tag "v$Version"
 git push origin HEAD --follow-tags
