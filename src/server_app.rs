@@ -172,6 +172,7 @@ enum Run {
 
 enum Confirm {
     StopSharing { id: String, name: String, people: usize },
+    Delete { id: String, name: String, bytes: u64 },
     ResetLink,
     Quit,
 }
@@ -203,6 +204,8 @@ struct ServerApp {
     /// Typing a web name.
     web_name: Option<String>,
     copied: Option<Instant>,
+    /// The archived boards are unfolded.
+    archive_open: bool,
 }
 
 impl ServerApp {
@@ -233,6 +236,7 @@ impl ServerApp {
             confirm: None,
             web_name: None,
             copied: None,
+            archive_open: false,
         }
     }
 
@@ -317,6 +321,18 @@ impl ServerApp {
         {
             self.root = p.unwrap_or_else(|| self.root.clone());
             self.picking = None;
+        }
+        // ELMNTL_TEST_SERVER=archive|delete (test copies): show that, to look at it.
+        if crate::ffmpeg::test_copy()
+            && let Ok(what) = std::env::var("ELMNTL_TEST_SERVER")
+        {
+            self.archive_open = true;
+            if what == "delete"
+                && self.confirm.is_none()
+                && let Some(b) = self.status.boards.iter().find(|b| !b.shared)
+            {
+                self.confirm = Some(Confirm::Delete { id: b.id.clone(), name: b.name.clone(), bytes: b.bytes });
+            }
         }
         self.check_address();
         self.update();
@@ -509,7 +525,7 @@ impl ServerApp {
         if let Some(h) = hint {
             ui.label(text(h, 13.0, WARN));
         }
-        if let Some(e) = &self.status.error {
+        for e in [&self.status.error, &self.status.not_deleted].into_iter().flatten() {
             ui.label(text(e.as_str(), 13.0, WARN));
         }
 
@@ -548,38 +564,28 @@ impl ServerApp {
         }
 
         ui.add_space(6.0);
-        ui.label(text("Shared boards", 13.0, theme::GREY));
+        ui.label(text("Boards", 13.0, theme::GREY));
         let list_h = (ui.available_height() - 104.0).max(60.0);
         egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
             if self.status.boards.is_empty() && matches!(self.run, Run::Up(_)) {
                 ui.label(text("None yet. In ELMNTL Board Online, open a board and choose File > Share online.", 14.0, theme::WHITE));
             }
-            for b in self.status.boards.clone() {
-                ui.horizontal(|ui| {
-                    ui.set_min_height(30.0);
-                    ui.label(text(b.name.as_str(), 15.0, if b.shared { theme::WHITE } else { theme::GREY }));
-                    let files = match b.arriving {
-                        0 => format!("{} files", b.files),
-                        n => format!("{} files, {n} on the way", b.files),
-                    };
-                    ui.label(text(files, 13.0, theme::GREY));
-                    if !b.people.is_empty() {
-                        ui.label(text(b.people.join(", "), 13.0, theme::LILAC));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(10.0);
-                        if b.shared {
-                            if bar_button(ui, "Stop sharing", false).clicked() {
-                                self.confirm =
-                                    Some(Confirm::StopSharing { id: b.id.clone(), name: b.name.clone(), people: b.people.len() });
-                            }
-                        } else if bar_button(ui, "Share again", false).clicked()
-                            && let Run::Up(s) = &self.run
-                        {
-                            s.set_shared(&b.id, true);
-                        }
-                    });
-                });
+            let (archived, boards): (Vec<_>, Vec<_>) = self.status.boards.clone().into_iter().partition(|b| b.archived);
+            for b in &boards {
+                self.draw_board(ui, b);
+            }
+            if archived.is_empty() {
+                return;
+            }
+            ui.add_space(4.0);
+            let arrow = if self.archive_open { "Hide archived" } else { "Archived" };
+            if bar_button(ui, &format!("{arrow} ({})", archived.len()), false).clicked() {
+                self.archive_open = !self.archive_open;
+            }
+            if self.archive_open {
+                for b in &archived {
+                    self.draw_board(ui, b);
+                }
             }
         });
 
@@ -630,6 +636,56 @@ impl ServerApp {
         });
     }
 
+    /// One line of the list: the buttons on the right, the rest gets the space that's left.
+    fn draw_board(&mut self, ui: &mut egui::Ui, b: &server::BoardStatus) {
+        let size = Vec2::new(ui.available_width(), 30.0);
+        ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.set_min_height(30.0);
+            ui.add_space(10.0);
+            if b.shared {
+                if bar_button(ui, "Stop sharing", false).clicked() {
+                    self.confirm = Some(Confirm::StopSharing { id: b.id.clone(), name: b.name.clone(), people: b.people.len() });
+                }
+            } else if let Run::Up(s) = &self.run {
+                if b.archived {
+                    if bar_button(ui, "Restore", false).on_hover_text("Back to the list above").clicked() {
+                        s.set_archived(&b.id, false);
+                    }
+                } else {
+                    if bar_button(ui, "Share again", false).clicked() {
+                        s.set_shared(&b.id, true);
+                    }
+                    if bar_button(ui, "Archive", false).on_hover_text("Put it away under \"Archived\". Nothing is deleted").clicked() {
+                        s.set_archived(&b.id, true);
+                    }
+                }
+                if bar_button(ui, "Delete", false).on_hover_text("Remove it and its files from this PC").clicked() {
+                    self.confirm = Some(Confirm::Delete { id: b.id.clone(), name: b.name.clone(), bytes: b.bytes });
+                }
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let mut files = format!("{} file{}, {}", b.files, if b.files == 1 { "" } else { "s" }, size_text(b.bytes));
+                if b.arriving > 0 {
+                    files += &format!(", {} on the way", b.arriving);
+                }
+                // A long name is cut, so the rest of the line stays readable.
+                let color = if b.shared { theme::WHITE } else { theme::GREY };
+                let name = egui::Label::new(text(b.name.as_str(), 15.0, color)).truncate();
+                let wide = ui.painter().layout_no_wrap(b.name.clone(), theme::rubik(15.0), color).size().x + 2.0;
+                let room = (ui.available_width() - 130.0).max(60.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(wide.min(room));
+                    ui.add(name);
+                });
+                ui.add(egui::Label::new(text(files, 13.0, theme::GREY)).truncate())
+                    .on_hover_text("Files on the board, and the space its folder takes (files of deleted items stay for a week)");
+                if !b.people.is_empty() {
+                    ui.add(egui::Label::new(text(b.people.join(", "), 13.0, theme::LILAC)).truncate());
+                }
+            });
+        });
+    }
+
     fn draw_confirm(&mut self, ctx: &egui::Context) {
         let Some(c) = &self.confirm else { return };
         let (title, body, yes) = match c {
@@ -640,6 +696,15 @@ impl ServerApp {
                     n => format!("{n} connected now: they keep an offline copy. Nothing is deleted, and you can share it again."),
                 },
                 "Stop sharing",
+            ),
+            Confirm::Delete { name, bytes, .. } => (
+                format!("Delete \"{name}\" for good?"),
+                format!(
+                    "Its folder with all pictures, videos and backups ({}) is removed from this PC. This can't be undone.\n\n\
+                     If you may need it again, use Archive instead.",
+                    size_text(*bytes)
+                ),
+                "Delete",
             ),
             Confirm::ResetLink => (
                 "Make a new studio link?".to_string(),
@@ -673,6 +738,7 @@ impl ServerApp {
         let Some(c) = self.confirm.take().filter(|_| answer == Some(true)) else { return };
         match (c, &self.run) {
             (Confirm::StopSharing { id, .. }, Run::Up(s)) => s.set_shared(&id, false),
+            (Confirm::Delete { id, .. }, Run::Up(s)) => s.delete(&id),
             (Confirm::ResetLink, _) => {
                 if let Some(cfg) = &mut self.cfg {
                     cfg.code = crate::online::random_code();
@@ -739,6 +805,15 @@ fn clean_web_name(s: &str) -> Option<String> {
         && !s.ends_with(['.', '-'])
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
     ok.then_some(s)
+}
+
+fn size_text(bytes: u64) -> String {
+    match bytes as f64 / 1e6 {
+        mb if mb >= 1000.0 => format!("{:.1} GB", mb / 1000.0),
+        mb if mb >= 1.0 => format!("{mb:.0} MB"),
+        mb if mb > 0.0 => format!("{:.0} KB", (mb * 1000.0).max(1.0)),
+        _ => "empty".to_string(),
+    }
 }
 
 fn text(s: impl Into<String>, size: f32, color: Color32) -> RichText {

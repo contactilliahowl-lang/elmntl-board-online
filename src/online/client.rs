@@ -661,6 +661,28 @@ mod tests {
         srv.set_shared(&board, true);
         let (max, _, _) = s.open("Max", false, &board);
 
+        // Archived: not shared either; sharing it takes it out of the archive.
+        srv.set_archived(&board, true);
+        assert_eq!(refusal(&max), RefuseKind::Gone);
+        assert_eq!(refusal(&s.conn("Max", false, Some(&board))), RefuseKind::Gone);
+        std::thread::sleep(Duration::from_millis(300));
+        let b = srv.status().boards[0].clone();
+        assert!(b.archived && !b.shared);
+        srv.set_shared(&board, true);
+        let (max, _, _) = s.open("Max", false, &board);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!srv.status().boards[0].archived);
+
+        // Deleted, also with someone on it: they're told, and its folder is gone.
+        let other = s.board("Old one");
+        let (anna, _, _) = s.open("Anna", false, &other);
+        srv.delete(&other);
+        assert_eq!(refusal(&anna), RefuseKind::Gone);
+        assert_eq!(refusal(&s.conn("Anna", false, Some(&other))), RefuseKind::Gone);
+        std::thread::sleep(Duration::from_millis(500));
+        let st = srv.status();
+        assert_eq!((st.boards.len(), st.boards[0].id == board, st.not_deleted), (1, true, None));
+
         srv.set_code("BBBBBBBBBB".into());
         assert_eq!(refusal(&max), RefuseKind::Code);
         let again = s.conn_code("Max", false, None, "bbbbbbbbbb");

@@ -37,6 +37,9 @@ pub struct BoardStore {
     pub id: String,
     pub name: String,
     pub shared: bool,
+    /// Put away in the server window (never shared at the same time).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
     pub items: Vec<ItemRec>,
     pub media: Vec<Stored>,
 }
@@ -51,6 +54,7 @@ impl BoardStore {
             id: format!("{:016x}", random_u64()),
             name: name.to_string(),
             shared: true,
+            archived: false,
             items: Vec::new(),
             media: Vec::new(),
         };
@@ -116,6 +120,21 @@ impl BoardStore {
 
     pub fn media_mut(&mut self, key: &str) -> Option<&mut Stored> {
         self.media.iter_mut().find(|m| m.info.key == key)
+    }
+
+    /// Delete the board with everything in its folder. The folder is first renamed, so it's
+    /// either still all there (Err: a file in it is in use) or gone. Returns what's left to
+    /// remove with `remove_deleted`, which may take a while.
+    pub fn delete(&self) -> io::Result<PathBuf> {
+        let root = self.dir.parent().ok_or_else(|| io::Error::other("no folder"))?;
+        let to = root.join(format!("{DELETED}{:016x}", random_u64()));
+        std::fs::rename(&self.dir, &to)?;
+        Ok(to)
+    }
+
+    /// Space its files take on the disk.
+    pub fn bytes(&self) -> u64 {
+        self.media.iter().filter(|m| m.file.is_some()).map(|m| m.info.size).sum()
     }
 
     /// The files that items on the board use.
@@ -188,11 +207,27 @@ pub fn part_path(dir: &Path, key: &str) -> PathBuf {
     dir.join(".parts").join(safe_name(key))
 }
 
+/// Folders of deleted boards that aren't removed yet.
+const DELETED: &str = ".deleted-";
+
+fn is_deleted(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|n| n.to_string_lossy().starts_with(DELETED))
+}
+
+/// Remove what's left of deleted boards (also ones a crash or a file in use left behind).
+pub fn remove_deleted(root: &Path) {
+    for dir in std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_deleted(p)) {
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            log::warn!("server: can't remove all of {} yet: {e}", dir.display());
+        }
+    }
+}
+
 /// Every board in the server's folder, by name.
 pub fn load_all(root: &Path) -> Vec<BoardStore> {
     let Ok(rd) = std::fs::read_dir(root) else { return Vec::new() };
     let mut out: Vec<BoardStore> = Vec::new();
-    for dir in rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+    for dir in rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && !is_deleted(p)) {
         if !dir.join("board.json").exists() && backups(&dir).is_empty() {
             continue; // not a board
         }
@@ -289,6 +324,27 @@ mod tests {
 
         std::fs::remove_file(path).unwrap(); // deleted by hand: wanted again
         assert!(!load_all(&t.0)[0].media[0].info.ready);
+    }
+
+    #[test]
+    fn deleted_boards_leave_nothing() {
+        let t = Tmp::new();
+        let b = BoardStore::create(&t.0, "Old").unwrap();
+        let keep = BoardStore::create(&t.0, "Keep").unwrap();
+        std::fs::write(b.dir.join("media").join("a.mp4"), b"hello").unwrap();
+        // (Windows) a file that's open keeps all of it.
+        if cfg!(windows) {
+            use std::os::windows::fs::OpenOptionsExt;
+            let open = File::options().read(true).share_mode(1).open(b.dir.join("media").join("a.mp4")).unwrap();
+            assert!(b.delete().is_err());
+            assert_eq!(load_all(&t.0).len(), 2);
+            drop(open);
+        }
+        b.delete().unwrap();
+        assert_eq!(load_all(&t.0).len(), 1, "gone at once, also if the rest is never removed");
+        remove_deleted(&t.0);
+        let left: Vec<_> = std::fs::read_dir(&t.0).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(left, [keep.dir]);
     }
 
     #[test]

@@ -23,6 +23,11 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
   `studio.json` (boards folder, so choosing the same folder again keeps the link). Only
   "Reset link" changes the code. `online/config.rs` also has `studios.json` (joined) and
   `shared.json` (.elmb path + fingerprint -> board id, for "Open live version").
+- Server window, boards that aren't shared: **Share again / Archive / Delete**. Archive =
+  `BoardStore.archived` (hidden under "Archived (n)", never shared; Restore or sharing takes
+  it out). Delete asks first, then renames the folder to `.deleted-<random>` (all or nothing:
+  a file in use = nothing happens and the window says why) and removes it on a thread;
+  leftovers go at the next start. `ELMNTL_TEST_SERVER=archive|delete` shows them in test copies.
 - Files of deleted items: the server keeps them 7 days (`BoardStore::tidy`, `KEEP_UNUSED`),
   then deletes them while nobody has the board open. They aren't in `Welcome`; if an undo
   needs one, `Room::introduce` tells people who don't know it yet (an item whose file is

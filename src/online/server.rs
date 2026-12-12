@@ -52,6 +52,9 @@ pub struct BoardStatus {
     pub id: String,
     pub name: String,
     pub shared: bool,
+    pub archived: bool,
+    /// Space on the disk, files of deleted items included.
+    pub bytes: u64,
     pub files: usize,
     /// Files still being copied or uploaded.
     pub arriving: usize,
@@ -64,6 +67,8 @@ pub struct Status {
     /// Boards open right now, counted once per person and board.
     pub open: usize,
     pub error: Option<String>,
+    /// Why the last "Delete" didn't work.
+    pub not_deleted: Option<String>,
 }
 
 pub struct Server {
@@ -94,6 +99,16 @@ impl Server {
     /// Stop sharing a board (everyone on it is told), or share it again.
     pub fn set_shared(&self, id: &str, shared: bool) {
         let _ = self.tx.send(Ev::SetShared(id.to_string(), shared));
+    }
+
+    /// Put a board away (it's not shared then), or get it back.
+    pub fn set_archived(&self, id: &str, archived: bool) {
+        let _ = self.tx.send(Ev::SetArchived(id.to_string(), archived));
+    }
+
+    /// Delete a board and its files from the disk.
+    pub fn delete(&self, id: &str) {
+        let _ = self.tx.send(Ev::Delete(id.to_string()));
     }
 
     /// Reset link: from now on only the new code works; everyone is disconnected.
@@ -143,7 +158,12 @@ pub fn start(o: Options) -> io::Result<Server> {
         changed: o.changed,
         boards_sent: Vec::new(),
         error: None,
+        not_deleted: None,
     };
+    {
+        let root = o.root.clone();
+        std::thread::spawn(move || store::remove_deleted(&root));
+    }
     core.resume_copies();
     core.publish();
     let mut threads = Vec::new();
@@ -222,6 +242,8 @@ enum Ev {
     /// (None = copied on this PC).
     Arrived { board: String, key: String, from: Option<u32>, result: Result<(), String> },
     SetShared(String, bool),
+    SetArchived(String, bool),
+    Delete(String),
     CodeReset,
 }
 
@@ -437,6 +459,7 @@ struct Core {
     changed: Arc<dyn Fn() + Send + Sync>,
     boards_sent: Vec<BoardInfo>,
     error: Option<String>,
+    not_deleted: Option<String>,
 }
 
 impl Core {
@@ -508,13 +531,15 @@ impl Core {
                 id: r.store.id.clone(),
                 name: r.store.name.clone(),
                 shared: r.store.shared,
+                archived: r.store.archived,
+                bytes: r.store.bytes(),
                 files: used.len(),
                 arriving: r.store.media.iter().filter(|m| !m.info.ready && used.contains(&m.info.key)).count(),
                 people: r.people(),
             })
             .collect();
         boards.sort_by_key(|b| b.name.to_lowercase());
-        let now = Status { open: boards.iter().map(|b| b.people.len()).sum(), boards, error: self.error.clone() };
+        let now = Status { open: boards.iter().map(|b| b.people.len()).sum(), boards, error: self.error.clone(), not_deleted: self.not_deleted.clone() };
         let infos = infos(&now);
         if infos != self.boards_sent {
             for p in self.lobby.values() {
@@ -568,21 +593,73 @@ impl Core {
             Ev::SetShared(id, shared) => {
                 let Some(r) = self.rooms.get_mut(&id) else { return };
                 r.store.shared = shared;
+                r.store.archived &= !shared;
                 r.touch();
                 log::info!("server: \"{}\" is {}", r.store.name, if shared { "shared" } else { "not shared any more" });
                 if !shared {
-                    let reason = gone(&r.store.name);
-                    let ids: Vec<u32> = r.peers.keys().copied().collect();
-                    for id in ids {
-                        self.dismiss(id, RefuseKind::Gone, &reason);
-                    }
+                    self.clear_room(&id);
                 }
             }
+            Ev::SetArchived(id, archived) => {
+                let Some(r) = self.rooms.get_mut(&id) else { return };
+                (r.store.archived, r.store.shared) = (archived, r.store.shared && !archived);
+                r.touch();
+                log::info!("server: \"{}\" is {}", r.store.name, if archived { "archived" } else { "back from the archive" });
+                if archived {
+                    self.clear_room(&id);
+                }
+            }
+            Ev::Delete(id) => self.delete(&id),
             Ev::CodeReset => {
                 let ids: Vec<u32> = self.place.keys().copied().collect();
                 for id in ids {
                     self.dismiss(id, RefuseKind::Code, "The host made a new studio link: ask for it.");
                 }
+            }
+        }
+    }
+
+    /// Everyone has to leave this board.
+    fn clear_room(&mut self, board: &str) {
+        let Some(r) = self.rooms.get(board) else { return };
+        let reason = gone(&r.store.name);
+        for id in r.peers.keys().copied().collect::<Vec<u32>>() {
+            self.dismiss(id, RefuseKind::Gone, &reason);
+        }
+    }
+
+    fn delete(&mut self, id: &str) {
+        self.clear_room(id);
+        let Some(mut r) = self.rooms.remove(id) else { return };
+        r.uploads.clear(); // (closes their files)
+        let name = r.store.name.clone();
+        let result = if r.working.is_empty() {
+            // A file may be open for a moment longer (someone was just downloading it).
+            let mut tries = 0;
+            loop {
+                match r.store.delete() {
+                    Err(_) if tries < 4 => std::thread::sleep(Duration::from_millis(150)),
+                    other => break other.map_err(|e| format!("one of its files is in use ({e}). Close the board in the app and try again")),
+                }
+                tries += 1;
+            }
+        } else {
+            Err("files are still being copied into it. Try again in a moment".to_string())
+        };
+        match result {
+            Ok(_) => {
+                log::info!("server: \"{name}\" was deleted ({:.1} MB)", r.store.bytes() as f64 / 1e6);
+                self.not_deleted = None;
+                let root = self.root.clone();
+                std::thread::spawn(move || store::remove_deleted(&root));
+            }
+            Err(e) => {
+                let msg = format!("Couldn't delete \"{name}\": {e}");
+                log::warn!("server: {msg}");
+                self.not_deleted = Some(msg);
+                r.store.shared = false;
+                r.touch();
+                self.rooms.insert(id.to_string(), r);
             }
         }
     }
