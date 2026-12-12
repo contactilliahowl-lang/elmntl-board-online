@@ -65,6 +65,13 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
   underlined, in the editor too (`ui::note_job`). Only Ctrl+click opens one (`App::link_at`,
   `open_link`, `grab::open_in_browser`: web links only); double-click edits as always. Nothing is
   stored, the text alone decides. `ShellExecuteW` picks the default browser.
+- **Editor and finished note look the same to the pixel** (Illia saw the text jump on release).
+  Keep it so: `notes::shape` places letters with harfrust like egui (pair spacing: "//", "AV");
+  `ui::note_galley` puts the editor's lines where `rasterize` has them; the editor's box is
+  `natural_size`, outline outside, font family `note` without hinting; `rasterize` copies egui's
+  text blending. When the view rests (`NOTES_REST`) a note's picture is made for exactly the
+  pixels on screen and drawn on whole pixels (`note_scale`, `same_scale`); `commit_edit` makes it
+  at once. Boxes from older versions (wider) are refitted on load (`box_of_height`), not sent.
 - What's moved comes to the front (`Drag::Move` -> `bring_to_front`).
 - **Tabs can be dragged** (`ui::tab_strip`, `TabDrag`, `App::move_tab`); the order is in
   session.json. The online bar is beside the File button and the tabs get the room it leaves

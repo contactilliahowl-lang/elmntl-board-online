@@ -7,6 +7,8 @@
 //! the in-place editor and the rest of the UI use, so text looks the same while editing
 //! and after.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -56,10 +58,31 @@ impl Note {
 
     /// Size of the note box at scale 1 (world units).
     pub fn natural_size(&self) -> DVec2 {
+        // (Asked for several times per note and frame.)
+        thread_local!(static KNOWN: RefCell<HashMap<u64, DVec2>> = RefCell::default());
+        let key = self.key();
+        if let Some(size) = KNOWN.with_borrow(|k| k.get(&key).copied()) {
+            return size;
+        }
         let l = layout(&self.text, self.size);
         let w = (l.width + 2.0 * l.pad).max(self.size * 1.5);
         let h = l.lines as f32 * l.line_h + 2.0 * l.pad;
-        DVec2::new(w as f64, h as f64)
+        let size = DVec2::new(w as f64, h as f64);
+        KNOWN.with_borrow_mut(|k| {
+            if k.len() > 4096 {
+                k.clear();
+            }
+            k.insert(key, size);
+        });
+        size
+    }
+
+    /// The box of a note that was `h` high, with the text as this version lays it out (an older
+    /// one may have made it wider): same height (= text size), so nothing looks squashed.
+    pub fn box_of_height(&self, w: f64, h: f64) -> DVec2 {
+        let nat = self.natural_size();
+        let scale = h / nat.y.max(1e-9);
+        if scale.is_finite() && scale > 0.0 { DVec2::new(nat.x * scale, h) } else { DVec2::new(w, h) }
     }
 
     /// The link at a point of the note's box (world units at scale 1).
@@ -72,9 +95,9 @@ impl Note {
     }
 }
 
-/// Width of the line under links, for a font size.
+/// Width of the line under links, for a font size (whole pixels).
 pub fn link_line(px: f32) -> f32 {
-    (px * LINK_LINE_EM).max(1.0)
+    (px * LINK_LINE_EM).round().max(1.0)
 }
 
 /// Where the web links are in a text (bytes): http://, https:// or www., up to the next space,
@@ -133,9 +156,18 @@ struct LinkRun {
     x1: f32,
 }
 
+struct Glyph {
+    id: GlyphId,
+    /// From the start of the text; y = from the baseline, downwards.
+    x: f32,
+    y: f32,
+    line: usize,
+    /// Part of a link.
+    link: bool,
+}
+
 struct Layout {
-    /// Glyph, x, line, part of a link.
-    glyphs: Vec<(GlyphId, f32, usize, bool)>,
+    glyphs: Vec<Glyph>,
     links: Vec<LinkRun>,
     width: f32,
     lines: usize,
@@ -144,47 +176,72 @@ struct Layout {
     pad: f32,
 }
 
-fn layout(text: &str, px: f32) -> Layout {
+/// Height of a line of text, for a font size.
+pub fn line_height(px: f32) -> f32 {
     let sf = font().as_scaled(px_scale(px));
-    let line_h = sf.height() + sf.line_gap();
+    sf.height() + sf.line_gap()
+}
+
+/// Letters of a piece of text with the font's own spacing between pairs (like egui's layout;
+/// without it "//" or "AV" is too wide): glyph, where it is in the text, x, y. And the width.
+fn shape(text: &str, px: f32) -> (Vec<(GlyphId, usize, f32, f32)>, f32) {
+    static FONT: OnceLock<harfrust::Font> = OnceLock::new();
+    let shaper = FONT.get_or_init(|| harfrust::Font::new(harfrust::font::Blob::from(crate::theme::RUBIK_TTF), 0).expect("bundled font"));
+    let mut buf = harfrust::Buffer::new();
+    buf.push_str(text);
+    buf.guess_segment_properties();
+    let mut out = Vec::with_capacity(text.len());
+    let mut x = 0.0;
+    if harfrust::shape(&harfrust::ShaperFont::new(shaper), &mut buf, harfrust::ShapeOptions::new()).is_err() {
+        return (out, x);
+    }
+    let k = px / font().units_per_em().unwrap_or(1000.0);
+    let space = font().h_advance_unscaled(font().glyph_id(' '));
+    for (g, p) in buf.glyph_infos().iter().zip(buf.glyph_positions()) {
+        let at = g.cluster as usize;
+        let mut advance = p.x_advance as f32 * k;
+        let mut id = GlyphId(g.glyph_id as u16);
+        match text[at..].chars().next() {
+            Some('\t') => (id, advance) = (font().glyph_id(' '), space * 4.0 * k),
+            Some('\r') => continue,
+            _ => {}
+        }
+        out.push((id, at, x + p.x_offset as f32 * k, -p.y_offset as f32 * k));
+        x += advance;
+    }
+    (out, x)
+}
+
+fn layout(text: &str, px: f32) -> Layout {
     let mut glyphs = Vec::new();
     let mut width = 0.0f32;
     let mut lines = 0;
-    let mut runs: Vec<LinkRun> = links(text).into_iter().map(|range| LinkRun { range, line: 0, x0: 0.0, x1: 0.0 }).collect();
-    let mut run = 0; // the next one
-    let mut line_start = 0;
+    let mut runs = Vec::new();
+    let mut found = links(text).into_iter().peekable();
+    let mut start = 0;
     for (li, line) in text.split('\n').enumerate() {
         lines = li + 1;
+        let end = start + line.len();
         let mut x = 0.0f32;
-        let mut prev: Option<GlyphId> = None;
-        for (i, c) in line.char_indices() {
-            if c == '\r' {
-                continue;
-            }
-            let id = sf.glyph_id(if c == '\t' { ' ' } else { c });
-            if let Some(p) = prev {
-                x += sf.kern(p, id);
-            }
-            let at = line_start + i;
-            while runs.get(run).is_some_and(|r| r.range.end <= at) {
-                run += 1;
-            }
-            let link = runs.get_mut(run).filter(|r| r.range.start <= at);
-            glyphs.push((id, x, li, link.is_some()));
-            let start = x;
-            x += sf.h_advance(id) * if c == '\t' { 4.0 } else { 1.0 };
-            if let Some(r) = link {
-                if r.range.start == at {
-                    (r.line, r.x0) = (li, start);
+        let mut at = start;
+        // Text and links in turn, each shaped by itself (as in `ui::note_job`).
+        while at < end {
+            let next = found.next_if(|r| r.start < end);
+            for (part, link) in [(at..next.as_ref().map_or(end, |r| r.start), false), (next.clone().unwrap_or(end..end), true)] {
+                let (shaped, w) = shape(&text[part.clone()], px);
+                glyphs.extend(shaped.into_iter().map(|(id, _, gx, y)| Glyph { id, x: x + gx, y, line: li, link }));
+                if link && !part.is_empty() {
+                    runs.push(LinkRun { range: part.clone(), line: li, x0: x, x1: x + w });
                 }
-                r.x1 = x;
+                x += w;
             }
-            prev = Some(id);
+            at = next.map_or(end, |r| r.end);
         }
         width = width.max(x);
-        line_start += line.len() + 1;
+        start = end + 1;
     }
-    Layout { glyphs, links: runs, width, lines: lines.max(1), line_h, ascent: sf.ascent(), pad: px * PAD_EM }
+    let ascent = font().as_scaled(px_scale(px)).ascent();
+    Layout { glyphs, links: runs, width, lines: lines.max(1), line_h: line_height(px), ascent, pad: px * PAD_EM }
 }
 
 /// Largest raster scale that keeps the texture within GPU/memory limits.
@@ -211,11 +268,12 @@ pub fn rasterize(note: &Note, scale: f32) -> Vec<MipLevel> {
             }
         }
     };
-    for (id, x, line, link) in &l.glyphs {
-        let glyph = id.with_scale_and_position(
-            px_scale(px),
-            point(l.pad + x, l.pad + l.ascent + *line as f32 * l.line_h),
-        );
+    // Lines sit on whole pixels, rounded the way the editor does it (`ui::note_galley`).
+    let pad = l.pad.round();
+    let top = |line: usize| pad + (line as f32 * l.line_h).round();
+    let ascent = (l.ascent + l.line_h.round() - l.line_h).round();
+    for Glyph { id, x, y, line, link } in &l.glyphs {
+        let glyph = id.with_scale_and_position(px_scale(px), point(pad + x, top(*line) + ascent + y));
         if let Some(outline) = font().outline_glyph(glyph) {
             let b = outline.px_bounds();
             outline.draw(|gx, gy, c| {
@@ -225,14 +283,11 @@ pub fn rasterize(note: &Note, scale: f32) -> Vec<MipLevel> {
     }
     // The lines under links, where egui draws them in the editor.
     for r in &l.links {
-        let mid = l.pad + r.line as f32 * l.line_h + font().as_scaled(px_scale(px)).height();
-        let half = link_line(px) * 0.5;
-        let (y0, y1) = (mid - half, mid + half);
-        let (x0, x1) = (l.pad + r.x0, l.pad + r.x1);
-        for y in y0.floor() as i64..y1.ceil() as i64 {
-            let c = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
-            for x in x0.round() as i64..x1.round() as i64 {
-                ink(x, y, c, true);
+        let mid = top(r.line) + ascent - l.ascent + font().as_scaled(px_scale(px)).height();
+        let y0 = (mid - link_line(px) * 0.5).round() as i64;
+        for y in y0..y0 + link_line(px) as i64 {
+            for x in (pad + r.x0).round() as i64..(pad + r.x1).round() as i64 {
+                ink(x, y, 1.0, true);
             }
         }
     }
@@ -249,13 +304,22 @@ pub fn rasterize(note: &Note, scale: f32) -> Vec<MipLevel> {
     };
     let [r, g, bl, alpha] = note.color;
     let bg_a = 1.0 - (1.0 - BACKDROP_ALPHA as f32 / 255.0).powf(2.2);
+    // Letters too: what egui shows for each coverage (it makes thin parts stronger and blends in
+    // gamma space), turned into the colour that gives the same on the board.
+    let canvas = to_lin(crate::theme::BG32.r());
+    let behind = crate::theme::BG32.r() as f32 * (1.0 - BACKDROP_ALPHA as f32 / 255.0);
     let table = |rgb: [u8; 3]| -> Vec<[u8; 4]> {
-        let text_lin = rgb.map(to_lin);
         (0..256).map(|i| {
-            let ta = i as f32 / 255.0 * alpha as f32 / 255.0;
+            let c = i as f32 / 255.0;
+            let ta = (2.0 * c - c * c) * alpha as f32 / 255.0;
             let out_a = ta + bg_a * (1.0 - ta);
-            let k = if out_a > 0.0 { ta / out_a } else { 0.0 }; // backdrop is black
-            [to_srgb(text_lin[0] * k), to_srgb(text_lin[1] * k), to_srgb(text_lin[2] * k), (out_a * 255.0).round() as u8]
+            let [r, g, b] = rgb.map(|v| {
+                let shown = v as f32 * ta + behind * (1.0 - ta);
+                let l = shown / 255.0;
+                let l = if l <= 0.04045 { l / 12.92 } else { ((l + 0.055) / 1.055).powf(2.4) };
+                to_srgb(((l - canvas * (1.0 - out_a)) / out_a).max(0.0))
+            });
+            [r, g, b, (out_a * 255.0).round() as u8]
         }).collect()
     };
     let (lut, link_lut) = (table([r, g, bl]), table(LINK_COLOR));
@@ -318,6 +382,11 @@ impl Rasterizer {
     }
 }
 
+/// Practically the same: a picture made for one fits the other pixel for pixel.
+pub fn same_scale(a: f32, b: f32) -> bool {
+    (a / b - 1.0).abs() < 1e-5
+}
+
 /// Pick a raster scale (power of two) for a note shown at `px_per_unit` on screen.
 pub fn bucket_for(px_per_unit: f64, max: f32) -> f32 {
     let b = 2f32.powf((px_per_unit.max(1e-6) as f32).log2().ceil());
@@ -354,15 +423,21 @@ mod tests {
         crate::theme::install_fonts(&ctx);
         let _ = ctx.run_ui(Default::default(), |_| {});
         for text in ["Hello world", "Привіт, ґїє!
-Second line", "ELMNTL WORKS 2026", "see https://www.behance.net/a_b?c=1 ok"] {
+Second line", "ELMNTL WORKS 2026", "see https://www.behance.net/a_b?c=1 ok", "AVATAR To.Ty, файл: ГА\n\nУТ\thttps://x.com/i/history"] {
             let size = 32.0;
-            let job = crate::ui::note_job(text, crate::theme::note_font(size), egui::Color32::WHITE);
-            let g = ctx.fonts_mut(|f| f.layout_job(job));
+            let g = crate::ui::note_galley(&ctx, text, crate::theme::note_font(size), egui::Color32::WHITE);
             let l = layout(text, size);
+            // Each letter in the same place.
+            let there = g.rows.iter().enumerate().flat_map(|(i, r)| r.row.glyphs.iter().map(move |g| (i, g.pos.x, g.font_ascent)));
+            for (ours, (line, x, ascent)) in l.glyphs.iter().zip(there) {
+                assert_eq!(ours.line, line);
+                assert!((ours.x - x).abs() <= 1.0, "{text:?}: x egui {x} vs note {}", ours.x);
+                assert!((l.ascent - ascent).abs() < 0.1, "ascent egui {ascent} vs note {}", l.ascent);
+            }
             let (ew, eh) = (g.size().x, g.size().y);
             let (nw, nh) = (l.width, l.lines as f32 * l.line_h);
-            assert!((ew - nw).abs() < nw * 0.02 + 1.0, "{text:?}: width egui {ew} vs note {nw}");
-            assert!((eh - nh).abs() < nh * 0.02 + 1.0, "{text:?}: height egui {eh} vs note {nh}");
+            assert!((ew - nw).abs() < 0.1, "{text:?}: width egui {ew} vs note {nw}");
+            assert!((eh - nh).abs() <= 1.0, "{text:?}: height egui {eh} vs note {nh}");
         }
     }
 

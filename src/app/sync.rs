@@ -1240,7 +1240,9 @@ impl App {
         } else {
             (SOLID_MEDIA, None, r.color.unwrap_or([0.5; 3]))
         };
-        Some(Item { id: r.id, media, pos: DVec2::new(r.x, r.y), size: DVec2::new(r.w, r.h), color, note, crop: r.crop.and_then(crate::board::good_crop) })
+        // (Not sent back: `base` gets the same box.)
+        let size = note.as_ref().map_or(DVec2::new(r.w, r.h), |n| n.box_of_height(r.w, r.h));
+        Some(Item { id: r.id, media, pos: DVec2::new(r.x, r.y), size, color, note, crop: r.crop.and_then(crate::board::good_crop) })
     }
 
     // -----------------------------------------------------------------------

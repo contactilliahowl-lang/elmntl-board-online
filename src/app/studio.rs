@@ -442,7 +442,7 @@ impl App {
     /// ELMNTL_TEST_GOTO=<name> (click that person's picture, 6 s after the start),
     /// ELMNTL_TEST_DO=<step>;<step>... (a step every second, from 6 s on): sel:<n> (the item with
     /// the n-th smallest id), delete, undo, save, ctrl:1|0, press:<u>,<v> / move:<u>,<v> (the mouse, in parts of
-    /// the selected item as it was at the last press), up, edit (the selected note),
+    /// the selected item as it was at the last press), up, edit (the selected note), note:<text, | = new line>, finish,
     /// ctrlclick:<u>,<v> (opens the browser for real!), dblclick:<u>,<v>,
     /// ELMNTL_TEST_NOTES=<ms> (a new note on the showing live board every <ms>).
     fn test_hooks(&mut self) {
@@ -540,6 +540,13 @@ impl App {
                     self.on_cursor_moved(self.camera.world_to_screen(pos + size * uv));
                 }
                 "up" => self.on_mouse_button(Left, Released),
+                "note" => {
+                    self.start_new_note(self.camera.center);
+                    if let Some(ed) = &mut self.editing {
+                        ed.text = arg.replace('|', "\n");
+                    }
+                }
+                "finish" => self.commit_edit(),
                 // (In one go, so a hand on the real mouse doesn't get in between.)
                 "ctrlclick" | "dblclick" => {
                     let Some((pos, size)) = self.board.bounds(Some(&self.selection)).map(|(a, b)| (a, b - a)) else { return };

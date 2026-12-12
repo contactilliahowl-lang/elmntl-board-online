@@ -90,8 +90,13 @@ pub fn install_fonts(ctx: &egui::Context) {
     let default_prop = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let mut prop = vec!["Rubik".to_string()];
     prop.extend(default_prop);
-    // Notes use Rubik too (same file `notes.rs` rasterizes with).
-    fonts.families.insert(FontFamily::Name("note".into()), prop.clone());
+    // Notes use Rubik too (same file `notes.rs` rasterizes with), its letters not fitted to the
+    // pixels: the finished note can't do that either (it's scaled).
+    let free = egui::FontTweak { hinting: Some(false), ..Default::default() };
+    fonts.font_data.insert("Rubik note".into(), Arc::new(FontData::from_static(RUBIK_TTF).tweak(free)));
+    let mut note = prop.clone();
+    note[0] = "Rubik note".into();
+    fonts.families.insert(FontFamily::Name("note".into()), note);
     fonts.families.insert(FontFamily::Proportional, prop);
     ctx.set_fonts(fonts);
 

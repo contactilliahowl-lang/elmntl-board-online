@@ -1682,10 +1682,10 @@ fn draw_crop(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
 // ---------------------------------------------------------------------------
 
 /// A note's text, never wrapped, with its links as the finished note shows them.
-pub fn note_job(text: &str, font: egui::FontId, color: Color32) -> egui::text::LayoutJob {
+fn note_job(text: &str, font: egui::FontId, color: Color32, ppp: f32) -> egui::text::LayoutJob {
     let [r, g, b] = notes::LINK_COLOR;
     let link = Color32::from_rgb(r, g, b);
-    let line = Stroke::new(notes::link_line(font.size), link);
+    let line = Stroke::new(notes::link_line(font.size * ppp) / ppp, link);
     let plain = egui::TextFormat::simple(font.clone(), color);
     let linked = egui::TextFormat { underline: line, ..egui::TextFormat::simple(font, link) };
     let mut job = egui::text::LayoutJob::default();
@@ -1702,6 +1702,22 @@ pub fn note_job(text: &str, font: egui::FontId, color: Color32) -> egui::text::L
     job
 }
 
+/// The text as the finished note has it: egui makes every line a whole number of pixels high,
+/// which adds up over many lines; here each one is just moved to the nearest pixel.
+pub fn note_galley(ctx: &egui::Context, text: &str, font: egui::FontId, color: Color32) -> std::sync::Arc<egui::Galley> {
+    let ppp = ctx.pixels_per_point();
+    let line_h = notes::line_height(font.size * ppp);
+    let mut galley = ctx.fonts_mut(|f| f.layout_job(note_job(text, font, color, ppp)));
+    if galley.rows.len() > 1 {
+        let g = std::sync::Arc::make_mut(&mut galley);
+        for (i, row) in g.rows.iter_mut().enumerate() {
+            row.pos.y = (i as f32 * line_h).round() / ppp;
+        }
+        g.rect.max.y = g.rows.last().map_or(0.0, |r| r.rect().max.y);
+    }
+    galley
+}
+
 /// In-place text editor drawn exactly where the note sits, with the same font/size and
 /// backdrop, so the note doesn't jump when you finish typing. Its frame is the
 /// selection box while editing, and it grows with the text (never wraps).
@@ -1710,61 +1726,55 @@ fn draw_note_editor(app: &mut App, ctx: &egui::Context, ppp: f64, actions: &mut 
     let Some(tl) = app.editing.as_ref().map(|ed| pt(app.camera.world_to_screen(ed.pos), ppp)) else { return };
     let Some(ed) = app.editing.as_mut() else { return };
     let font_pt = ((ed.size as f64 * ed.scale * zoom / ppp) as f32).max(4.0);
-    let pad = font_pt * notes::PAD_EM;
+    // (On whole pixels, like the finished note.)
+    let px = |v: f32| (v * ppp as f32).round() / ppp as f32;
+    let tl = Pos2::new(px(tl.x), px(tl.y));
+    let pad = px(font_pt * notes::PAD_EM);
     let [r, g, b, a] = ed.color;
     let color = Color32::from_rgba_unmultiplied(r, g, b, a);
     let font_id = theme::note_font(font_pt);
 
-    // Measure with egui's own text layout so the box always hugs the text exactly.
+    // The box is the finished note's.
     let shown = if ed.text.is_empty() { "Type a note…".to_string() } else { ed.text.clone() };
-    let measured = ctx.fonts_mut(|f| f.layout_job(note_job(&shown, font_id.clone(), color)));
-    let text_w = measured.size().x + (font_pt * 0.08).max(2.0); // room for the cursor
-    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
-        ui.ctx().fonts_mut(|f| f.layout_job(note_job(buf.as_str(), font_id.clone(), color)))
-    };
+    let natural = notes::Note { text: shown, size: ed.size, color: ed.color }.natural_size() * (font_pt / ed.size) as f64;
+    let rect = Rect::from_min_size(tl, Vec2::new(natural.x as f32, natural.y as f32));
+    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| note_galley(ui.ctx(), buf.as_str(), font_id.clone(), color);
 
-    let area = egui::Area::new(egui::Id::unique("note-editor")).fixed_pos(tl).order(egui::Order::Foreground).show(
-        ctx,
-        |ui| {
-            // Areas start from last frame's size; let the editor grow as you type.
-            ui.set_max_width(text_w + pad * 2.0 + 8.0);
-            egui::Frame::NONE
-                .fill(Color32::from_black_alpha(notes::BACKDROP_ALPHA))
-                .stroke(Stroke::new(1.5, ACCENT))
-                .inner_margin(egui::Margin::same(pad.round().clamp(0.0, 120.0) as i8))
-                .show(ui, |ui| {
-                    ui.set_max_width(text_w);
-                    let resp = ui.add(
-                        egui::TextEdit::multiline(&mut ed.text)
-                            .font(font_id.clone())
-                            .text_color(color)
-                            .frame(egui::Frame::NONE)
-                            .desired_width(text_w)
-                            .desired_rows(1)
-                            .layouter(&mut layouter)
-                            .hint_text("Type a note…"),
-                    );
-                    if ed.focus_frames > 0 {
-                        resp.request_focus();
-                        ed.focus_frames -= 1;
-                        ctx.request_repaint(); // run the guard frames even if nothing else changes
-                    } else if resp.lost_focus() {
-                        actions.commit_note = true;
-                    }
-                });
-        },
-    );
+    let area = egui::Area::new(egui::Id::unique("note-editor")).fixed_pos(tl).constrain(false).order(egui::Order::Foreground);
+    area.show(ctx, |ui| {
+        ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(notes::BACKDROP_ALPHA));
+        ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.5, ACCENT), StrokeKind::Outside);
+        // (The text goes on to the right edge: room for the text cursor.)
+        let text = Rect::from_min_max(rect.min + Vec2::splat(pad), rect.max);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(text), |ui| {
+            let resp = ui.add(
+                egui::TextEdit::multiline(&mut ed.text)
+                    .font(font_id.clone())
+                    .text_color(color)
+                    .frame(egui::Frame::NONE)
+                    .desired_width(text.width())
+                    .desired_rows(1)
+                    .layouter(&mut layouter)
+                    .hint_text("Type a note…"),
+            );
+            if ed.focus_frames > 0 {
+                resp.request_focus();
+                ed.focus_frames -= 1;
+                ctx.request_repaint(); // run the guard frames even if nothing else changes
+            } else if resp.lost_focus() {
+                actions.commit_note = true;
+            }
+        });
+    });
 
     // Selection handles on the editor frame.
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("note-editor-handles")));
-    let rect = area.response.rect;
     for c in [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()] {
         let hr = Rect::from_center_size(c, Vec2::splat(HANDLE_SIZE as f32));
         painter.rect_filled(hr, 1.0, Color32::WHITE);
         painter.rect_stroke(hr, 1.0, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Online

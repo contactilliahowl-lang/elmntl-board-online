@@ -1030,6 +1030,7 @@ dependencies = [
  "embed-manifest",
  "env_logger",
  "glam",
+ "harfrust",
  "image",
  "log",
  "pollster 1.0.3",

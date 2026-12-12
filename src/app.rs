@@ -59,6 +59,8 @@ enum BatchKey {
 struct NoteTexture {
     key: u64,
     scale: f32,
+    /// How much of the picture the note fills (to the right and down).
+    part: [f32; 2],
     texture: GpuTexture,
 }
 
@@ -135,6 +137,9 @@ impl Doc {
             && self.board.revision != self.saved_revision && !(self.board.is_empty() && self.current_file.is_none())
     }
 }
+
+/// Notes are drawn with the exact pixels once the view has been still this long.
+const NOTES_REST: Duration = Duration::from_millis(120);
 
 /// Less than this of deleted files stays in a board file.
 const DROP_FROM: u64 = 1_000_000;
@@ -276,6 +281,8 @@ pub struct App {
     note_raster: Rasterizer,
     note_tex: HashMap<ItemId, NoteTexture>,
     note_pending: HashMap<ItemId, (u64, f32)>,
+    /// Where the notes were last drawn (centre, zoom), and since when.
+    note_view: ((DVec2, f64), Instant),
     pub editing: Option<NoteEdit>,
     pub fps: f32,
     /// Slowest frame in the last second (ms) — shows stutters the fps average hides.
@@ -457,6 +464,7 @@ impl App {
             note_raster: Rasterizer::new(),
             note_tex: HashMap::new(),
             note_pending: HashMap::new(),
+            note_view: ((DVec2::ZERO, 0.0), Instant::now()),
             editing: None,
             fps: 60.0,
             worst_ms: 0.0,
@@ -1309,8 +1317,16 @@ impl App {
                 let (pos, size) = it.whole();
                 instances.push(Instance { rect: rect(pos, size), color: [1.0, 1.0, 1.0, 0.25], uv: [0.0, 0.0, 1.0, 1.0] });
             }
-            let uv = it.crop.filter(|_| key != BatchKey::White).unwrap_or([0.0, 0.0, 1.0, 1.0]).map(|v| v as f32);
-            instances.push(Instance { rect: rect(it.pos, it.size), color, uv });
+            let mut uv = it.crop.filter(|_| key != BatchKey::White).unwrap_or([0.0, 0.0, 1.0, 1.0]).map(|v| v as f32);
+            let mut rect = rect(it.pos, it.size);
+            if let (Some(note), Some(t)) = (&it.note, self.note_tex.get(&it.id)) {
+                uv = [0.0, 0.0, t.part[0], t.part[1]];
+                // Pixel for pixel: on whole pixels, or it would be blurred.
+                if notes::same_scale(t.scale, self.note_scale(it, note)) && self.notes_still() {
+                    (rect[0], rect[1]) = (rect[0].round(), rect[1].round());
+                }
+            }
+            instances.push(Instance { rect, color, uv });
             let end = instances.len() as u32;
             match batches.last_mut() {
                 Some((k, r)) if *k == key => r.end = end,
@@ -1324,25 +1340,44 @@ impl App {
     // Notes
     // -----------------------------------------------------------------------
 
-    /// Ask for a sharper (or updated) rendering of each visible note when needed.
+    /// Ask for a sharper (or updated) rendering of each visible note when needed: while the view
+    /// moves a picture that's big enough, when it rests one with exactly the pixels on screen
+    /// (as sharp as the editor, so nothing changes when you finish typing).
     fn update_notes(&mut self, visible: &[Item]) {
+        let view = (self.camera.center, self.camera.zoom);
+        if self.note_view.0 != view {
+            self.note_view = (view, Instant::now());
+        }
+        let still = self.notes_still();
         for it in visible {
             let Some(note) = &it.note else { continue };
             let key = note.key();
-            let natural = note.natural_size();
-            let px_per_unit = self.camera.zoom * it.size.x / natural.x.max(1e-9);
-            let bucket = notes::bucket_for(px_per_unit, notes::max_scale(note));
-            let have = self.note_tex.get(&it.id);
-            let up_to_date = have.is_some_and(|t| t.key == key && t.scale >= bucket);
-            let pending = self.note_pending.get(&it.id).is_some_and(|&(k, s)| k == key && s >= bucket);
+            let max = notes::max_scale(note);
+            let exact = self.note_scale(it, note);
+            let good = |k: u64, s: f32| {
+                k == key && if still && exact <= max && exact > 0.1 { notes::same_scale(s, exact) } else { s * 1.05 >= exact.min(max) }
+            };
+            let up_to_date = self.note_tex.get(&it.id).is_some_and(|t| good(t.key, t.scale));
+            let pending = self.note_pending.get(&it.id).is_some_and(|&(k, s)| good(k, s));
             if !up_to_date && !pending {
-                self.note_pending.insert(it.id, (key, bucket));
-                self.note_raster.submit(RasterJob { item: it.id, key, scale: bucket, note: (**note).clone() });
+                let scale = if still && exact <= max && exact > 0.1 { exact } else { notes::bucket_for(exact as f64, max) };
+                self.note_pending.insert(it.id, (key, scale));
+                self.note_raster.submit(RasterJob { item: it.id, key, scale, note: (**note).clone() });
             }
         }
-        if !self.note_pending.is_empty() {
+        if !self.note_pending.is_empty() || (!still && visible.iter().any(|it| it.is_note())) {
             self.animating = true;
         }
+    }
+
+    /// The view hasn't moved for a moment.
+    fn notes_still(&self) -> bool {
+        self.note_view.0 == (self.camera.center, self.camera.zoom) && self.note_view.1.elapsed() > NOTES_REST
+    }
+
+    /// Pixels on screen per unit of a note's own size.
+    fn note_scale(&self, it: &Item, note: &Note) -> f32 {
+        (self.camera.zoom * it.size.x / note.natural_size().x.max(1e-9)) as f32
     }
 
     fn pump_notes(&mut self) {
@@ -1355,10 +1390,17 @@ impl App {
             if current != Some(r.key) {
                 continue;
             }
-            let levels: Vec<(u32, u32, &[u8])> = r.mips.iter().map(|l| (l.width, l.height, l.data.as_slice())).collect();
-            let texture = self.renderer.create_texture(&self.gpu.device, &self.gpu.queue, &levels);
-            self.note_tex.insert(r.item, NoteTexture { key: r.key, scale: r.scale, texture });
+            self.show_note(r.item, r.key, r.scale, &r.mips);
         }
+    }
+
+    fn show_note(&mut self, id: ItemId, key: u64, scale: f32, mips: &[media::MipLevel]) {
+        let levels: Vec<(u32, u32, &[u8])> = mips.iter().map(|l| (l.width, l.height, l.data.as_slice())).collect();
+        let texture = self.renderer.create_texture(&self.gpu.device, &self.gpu.queue, &levels);
+        // (The picture is a whole number of pixels, the note a little less.)
+        let nat = self.board.get(id).and_then(|it| it.note.as_ref()).map_or(DVec2::ONE, |n| n.natural_size()) * scale as f64;
+        let part = mips.first().map_or([1.0; 2], |m| [(nat.x / m.width as f64).min(1.0) as f32, (nat.y / m.height as f64).min(1.0) as f32]);
+        self.note_tex.insert(id, NoteTexture { key, scale, part, texture });
     }
 
     /// Start typing a new note with its top-left at a world point.
@@ -1367,9 +1409,11 @@ impl App {
         self.selection.clear();
         let scale = 1.0 / self.camera.zoom; // readable size at the current zoom
         let pad = (notes::DEFAULT_SIZE * notes::PAD_EM) as f64 * scale;
+        // (On whole pixels, like the text in the editor.)
+        let corner = self.camera.world_to_screen(world - DVec2::new(pad, pad + notes::DEFAULT_SIZE as f64 * scale * 0.6));
         self.editing = Some(NoteEdit {
             item: None,
-            pos: world - DVec2::new(pad, pad + notes::DEFAULT_SIZE as f64 * scale * 0.6),
+            pos: self.camera.screen_to_world(corner.round()),
             scale,
             text: String::new(),
             size: notes::DEFAULT_SIZE,
@@ -1413,7 +1457,11 @@ impl App {
         }
         let note = Note { text, size: ed.size, color: ed.color };
         let size = note.natural_size() * ed.scale;
-        match existing {
+        // The finished note is there in the same frame (the old picture of it would be stretched).
+        let scale = ((self.camera.zoom * ed.scale) as f32).min(notes::max_scale(&note));
+        let area = size.x * size.y * (scale as f64 / ed.scale).powi(2);
+        let picture = (area < 4e6).then(|| (note.key(), scale, notes::rasterize(&note, scale)));
+        let id = match existing {
             Some(id) => {
                 let unchanged = self.board.get(id).and_then(|it| it.note.as_deref()).is_some_and(|n| *n == note);
                 if !unchanged {
@@ -1423,6 +1471,7 @@ impl App {
                         it.size = size;
                     }
                 }
+                id
             }
             None => {
                 self.board.checkpoint();
@@ -1437,7 +1486,11 @@ impl App {
                 });
                 self.selection.clear();
                 self.selection.insert(id);
+                id
             }
+        };
+        if let Some((key, scale, mips)) = picture {
+            self.show_note(id, key, scale, &mips);
         }
         self.window.request_redraw();
     }
@@ -2338,9 +2391,7 @@ impl App {
                 // Fit the box to the text as this version lays it out (boards saved with an
                 // older note font had other proportions): keep the height (= text size) and
                 // the top-left corner.
-                let nat = note.natural_size();
-                let scale = it.h / nat.y.max(1e-9);
-                let size = if scale.is_finite() && scale > 0.0 { nat * scale } else { DVec2::new(it.w, it.h) };
+                let size = note.box_of_height(it.w, it.h);
                 self.board.insert_with_id(Item {
                     id: it.id,
                     media: NOTE_MEDIA,
