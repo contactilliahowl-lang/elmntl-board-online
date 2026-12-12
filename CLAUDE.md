@@ -34,7 +34,7 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
   `ELMNTL_TEST_SPLASH=<hour>[,<seconds since the press>]` (the second one freezes it).
 - **Check for updates**: row in the File menu, button in the server window (`Updater::ask`,
   `ask_label`: the answer shows on the button itself). Found = the update popup opens.
-- Server window, boards that aren't shared: **Share again / Archive / Delete**. Archive =
+- Server window, boards that aren't shared: **Share again / Archive / trash icon (Delete, `ui::trash_button`)**. Archive =
   `BoardStore.archived` (hidden under "Archived (n)", never shared; Restore or sharing takes
   it out). Delete asks first, then renames the folder to `.deleted-<random>` (all or nothing:
   a file in use = nothing happens and the window says why) and removes it on a thread;
@@ -43,6 +43,16 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
   then deletes them while nobody has the board open. They aren't in `Welcome`; if an undo
   needs one, `Room::introduce` tells people who don't know it yet (an item whose file is
   unknown would be dropped). The app downloads only what items use (`want_used`).
+- **Files inspector** (File menu, `app/inspect.rs`, `ui::draw_inspector`; Illia's mockup): every
+  file of the board with its size and a trash button, biggest first, and "Quick clean". Trash on
+  a file that's on the board only takes its items off (undo works); on a "deleted" one, or Quick
+  clean, it's gone for good. Live boards: `ListFiles` / `CleanFiles` -> `Files` / `Cleaned`, and
+  `FilesGone` to everyone (who still has the file offers it again on undo; otherwise
+  `Board::forget_media` takes it out of undo). Only the host's PC may clean. These messages go
+  only to those who said they know them (`FEATS` in `Hello`/`Welcome`: an unknown message ends
+  the connection); older apps are disconnected after a clean and come back with a fresh list.
+  New messages: add a FEAT bit, don't bump `VERSION`. Board files: Quick clean = compact save
+  over the same file. `ELMNTL_TEST_FILES=open;trash:<name>;clean;undo;close` in test copies.
 - `src/online/`: `proto.rs` (protocol 3), `store.rs` (a folder per board: `board.json`,
   media, `.parts` = unfinished files, hourly `backups`), `server.rs` (one core thread),
   `client.rs` (`Conn`), `net.rs` (office search over UDP, public address + reachability

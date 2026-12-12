@@ -98,11 +98,15 @@ pub struct Online {
     /// The same from earlier connections: our version goes on top when we're back.
     carry: HashSet<ItemId>,
     carry_order: bool,
-    key_of: HashMap<MediaId, String>,
+    pub(super) key_of: HashMap<MediaId, String>,
     media_of: HashMap<String, MediaId>,
     /// Media in the server's list.
     announced: HashSet<String>,
-    infos: HashMap<String, MediaInfo>,
+    pub(super) infos: HashMap<String, MediaInfo>,
+    /// What the server can do (`proto::FEATS`).
+    pub(super) server_feats: u32,
+    /// The server's files of this board, and whether we may clean them (files inspector).
+    pub(super) files: Option<(Vec<MediaInfo>, bool)>,
     /// Files of ours on their way to the server, and ones it couldn't take.
     sending: HashSet<String>,
     pub sent: usize,
@@ -189,6 +193,8 @@ impl Online {
             media_of: HashMap::new(),
             announced: HashSet::new(),
             infos: HashMap::new(),
+            server_feats: 0,
+            files: None,
             sending: HashSet::new(),
             sent: 0,
             failed: HashSet::new(),
@@ -221,7 +227,7 @@ impl Online {
         }
     }
 
-    fn send(&self, m: &Msg) {
+    pub(super) fn send(&self, m: &Msg) {
         if let Some(c) = &self.conn {
             c.send(m);
         }
@@ -266,6 +272,7 @@ impl Online {
     /// The connection is gone: what isn't on the server's disk is ours to bring back.
     fn lost(&mut self) {
         self.conn = None;
+        self.files = None;
         self.peers.clear();
         self.in_flight.clear();
         self.want.clear();
@@ -487,6 +494,7 @@ impl App {
             name: self.profile.name.clone(),
             local_token: token,
             open: Some(on.board_id.clone()),
+            feats: proto::FEATS,
         };
         on.conn = Some(Conn::connect(target, hello, self.waker()));
     }
@@ -816,6 +824,7 @@ impl App {
                 }
             }
             Event::Refused { reason, kind } => {
+                self.clean_cut_off();
                 let was = on.link == Link::Live;
                 on.lost();
                 log::info!("online: \"{}\" refused ({kind:?}): {reason}", on.board_name);
@@ -847,6 +856,7 @@ impl App {
                 // Lost by itself (server restarted, network hiccup, PC slept): try again soon.
                 let was = on.link == Link::Live;
                 on.lost();
+                self.clean_cut_off();
                 if was {
                     self.tell(on, format!("{} - reconnecting...", plain(&reason)));
                     self.save_team(on);
@@ -871,7 +881,10 @@ impl App {
 
     fn on_msg(&mut self, on: &mut Online, m: Msg) {
         match m {
-            Msg::Welcome { peer: _, board, peers, items, media } => self.on_welcome(on, board, peers, items, media),
+            Msg::Welcome { peer: _, board, peers, items, media, feats } => {
+                on.server_feats = feats;
+                self.on_welcome(on, board, peers, items, media);
+            }
             Msg::Remote { from: _, upserts, removes, order } => {
                 let mine = |id: &u64| on.pending.get(id).is_some_and(|s| *s > on.acked);
                 let ups: Vec<Item> =
@@ -951,6 +964,9 @@ impl App {
                 on.failed.insert(key);
                 self.tell(on, format!("\"{name}\" didn't get to the server: {reason}"));
             }
+            Msg::Files { files, clean } => on.files = Some((files, clean)),
+            Msg::Cleaned { files, bytes, busy } => self.cleaned(files, bytes, busy),
+            Msg::FilesGone { keys } => self.files_gone(on, &keys),
             Msg::PeerJoined { peer } => {
                 if !self.in_background {
                     self.set_status(format!("{} joined", peer.name));
@@ -1077,6 +1093,31 @@ impl App {
             MediaKind::Video => self.video_jobs.prepare(mid, VideoSource::File(path)),
         }
         self.window.request_redraw();
+    }
+
+    /// The server removed files that nobody used. Those we have ourselves are offered again when
+    /// an undo brings them back; the others can't come back.
+    fn files_gone(&mut self, on: &mut Online, keys: &[String]) {
+        let mut lost = HashSet::new();
+        for key in keys {
+            on.announced.remove(key);
+            on.sending.remove(key);
+            on.want.retain(|k| k != key);
+            if let Some(i) = on.infos.get_mut(key) {
+                i.ready = false;
+            }
+            let here: Vec<MediaId> =
+                on.key_of.iter().filter(|(m, k)| *k == key && self.source_of(**m).is_none()).map(|(m, _)| *m).collect();
+            for mid in here {
+                if let Some(m) = self.media.map.get_mut(&mid) {
+                    m.origin = Origin::Pending; // if someone adds the same file again, it's loaded anew
+                }
+                lost.insert(mid);
+            }
+        }
+        log::info!("online: {} files of \"{}\" were cleaned, {} of them we don't have", keys.len(), on.board_name, lost.len());
+        self.board.forget_media(&lost);
+        on.more = true;
     }
 
     /// Put the files that the board's items need on the download list, and take those of

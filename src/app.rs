@@ -23,8 +23,12 @@ use crate::tools::ToolState;
 use crate::ui;
 use crate::video::{self, DecodeSession, JobResult, Tier, VideoJobs, VideoSource};
 
+mod inspect;
 mod studio;
 mod sync;
+pub use inspect::{Entry, InspectAction, Inspector};
+#[cfg(test)]
+pub use inspect::FileRow;
 pub use studio::{JoinDialog, LivePrompt, Studio};
 pub use sync::Link;
 
@@ -312,6 +316,8 @@ pub struct App {
     pub join: Option<JoinDialog>,
     /// After joining a board: "Save it on this PC now?" (board name).
     pub save_prompt: Option<String>,
+    /// The files inspector popup.
+    pub inspector: Option<Inspector>,
     pub profile: crate::online::Profile,
     /// App updates from GitHub Releases.
     pub updater: crate::update::Updater,
@@ -474,6 +480,7 @@ impl App {
             test: None,
             join: None,
             save_prompt: None,
+            inspector: None,
             profile,
             updater: crate::update::Updater::new(),
             splash: crate::splash::Splash::at_launch(),
@@ -498,7 +505,12 @@ impl App {
 
     /// A popup (crop editor, join dialog) has the input: the board gets no clicks/keys.
     fn modal_open(&self) -> bool {
-        self.crop.is_some() || self.join.is_some() || self.save_prompt.is_some() || self.live_prompt.is_some() || self.updater.popup
+        self.crop.is_some()
+            || self.join.is_some()
+            || self.save_prompt.is_some()
+            || self.live_prompt.is_some()
+            || self.inspector.is_some()
+            || self.updater.popup
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
@@ -719,6 +731,7 @@ impl App {
             self.animating = true; // keep polling the helper / cuts and moving the progress
         }
         self.pump_online();
+        self.look_at_files();
         if let Some(msg) = self.updater.poll() {
             self.set_status(msg);
             if matches!(self.updater.state, crate::update::State::Installed) {
@@ -970,6 +983,9 @@ impl App {
         }
         if a.update {
             self.updater.start_install();
+        }
+        if let Some(i) = a.inspect {
+            self.inspect(i);
         }
         if let Some(id) = a.go_to_peer {
             self.go_to_peer(id);
@@ -2412,6 +2428,7 @@ impl App {
         let Some(rx) = &self.save_rx else { return };
         let Ok(result) = rx.try_recv() else { return };
         self.save_rx = None;
+        self.clean_saved(&result);
         self.apply_save_result(result);
     }
 

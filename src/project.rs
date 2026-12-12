@@ -188,6 +188,19 @@ fn copy_origin(origin: &Origin, out: &mut impl Write) -> Result<u64, String> {
 }
 
 pub fn save(job: SaveJob) -> Result<SaveOutcome, String> {
+    let tmp = tmp_path(&job.path);
+    let r = write_board(job);
+    if r.is_err() {
+        let _ = std::fs::remove_file(tmp); // half a new file (disk full ...): the old one is intact
+    }
+    r
+}
+
+fn tmp_path(path: &Path) -> PathBuf {
+    path.with_extension("elmb.tmp")
+}
+
+fn write_board(job: SaveJob) -> Result<SaveOutcome, String> {
     // 1. Hash everything that doesn't have a hash yet.
     let mut hashes: HashMap<MediaId, [u8; 32]> = HashMap::new();
     for m in &job.media {
@@ -211,7 +224,7 @@ pub fn save(job: SaveJob) -> Result<SaveOutcome, String> {
                 (w, end, None, stored)
             }
             None => {
-                let tmp = job.path.with_extension("elmb.tmp");
+                let tmp = tmp_path(&job.path);
                 let f = File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
                 let mut w = BufWriter::with_capacity(1 << 20, f);
                 w.write_all(MAGIC).map_err(|e| e.to_string())?;
@@ -401,6 +414,30 @@ mod tests {
             time: 0.0,
             speed: 1.0,
         }
+    }
+
+    /// Quick clean: the file is written anew over itself, reading from itself.
+    #[test]
+    fn cleaning_a_file_in_place() {
+        let dir = std::env::temp_dir().join(format!("elmb-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.elmb");
+        let (a, b) = (vec![1u8; 500_000], vec![2u8; 3_000]);
+        let out = save(job(&path, vec![mem(1, &a), mem(2, &b)], true)).unwrap();
+        let (_, hash, offset, len) = out.located[1];
+        let stored = SaveMedia { hash: Some(hash), origin: Origin::Elmb { path: path.clone(), offset, len }, ..mem(2, b"") };
+        let out = save(job(&path, vec![stored], true)).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(size < 10_000 && size == HEADER_LEN + out.bytes_written, "{size}");
+        assert_eq!(crate::media::read_range(&path, out.located[0].2, out.located[0].3).unwrap(), b);
+        assert_eq!(load(&path).unwrap().items.len(), 1);
+
+        // It fails: the board file is as it was, no half file stays.
+        let bad = SaveMedia { origin: Origin::File(dir.join("missing.png")), ..mem(3, b"") };
+        assert!(save(job(&path, vec![bad], true)).is_err());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

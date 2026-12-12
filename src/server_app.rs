@@ -26,7 +26,7 @@ use crate::online::config::ServerConfig;
 use crate::online::server::{self, Server, Status};
 use crate::online::{net, proto};
 use crate::theme;
-use crate::ui::{bar_button, danger_button};
+use crate::ui::{bar_button, danger_button, size_text, trash_button};
 use crate::update::{self, State, Updater};
 
 const TITLE: &str = "ELMNTL Board Server";
@@ -673,7 +673,7 @@ impl ServerApp {
                         s.set_archived(&b.id, true);
                     }
                 }
-                if danger_button(ui, "Delete").on_hover_text("Remove it and its files from this PC").clicked() {
+                if trash_button(ui).on_hover_text("Delete: removes it and its files from this PC").clicked() {
                     self.confirm = Some(Confirm::Delete { id: b.id.clone(), name: b.name.clone(), bytes: b.bytes });
                 }
             }
@@ -820,15 +820,6 @@ fn clean_web_name(s: &str) -> Option<String> {
         && !s.ends_with(['.', '-'])
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
     ok.then_some(s)
-}
-
-fn size_text(bytes: u64) -> String {
-    match bytes as f64 / 1e6 {
-        mb if mb >= 1000.0 => format!("{:.1} GB", mb / 1000.0),
-        mb if mb >= 1.0 => format!("{mb:.0} MB"),
-        mb if mb > 0.0 => format!("{:.0} KB", (mb * 1000.0).max(1.0)),
-        _ => "empty".to_string(),
-    }
 }
 
 fn text(s: impl Into<String>, size: f32, color: Color32) -> RichText {

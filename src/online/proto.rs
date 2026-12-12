@@ -16,6 +16,12 @@ use serde::{Deserialize, Serialize};
 /// 2: heartbeat (`Ping`), invite links with several addresses.
 /// 3: the board server: many boards behind one studio link, resumable files.
 pub const VERSION: u32 = 3;
+/// What this version can do on top of `VERSION`, told in `Hello` and `Welcome` (older apps and
+/// servers say 0). A message the other side doesn't know ends the connection, so the newer ones
+/// only go to those who said they know them.
+/// 1: the files inspector (`ListFiles`, `CleanFiles` and their answers).
+pub const FEATS: u32 = FEAT_FILES;
+pub const FEAT_FILES: u32 = 1;
 pub const DEFAULT_PORT: u16 = 47800;
 
 /// The port we use (ELMNTL_PORT: another one, for test copies on one PC).
@@ -120,6 +126,9 @@ pub enum Msg {
         /// The board to open. None = the lobby: just the list of boards.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         open: Option<String>,
+        /// See `FEATS`.
+        #[serde(default)]
+        feats: u32,
     },
     /// Lobby, from the server's own PC: start sharing a new, empty board (its media come to
     /// about `size` bytes). Answered with `Created` or `CreateFailed`.
@@ -152,6 +161,14 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         view: Option<[f64; 4]>,
     },
+    /// Which files does this board have on the server? Answered with `Files`.
+    ListFiles,
+    /// Remove files that no item uses from the server's disk for good (from the server's own
+    /// PC): this one, or all of them. Answered with `Cleaned`.
+    CleanFiles {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
     /// Both ways, every few seconds when nothing else is said (a silent link = gone).
     Ping,
 
@@ -160,7 +177,16 @@ pub enum Msg {
     Boards { boards: Vec<BoardInfo> },
     Created { id: String, name: String },
     CreateFailed { reason: String },
-    Welcome { peer: u32, board: String, peers: Vec<PeerInfo>, items: Vec<ItemRec>, media: Vec<MediaInfo> },
+    Welcome {
+        peer: u32,
+        board: String,
+        peers: Vec<PeerInfo>,
+        items: Vec<ItemRec>,
+        media: Vec<MediaInfo>,
+        /// See `FEATS`.
+        #[serde(default)]
+        feats: u32,
+    },
     Refused {
         reason: String,
         #[serde(default)]
@@ -192,6 +218,12 @@ pub enum Msg {
     MediaLost { key: String },
     /// The server can't take this file (disk full ...).
     MediaFailed { key: String, reason: String },
+    /// `clean`: you may remove unused ones.
+    Files { files: Vec<MediaInfo>, clean: bool },
+    /// These files were removed from the server: whoever uses one again has to offer it again.
+    FilesGone { keys: Vec<String> },
+    /// How many files went, and their size. `busy`: files in use, still there.
+    Cleaned { files: usize, bytes: u64, busy: usize },
     DownloadDone { key: String },
     DownloadFailed { key: String, reason: String },
     PeerJoined { peer: PeerInfo },

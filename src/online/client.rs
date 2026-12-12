@@ -366,6 +366,7 @@ mod tests {
                 name: name.into(),
                 local_token: local.then(|| "tok".into()),
                 open: open.map(str::to_string),
+                feats: proto::FEATS,
             };
             Conn::connect(Target { addr: format!("127.0.0.1:{}", self.port), find: false }, hello, Arc::new(|| {}))
         }
@@ -571,6 +572,73 @@ mod tests {
         assert_eq!(order, ["added true", "ready", "item"], "the file is known before its item comes");
         let (_x, items, media) = s.open("Anton", false, &board);
         assert!(items.len() == 2 && media.len() == 1);
+    }
+
+    /// Quick clean: files of deleted items go at once, with people on the board, and an undo by
+    /// someone who still has the file brings it back for everyone.
+    #[test]
+    fn unused_files_are_cleaned_on_request() {
+        let s = Studio::new();
+        let board = s.board("Finals");
+        let (a, key_a) = data(70_000);
+        let (b, key_b) = data(1234);
+        let (host, _, _) = s.open("Illia", true, &board);
+        let (anna, _, _) = s.open("Anna", false, &board);
+        for (bytes, key, name) in [(&a, &key_a, "a.mp4"), (&b, &key_b, "b.mp4")] {
+            anna.send(&Msg::AddMedia { media: info(key, name, bytes.len()), local: None });
+            msg(&anna, |m| matches!(m, Msg::NeedMedia { .. }));
+            anna.upload(key.clone(), UploadSrc::Bytes(Arc::new(bytes.clone())), 0);
+            msg(&anna, |m| matches!(m, Msg::MediaReady { .. }));
+        }
+        anna.send(&ops(1, vec![item(1, Some(&key_a)), item(2, Some(&key_b))]));
+        msg(&host, |m| matches!(m, Msg::Remote { .. }));
+        let files = |c: &Conn| {
+            c.send(&Msg::ListFiles);
+            let Msg::Files { files, clean } = msg(c, |m| matches!(m, Msg::Files { .. })) else { unreachable!() };
+            let mut v: Vec<_> = files.into_iter().map(|f| (f.name, f.size)).collect();
+            v.sort();
+            (v, clean)
+        };
+        let both = vec![("a.mp4".to_string(), 70_000), ("b.mp4".to_string(), 1234)];
+        assert_eq!(files(&host), (both.clone(), true));
+
+        // Everything is in use: nothing goes.
+        host.send(&Msg::CleanFiles { key: None });
+        msg(&host, |m| matches!(m, Msg::Cleaned { files: 0, bytes: 0, busy: 0 }));
+        msg(&host, |m| matches!(m, Msg::Files { .. })); // (the list comes with the answer)
+        assert_eq!(files(&host).0, both);
+
+        anna.send(&Msg::Ops { seq: 2, upserts: vec![], removes: vec![1], order: None });
+        msg(&host, |m| matches!(m, Msg::Remote { .. }));
+        // Teammates can look, but the disk is the host's.
+        anna.send(&Msg::CleanFiles { key: None });
+        assert_eq!(files(&anna), (both, false));
+
+        // An app from before this feature is on the board too.
+        let hello =
+            Msg::Hello { version: proto::VERSION, code: CODE.into(), name: "Old".into(), local_token: None, open: Some(board.clone()), feats: 0 };
+        let old = Conn::connect(Target { addr: format!("127.0.0.1:{}", s.port), find: false }, hello, Arc::new(|| {}));
+        msg(&old, |m| matches!(m, Msg::Welcome { .. }));
+        host.send(&Msg::CleanFiles { key: None });
+        msg(&host, |m| matches!(m, Msg::Cleaned { files: 1, bytes: 70_000, busy: 0 }));
+        msg(&anna, |m| matches!(m, Msg::FilesGone { keys } if *keys == [key_a.clone()]));
+        event(&old, |e| matches!(e, Event::Closed(_))); // it connects again by itself
+        msg(&host, |m| matches!(m, Msg::Files { files, .. } if files.len() == 1));
+        let media = std::fs::read_dir(s.dir.join("boards")).unwrap().flatten().next().unwrap().path().join("media");
+        let there = || std::fs::read_dir(&media).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(there(), ["b.mp4"]);
+
+        // Anna undoes the delete: her app offers the file again. Even if the item is first,
+        // the others get it once its file is known.
+        anna.send(&ops(3, vec![item(1, Some(&key_a))]));
+        msg(&anna, |m| matches!(m, Msg::Ack { seq: 3 }));
+        anna.send(&Msg::AddMedia { media: info(&key_a, "a.mp4", a.len()), local: None });
+        msg(&host, |m| matches!(m, Msg::MediaAdded { media } if media.key == key_a));
+        msg(&host, |m| matches!(m, Msg::Remote { upserts, .. } if upserts.len() == 1 && upserts[0].id == 1));
+        msg(&anna, |m| matches!(m, Msg::NeedMedia { from: 0, .. }));
+        anna.upload(key_a.clone(), UploadSrc::Bytes(Arc::new(a)), 0);
+        msg(&host, |m| matches!(m, Msg::MediaReady { path: Some(_), .. }));
+        assert_eq!(there().len(), 2);
     }
 
     /// The uploader drops half way; a second person has the same file and finishes it.

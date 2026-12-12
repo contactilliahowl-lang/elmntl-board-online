@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use glam::DVec2;
 
-use crate::app::App;
+use crate::app::{App, InspectAction, Inspector};
 use crate::board::{Item, MediaId};
 use crate::notes;
 use crate::theme;
@@ -66,6 +66,8 @@ pub struct UiActions {
     pub copy_link: Option<String>,
     /// A teammate's picture in the online bar was clicked.
     pub go_to_peer: Option<u32>,
+    /// The files inspector: open it, or a button in it.
+    pub inspect: Option<InspectAction>,
     /// "Update to Vx" clicked.
     pub update: bool,
     pub check_updates: bool,
@@ -102,6 +104,7 @@ impl UiActions {
             || self.save_local_copy
             || self.copy_link.is_some()
             || self.go_to_peer.is_some()
+            || self.inspect.is_some()
             || self.update
             || self.check_updates
     }
@@ -139,6 +142,9 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     draw_join(app, &ctx, &mut actions);
     draw_save_prompt(app, &ctx, &mut actions);
     draw_live_prompt(app, &ctx, &mut actions);
+    if let Some(i) = &app.inspector {
+        actions.inspect = draw_inspector(&ctx, i);
+    }
     draw_update_popup(app, &ctx, &mut actions);
     draw_note_editor(app, &ctx, ppp, &mut actions);
 
@@ -361,6 +367,10 @@ fn draw_file_panel(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
                         }
                         app.file_menu_open = false;
                     }
+                }
+                if row(ui, "Files inspector", "", false).on_hover_text("What takes the space: the board's files, and cleaning up deleted ones").clicked() {
+                    actions.inspect = Some(InspectAction::Open);
+                    app.file_menu_open = false;
                 }
                 // Online: share this board, the studios' boards, join.
                 if app.online_here().is_none()
@@ -1695,6 +1705,132 @@ pub(crate) fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     resp
 }
 
+/// A trash can instead of "Delete"; red under the mouse like `danger_button`.
+pub(crate) fn trash_button(ui: &mut egui::Ui) -> egui::Response {
+    const RED: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
+    let t = hover_t(ui.ctx(), &resp);
+    let p = ui.painter();
+    p.rect_filled(rect, 8.0, theme::BUTTON_FILL.gamma_multiply(0.6 * (1.0 - t)));
+    p.rect_filled(rect, 8.0, Color32::from_rgba_unmultiplied(0xc8, 0x1e, 0x2d, (127.0 * t) as u8));
+    let stroke = Stroke::new(1.3, theme::lerp_color(theme::WHITE, RED, t));
+    let at = |x: f32, y: f32| rect.center() + Vec2::new(x, y);
+    // The lid opens a little.
+    let lid = -1.2 * t;
+    p.line_segment([at(-6.0, -4.0 + lid), at(6.0, -4.0 + lid)], stroke);
+    p.add(egui::Shape::line(vec![at(-2.4, -4.0 + lid), at(-2.4, -6.3 + lid), at(2.4, -6.3 + lid), at(2.4, -4.0 + lid)], stroke));
+    p.add(egui::Shape::line(vec![at(-4.7, -4.0), at(-4.0, 6.3), at(4.0, 6.3), at(4.7, -4.0)], stroke));
+    for x in [-1.5, 1.5] {
+        p.line_segment([at(x, -1.2), at(x, 3.6)], stroke);
+    }
+    resp
+}
+
+pub(crate) fn size_text(bytes: u64) -> String {
+    match bytes as f64 / 1e6 {
+        mb if mb >= 1000.0 => format!("{:.1} GB", mb / 1000.0),
+        mb if mb >= 1.0 => format!("{mb:.0} MB"),
+        mb if mb > 0.0 => format!("{:.0} KB", (mb * 1000.0).max(1.0)),
+        _ => "empty".to_string(),
+    }
+}
+
+/// The files inspector: every file with its size and a trash button, and Quick clean.
+fn draw_inspector(ctx: &egui::Context, insp: &Inspector) -> Option<InspectAction> {
+    const ROW_H: f32 = 40.0;
+    let mut action = None;
+    let frame = egui::Frame::NONE
+        .fill(Color32::from_rgb(0x1a, 0x1b, 0x1f))
+        .stroke(Stroke::new(1.0, theme::ZOOM_BORDER))
+        .corner_radius(20.0)
+        .inner_margin(egui::Margin::same(24));
+    let screen = ctx.content_rect().size();
+    ctx.request_repaint_after(Duration::from_millis(500)); // (teammates change the board too)
+    let modal = egui::Modal::new(egui::Id::unique("files-inspector")).backdrop_color(Color32::from_black_alpha(150)).frame(frame);
+    let resp = modal.show(ctx, |ui| {
+        ui.set_width(540.0_f32.min(screen.x - 80.0));
+        ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Files inspector").font(theme::rubik(18.0)).color(theme::WHITE));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if insp.total() > 0 {
+                    ui.label(egui::RichText::new(size_text(insp.total())).font(theme::rubik(14.0)).color(theme::GREY));
+                }
+            });
+        });
+        ui.add_space(14.0);
+        egui::Frame::NONE.fill(Color32::from_rgb(0x0c, 0x0c, 0x0e)).corner_radius(12.0).inner_margin(egui::Margin::symmetric(6, 6)).show(ui, |ui| {
+            let height = 360.0_f32.min(screen.y - 230.0).max(ROW_H);
+            ui.set_min_size(Vec2::new(ui.available_width(), height));
+            if insp.rows.is_empty() {
+                ui.add_space(height * 0.5 - 10.0);
+                ui.vertical_centered(|ui| ui.label(egui::RichText::new("No files on this board").font(theme::rubik(14.0)).color(theme::GREY)));
+                return;
+            }
+            let area = egui::ScrollArea::vertical().max_height(height).auto_shrink([false, false]);
+            area.show_rows(ui, ROW_H, insp.rows.len(), |ui, range| {
+                for r in &insp.rows[range] {
+                    let size = Vec2::new(ui.available_width(), ROW_H);
+                    ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.set_min_height(ROW_H);
+                        ui.add_space(6.0);
+                        if r.on_board || insp.blocked.is_none() {
+                            let tip = if r.on_board { "Take it off the board (Ctrl+Z brings it back)" } else { "Delete the file for good" };
+                            if trash_button(ui).on_hover_text(tip).clicked() {
+                                action = Some(InspectAction::Trash(r.entry.clone()));
+                            }
+                        } else {
+                            ui.add_space(38.0);
+                        }
+                        ui.label(egui::RichText::new(size_text(r.bytes)).font(theme::rubik(14.0)).color(theme::GREY));
+                        if !r.on_board && r.entry != crate::app::Entry::Leftovers {
+                            ui.label(egui::RichText::new("deleted").font(theme::rubik(13.0)).color(theme::LILAC));
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add_space(8.0);
+                            let color = if r.on_board { theme::WHITE } else { theme::GREY };
+                            ui.add(egui::Label::new(egui::RichText::new(&r.name).font(theme::rubik(14.0)).color(color)).truncate());
+                        });
+                    });
+                }
+            });
+        });
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            let free = insp.unused();
+            let can = insp.blocked.is_none() && free > 0 && !insp.working;
+            if quick_clean_button(ui, can).clicked() && can {
+                action = Some(InspectAction::Clean);
+            }
+            let text = match (&insp.note, &insp.blocked) {
+                _ if insp.working => "Cleaning…".to_string(),
+                (_, Some(why)) => why.clone(),
+                (Some(n), _) => n.clone(),
+                _ if free > 0 => format!("Frees {}: files of deleted items. Undo can't bring those back", size_text(free)),
+                _ => "Nothing to clean".to_string(),
+            };
+            ui.add(egui::Label::new(egui::RichText::new(text).font(theme::rubik(13.0)).color(theme::GREY)).truncate());
+        });
+    });
+    if action.is_none() && resp.should_close() {
+        action = Some(InspectAction::Close);
+    }
+    action
+}
+
+/// Light, as in the design; dark when there's nothing to do.
+fn quick_clean_button(ui: &mut egui::Ui, on: bool) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let color = if on { Color32::from_rgb(0x0c, 0x0c, 0x0e) } else { theme::GREY };
+    let g = galley(&ctx, "Quick clean", theme::rubik(15.0), color);
+    let sense = if on { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 44.0, 38.0), sense);
+    let fill = if on { theme::lerp_color(theme::WHITE, Color32::WHITE, hover_t(&ctx, &resp)) } else { theme::BUTTON_FILL.gamma_multiply(0.6) };
+    ui.painter().rect_filled(rect, 10.0, fill);
+    ui.painter().galley(rect.center() - g.size() * 0.5, g, color);
+    resp
+}
+
 /// Top centre while the showing board is online: state, who's here, and its actions.
 fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
     use crate::app::Link;
@@ -2011,5 +2147,74 @@ fn draw_join(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
     });
     if close || resp.should_close() {
         app.join = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{Entry, FileRow};
+
+    /// Real clicks on the files inspector, without a window.
+    struct Clicks {
+        ctx: egui::Context,
+        time: f64,
+    }
+
+    impl Clicks {
+        fn frame(&mut self, insp: &Inspector, events: Vec<egui::Event>) -> Option<InspectAction> {
+            self.time += 0.1;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let mut action = None;
+            let mut out = self.ctx.run_ui(raw, |ui| action = draw_inspector(ui.ctx(), insp));
+            out.textures_delta.clear();
+            action
+        }
+
+        fn click(&mut self, insp: &Inspector, pos: Pos2) -> Option<InspectAction> {
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let a = self.frame(insp, vec![egui::Event::PointerMoved(pos)]);
+            let b = self.frame(insp, vec![button(true)]);
+            let c = self.frame(insp, vec![button(false)]);
+            a.or(b).or(c)
+        }
+    }
+
+    #[test]
+    fn files_inspector_buttons() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut ui = Clicks { ctx, time: 0.0 };
+        let row = |key: &str, bytes, on_board| FileRow { entry: Entry::Key(key.into()), name: format!("{key}.mp4"), bytes, on_board };
+        let mut insp = Inspector::default();
+        insp.rows = vec![row("a", 1_500_000_000, false), row("b", 15_000_000, true)];
+        for _ in 0..3 {
+            assert_eq!(ui.frame(&insp, vec![]), None);
+        }
+        // The popup is 588 x 492 or so, in the middle of 1200 x 800.
+        let (right, left) = (600.0 + 270.0 - 6.0 - 6.0 - 14.0, 600.0 - 270.0);
+        let rows: Vec<_> = (0..70).map(|i| 150.0 + i as f32 * 8.0).filter_map(|y| ui.click(&insp, Pos2::new(right, y))).collect();
+        let first = rows.iter().position(|a| *a == InspectAction::Trash(Entry::Key("a".into())));
+        let second = rows.iter().position(|a| *a == InspectAction::Trash(Entry::Key("b".into())));
+        assert!(first.is_some() && second > first, "{rows:?}");
+        let clean = |ui: &mut Clicks, insp: &Inspector| {
+            (0..70).filter_map(|i| ui.click(insp, Pos2::new(left + 30.0, 150.0 + i as f32 * 8.0))).any(|a| a == InspectAction::Clean)
+        };
+        assert!(clean(&mut ui, &insp));
+        // Clicks inside don't close it, outside they do, and so does Esc.
+        assert_eq!(ui.click(&insp, Pos2::new(600.0, 400.0)), None);
+        assert_eq!(ui.click(&insp, Pos2::new(60.0, 60.0)), Some(InspectAction::Close));
+        let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        assert_eq!(ui.frame(&insp, vec![esc]), Some(InspectAction::Close));
+        // Where files can't be removed, only the one on the board has a trash button.
+        insp.blocked = Some("Only the host".into());
+        assert!(!clean(&mut ui, &insp));
+        let rows: Vec<_> = (0..70).filter_map(|i| ui.click(&insp, Pos2::new(right, 150.0 + i as f32 * 8.0))).collect();
+        assert!(rows.contains(&InspectAction::Trash(Entry::Key("b".into()))) && !rows.contains(&InspectAction::Trash(Entry::Key("a".into()))));
     }
 }

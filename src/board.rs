@@ -235,6 +235,16 @@ impl Board {
         }
     }
 
+    /// These files don't exist any more: undo and redo never bring back an item that shows one.
+    pub fn forget_media(&mut self, gone: &HashSet<MediaId>) {
+        if gone.is_empty() {
+            return;
+        }
+        for snap in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            snap.retain(|it| !gone.contains(&it.media));
+        }
+    }
+
     pub fn redo(&mut self) -> bool {
         match self.redo.pop() {
             Some(next) => {
@@ -334,5 +344,22 @@ impl Board {
     pub fn contains_id(&mut self, id: ItemId) -> bool {
         self.refresh_index();
         self.index.contains_key(&id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undo_skips_files_that_are_gone() {
+        let mut b = Board::new();
+        let one = b.new_item(1, DVec2::ZERO, DVec2::ONE);
+        let two = b.new_item(2, DVec2::ZERO, DVec2::ONE);
+        b.checkpoint();
+        b.remove(&HashSet::from([one, two]));
+        b.forget_media(&HashSet::from([1]));
+        assert!(b.undo());
+        assert_eq!(b.items().iter().map(|it| it.id).collect::<Vec<_>>(), [two]);
     }
 }

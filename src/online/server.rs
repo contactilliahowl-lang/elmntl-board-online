@@ -234,7 +234,7 @@ impl Gate {
 }
 
 enum Ev {
-    Join { name: String, local: bool, open: Option<String>, out: Outbox, stream: TcpStream, reply: Sender<Option<u32>> },
+    Join { name: String, local: bool, feats: u32, open: Option<String>, out: Outbox, stream: TcpStream, reply: Sender<Option<u32>> },
     Msg(u32, Msg),
     Chunk(u32, String, u64, Vec<u8>),
     Left(u32),
@@ -259,7 +259,7 @@ fn handle(mut stream: TcpStream, tx: Sender<Ev>, gate: &Gate) {
     }
     let hello = proto::read_frame_max(&mut stream, proto::MAX_HELLO);
     gate.greeting.fetch_sub(1, Ordering::Relaxed);
-    let Ok(Frame::Msg(Msg::Hello { version, code, name, local_token, open })) = hello else { return };
+    let Ok(Frame::Msg(Msg::Hello { version, code, name, local_token, open, feats })) = hello else { return };
     if let Err((kind, reason)) = gate.check(version, &code, ip) {
         log::info!("server: {ip} refused ({kind:?}, app protocol {version})");
         let _ = proto::write_msg(&mut stream, &Msg::Refused { reason, kind });
@@ -273,7 +273,7 @@ fn handle(mut stream: TcpStream, tx: Sender<Ev>, gate: &Gate) {
     spawn_writer(w, out_rx);
     let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
     let name = name.chars().filter(|c| !c.is_control()).take(40).collect::<String>();
-    if tx.send(Ev::Join { name, local, open, out, stream: keep, reply: reply_tx }).is_err() {
+    if tx.send(Ev::Join { name, local, feats, open, out, stream: keep, reply: reply_tx }).is_err() {
         return;
     }
     let Ok(Some(peer)) = reply_rx.recv() else { return };
@@ -299,6 +299,8 @@ struct Peer {
     out: Outbox,
     stream: TcpStream,
     local: bool,
+    /// What their app can do (`proto::FEATS`).
+    feats: u32,
     /// Last change they sent, and the last one we told them is on disk.
     seq: u64,
     saved: u64,
@@ -409,6 +411,48 @@ impl Room {
         for p in self.peers.values().filter(|p| only.is_none_or(|id| id == p.info.id)) {
             p.out.send(&Msg::MediaReady { key: key.to_string(), path: path.clone().filter(|_| p.local) });
         }
+    }
+
+    /// For the files inspector: everything the board keeps on this disk.
+    fn send_files(&self, to: u32) {
+        let Some(p) = self.peers.get(&to) else { return };
+        p.out.send(&Msg::Files { files: self.store.media.iter().map(|m| m.info.clone()).collect(), clean: p.local });
+    }
+
+    /// Remove files that no item uses (this one, or all), not the ones that are on their way.
+    /// Only for the host: it's their disk, and it can't be undone.
+    fn clean(&mut self, from: u32, key: Option<&str>) {
+        if !self.peers.get(&from).is_some_and(|p| p.local) {
+            return;
+        }
+        let (working, uploads) = (&self.working, &self.uploads);
+        let (gone, bytes, busy) =
+            self.store.clean(|k| key.is_none_or(|one| one == k) && !working.contains(k) && !uploads.contains_key(k));
+        let files = gone.len();
+        if files > 0 {
+            log::info!("server: \"{}\": {files} files of deleted items cleaned ({:.1} MB), {busy} in use", self.store.name, bytes as f64 / 1e6);
+            self.touch();
+            for key in &gone {
+                self.offers.remove(key);
+            }
+            let m = Msg::FilesGone { keys: gone.clone() };
+            for p in self.peers.values_mut() {
+                for key in &gone {
+                    p.known.remove(key);
+                }
+                if p.feats & proto::FEAT_FILES != 0 {
+                    p.out.send(&m);
+                } else {
+                    // An older app can't be told: it connects again by itself and gets the
+                    // list as it is now.
+                    let _ = p.stream.shutdown(std::net::Shutdown::Both);
+                }
+            }
+        }
+        if let Some(p) = self.peers.get(&from) {
+            p.out.send(&Msg::Cleaned { files, bytes, busy });
+        }
+        self.send_files(from);
     }
 
     /// Let `from` upload this file, continuing what's already here.
@@ -571,8 +615,8 @@ impl Core {
 
     fn handle(&mut self, ev: Ev) {
         match ev {
-            Ev::Join { name, local, open, out, stream, reply } => {
-                let id = self.join(name, local, open, out, stream);
+            Ev::Join { name, local, feats, open, out, stream, reply } => {
+                let id = self.join(name, local, feats, open, out, stream);
                 let _ = reply.send(id);
             }
             Ev::Left(id) => self.leave(id),
@@ -682,10 +726,10 @@ impl Core {
         self.leave(id);
     }
 
-    fn join(&mut self, name: String, local: bool, open: Option<String>, out: Outbox, stream: TcpStream) -> Option<u32> {
+    fn join(&mut self, name: String, local: bool, feats: u32, open: Option<String>, out: Outbox, stream: TcpStream) -> Option<u32> {
         let id = self.next_peer;
         self.next_peer += 1;
-        let mut peer = Peer { info: PeerInfo { id, name }, out, stream, local, seq: 0, saved: 0, known: HashSet::new() };
+        let mut peer = Peer { info: PeerInfo { id, name }, out, stream, local, feats, seq: 0, saved: 0, known: HashSet::new() };
         let here = if local { ", this PC" } else { "" };
         let Some(board) = open else {
             self.publish();
@@ -708,6 +752,7 @@ impl Core {
             peers: r.peers.values().map(|p| p.info.clone()).collect(),
             items: r.store.items.clone(),
             media: r.store.media.iter().filter(|m| used.contains(&m.info.key)).map(|m| m.info.clone()).collect(),
+            feats: proto::FEATS,
         });
         r.send_others(id, &Msg::PeerJoined { peer: peer.info.clone() });
         log::info!("server: {} opened \"{name}\" (peer {id}{here})", peer.info.name);
@@ -818,6 +863,8 @@ impl Core {
                     None => p.out.send(&Msg::DownloadFailed { key, reason: "not on the server yet".into() }),
                 }
             }
+            Msg::ListFiles => r.send_files(from),
+            Msg::CleanFiles { key } => r.clean(from, key.as_deref()),
             Msg::Cursor { pos, view } => r.send_others(from, &Msg::PeerCursor { peer: from, pos, view }),
             _ => {}
         }
@@ -878,6 +925,13 @@ fn add_media(r: &mut Room, from: u32, mut media: MediaInfo, local: Option<LocalS
         }
         r.store.media.push(Stored { info: media, file: None, source: None, unused_since: None });
         r.touch();
+        // Items that were here before their file (it was cleaned just as someone used it
+        // again): now the others can show them.
+        let late: Vec<proto::ItemRec> = r.store.items.iter().filter(|it| it.media.as_ref() == Some(&key)).cloned().collect();
+        if !late.is_empty() {
+            let order = Some(r.store.items.iter().map(|it| it.id).collect());
+            r.send_others(from, &Msg::Remote { from, upserts: late, removes: vec![], order });
+        }
     }
     if r.working.contains(&key) {
         return;

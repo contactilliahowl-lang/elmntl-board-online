@@ -122,6 +122,7 @@ impl App {
                     name: self.profile.name.clone(),
                     local_token: token,
                     open: None,
+                    feats: proto::FEATS,
                 };
                 let conn = Conn::connect(target, hello, self.waker());
                 let s = &mut self.studios[i];
@@ -438,6 +439,7 @@ impl App {
     /// ELMNTL_TEST_GRAB=<link> (download it onto the showing live board),
     /// ELMNTL_TEST_VIEW=<x>,<y>,<zoom> (look there, 3 s after the start),
     /// ELMNTL_TEST_GOTO=<name> (click that person's picture, 6 s after the start),
+    /// ELMNTL_TEST_FILES=open;trash:<name>;clean;undo;close (the files inspector, a step every 3 s),
     /// ELMNTL_TEST_NOTES=<ms> (a new note on the showing live board every <ms>).
     fn test_hooks(&mut self) {
         if !testing() {
@@ -457,6 +459,8 @@ impl App {
                 notes: var("ELMNTL_TEST_NOTES").and_then(|v| v.parse().ok()).map(Duration::from_millis),
                 view: var("ELMNTL_TEST_VIEW").map(|v| v.split(',').filter_map(|n| n.parse().ok()).collect()),
                 goto: var("ELMNTL_TEST_GOTO"),
+                files: var("ELMNTL_TEST_FILES").map(|v| v.split(';').map(str::to_string).collect()).unwrap_or_default(),
+                last_step: Instant::now(),
                 started: Instant::now(),
                 last: Instant::now(),
                 count: 0,
@@ -491,6 +495,29 @@ impl App {
             }
             if m == "join" {
                 self.open_join_dialog(String::new());
+            }
+            return;
+        }
+        if t.started.elapsed() > Duration::from_secs(6) && t.last_step.elapsed() > Duration::from_secs(3) && !t.files.is_empty() {
+            t.last_step = Instant::now();
+            let step = t.files.remove(0);
+            log::info!("test: files inspector: {step}");
+            self.save_prompt = None;
+            let trash = step.strip_prefix("trash:").and_then(|n| {
+                let i = self.inspector.as_ref()?;
+                i.rows.iter().find(|r| r.name == n).map(|r| r.entry.clone())
+            });
+            match step.as_str() {
+                "open" => self.inspect(InspectAction::Open),
+                "clean" => self.inspect(InspectAction::Clean),
+                "close" => self.inspect(InspectAction::Close),
+                "undo" => {
+                    self.board.undo();
+                }
+                _ => match trash {
+                    Some(e) => self.inspect(InspectAction::Trash(e)),
+                    None => log::warn!("test: no such file"),
+                },
             }
             return;
         }
@@ -548,11 +575,13 @@ pub struct TestPlan {
     notes: Option<Duration>,
     view: Option<Vec<f64>>,
     goto: Option<String>,
+    files: Vec<String>,
+    last_step: Instant,
     started: Instant,
     last: Instant,
     count: u64,
 }
 
 fn testing() -> bool {
-    ["ELMNTL_TEST_JOIN", "ELMNTL_TEST_SHARE", "ELMNTL_TEST_OPEN", "ELMNTL_TEST_NOTES", "ELMNTL_TEST_ADD", "ELMNTL_TEST_GRAB", "ELMNTL_TEST_MENU"].iter().any(|v| std::env::var_os(v).is_some())
+    ["ELMNTL_TEST_JOIN", "ELMNTL_TEST_SHARE", "ELMNTL_TEST_OPEN", "ELMNTL_TEST_NOTES", "ELMNTL_TEST_ADD", "ELMNTL_TEST_GRAB", "ELMNTL_TEST_MENU", "ELMNTL_TEST_FILES"].iter().any(|v| std::env::var_os(v).is_some())
 }

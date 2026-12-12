@@ -162,18 +162,33 @@ impl BoardStore {
             if now.saturating_sub(since) < keep.as_secs() {
                 return true;
             }
-            let path = m.file.as_ref().map(|f| dir.join("media").join(f));
-            let size = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map_or(0, |md| md.len());
-            if let Some(Err(e)) = path.map(std::fs::remove_file)
-                && e.kind() != io::ErrorKind::NotFound
-            {
-                return true; // in use: next time
-            }
-            let _ = std::fs::remove_file(part_path(&dir, &m.info.key));
+            let Some(size) = remove_file_of(&dir, m) else { return true }; // in use: next time
             (changed, files, bytes) = (true, files + 1, bytes + size);
             false
         });
         (changed, files, bytes)
+    }
+
+    /// Remove files that no item uses right now, without waiting (`which` picks them): also
+    /// while people have the board open. Gives their keys and size, and how many are in use by
+    /// a program and stayed.
+    pub fn clean(&mut self, which: impl Fn(&str) -> bool) -> (Vec<String>, u64, usize) {
+        let used = self.used();
+        let (mut gone, mut bytes, mut busy) = (Vec::new(), 0, 0);
+        let dir = self.dir.clone();
+        self.media.retain(|m| {
+            if used.contains(&m.info.key) || !which(&m.info.key) {
+                return true;
+            }
+            let Some(size) = remove_file_of(&dir, m) else {
+                busy += 1;
+                return true;
+            };
+            bytes += size;
+            gone.push(m.info.key.clone());
+            false
+        });
+        (gone, bytes, busy)
     }
 
     /// The finished file of a medium.
@@ -200,6 +215,25 @@ impl BoardStore {
         m.source = None;
         Ok(dest)
     }
+}
+
+/// Remove a medium from the disk, also what arrived of it so far. Says how big it was; None: a
+/// program has it open, it's still there.
+fn remove_file_of(dir: &Path, m: &Stored) -> Option<u64> {
+    let size = |p: &Path| std::fs::metadata(p).map_or(0, |md| md.len());
+    let mut bytes = 0;
+    if let Some(path) = m.file.as_ref().map(|f| dir.join("media").join(f)) {
+        bytes += size(&path);
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return None;
+        }
+    }
+    let part = part_path(dir, &m.info.key);
+    bytes += size(&part);
+    let _ = std::fs::remove_file(part);
+    Some(bytes)
 }
 
 /// `<dir>\.parts\<key>` (keys come from other PCs: made safe as file names).
