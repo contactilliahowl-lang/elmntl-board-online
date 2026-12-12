@@ -153,10 +153,14 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
   `ELMNTL_SETUP_TEST_DIR=<dir>` = unpack only (for checks: this session's %LOCALAPPDATA%/HKCU
   are virtualized, so real installs must be tested by Illia).
 
-Infinite-canvas moodboard app (like PureRef/Miro) built for Illia (creative director of
-ELMNTL WORKS, a design studio doing esports/broadcast visuals). Main use: collecting
-reference with **many videos playing at once** (20–50 FHD clips), images, GIFs and notes,
-and sending a board to teammates as **one `.elmb` file**.
+Infinite-canvas board app built for Illia (creative director of
+ELMNTL WORKS, a design studio doing esports/broadcast visuals). Main use: boards
+with **many videos playing at once** (20–50 FHD clips), images, GIFs and notes, live with the
+team, and sending a board to teammates as **one `.elmb` file**.
+
+In anything public (README, release notes, app texts) don't call it a moodboard or reference
+app (Illia's request). He wants the README almost empty: name, "online studio tool, in
+development", download links.
 
 Illia is a designer, not a Rust developer: explain changes in plain words, keep answers
 short, and give him something he can run. He tests on his own PC and reports back with

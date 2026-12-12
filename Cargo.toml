@@ -3,7 +3,7 @@ name = "elmntl-board-online"
 version = "0.6.14"
 default-run = "elmntl-board-online"
 edition = "2024"
-description = "Infinite moodboard with lots of media playing at once"
+description = "Infinite canvas for teams: photos, notes and lots of videos, live"
 authors = ["ELMNTL WORKS"]
 homepage = "https://elmntl.works"
 
@@ -74,7 +74,7 @@ resources = [{ src = "vendor/ffmpeg/*", target = "ffmpeg" }]
 [[package.metadata.packager.file-associations]]
 extensions = ["elmb"]
 name = "ELMNTL Board Online"
-description = "ELMNTL moodboard"
+description = "ELMNTL board"
 mime-type = "application/x-elmntl-board"
 role = "editor"
 
