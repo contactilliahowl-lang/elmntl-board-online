@@ -20,6 +20,7 @@ use super::{Outbox, outbox, spawn_writer};
 /// Files sent at the same time.
 const UPLOADS: usize = 3;
 
+#[cfg_attr(test, derive(Debug))]
 pub enum Event {
     Msg(Msg),
     /// A requested media file is complete on disk, and checked.
@@ -393,11 +394,16 @@ mod tests {
 
     fn event(c: &Conn, mut f: impl FnMut(&Event) -> bool) -> Event {
         let end = Instant::now() + Duration::from_secs(15);
+        let mut seen = Vec::new();
         loop {
-            let e = c.events.recv_deadline(end).expect("event in time");
+            let e = match c.events.recv_deadline(end) {
+                Ok(e) => e,
+                Err(why) => panic!("{why}; got only {seen:?}"),
+            };
             if f(&e) {
                 return e;
             }
+            seen.push(format!("{e:.300?}"));
         }
     }
 

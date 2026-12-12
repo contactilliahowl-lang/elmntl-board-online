@@ -58,7 +58,8 @@ pub fn spawn_writer(stream: TcpStream, rx: OutboxRx) {
                         }
                         crossbeam_channel::select! {
                             recv(rx.ctrl) -> f => match f { Ok(f) => f, Err(_) => break },
-                            recv(rx.bulk) -> f => match f { Ok(f) => f, Err(_) => break },
+                            // (Closing: a last word, like why they're refused, may still wait.)
+                            recv(rx.bulk) -> f => match f.or_else(|_| rx.ctrl.try_recv()) { Ok(f) => f, Err(_) => break },
                             // Heartbeat: the other side drops us after 20 s of silence.
                             default(std::time::Duration::from_secs(4)) => proto::encode_msg(&proto::Msg::Ping),
                         }
@@ -71,9 +72,22 @@ pub fn spawn_writer(stream: TcpStream, rx: OutboxRx) {
         }
         let _ = w.flush();
         if let Some(s) = shutdown {
-            let _ = s.shutdown(std::net::Shutdown::Both);
+            close_gently(&s);
         }
     });
+}
+
+/// Everyone may connect; test copies only listen to this PC (no firewall questions).
+pub fn listen_on() -> &'static str {
+    if cfg!(test) || crate::ffmpeg::test_copy() { "127.0.0.1" } else { "0.0.0.0" }
+}
+
+/// Close, but let the other side read our last words first (closing at once while something
+/// of theirs is unread makes the system throw them away).
+pub fn close_gently(s: &TcpStream) {
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let _ = s.shutdown(std::net::Shutdown::Both);
 }
 
 pub fn random_u64() -> u64 {

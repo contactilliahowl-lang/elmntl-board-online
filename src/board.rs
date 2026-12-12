@@ -74,6 +74,9 @@ pub struct Board {
     redo: Vec<Vec<Item>>,
     /// Bumped on every edit; compared with the saved revision to show unsaved changes.
     pub revision: u64,
+    /// Bumped whenever items may have changed at all, also during a drag (live boards save
+    /// their copy by it).
+    pub edits: u64,
 }
 
 impl Board {
@@ -88,6 +91,7 @@ impl Board {
             undo: Vec::new(),
             redo: Vec::new(),
             revision: 0,
+            edits: 0,
         }
     }
 
@@ -132,6 +136,7 @@ impl Board {
     fn mark_structure_changed(&mut self) {
         self.index_dirty = true;
         self.tree_dirty = true;
+        self.edits += 1;
     }
 
     pub fn get(&mut self, id: ItemId) -> Option<&Item> {
@@ -144,6 +149,7 @@ impl Board {
         self.refresh_index();
         let i = *self.index.get(&id)?;
         self.tree_dirty = true;
+        self.edits += 1;
         self.items.get_mut(i)
     }
 
@@ -152,6 +158,7 @@ impl Board {
         for it in self.items.iter_mut().filter(|it| it.media == media) {
             f(it);
             self.tree_dirty = true;
+            self.edits += 1;
         }
         for snapshot in self.undo.iter_mut().chain(self.redo.iter_mut()) {
             for it in snapshot.iter_mut().filter(|it| it.media == media) {
@@ -173,6 +180,7 @@ impl Board {
         self.index.insert(id, self.items.len());
         self.items.push(item);
         self.tree_dirty = true;
+        self.edits += 1;
         id
     }
 
@@ -188,6 +196,7 @@ impl Board {
         self.index.insert(id, self.items.len());
         self.items.push(item);
         self.tree_dirty = true;
+        self.edits += 1;
         id
     }
 

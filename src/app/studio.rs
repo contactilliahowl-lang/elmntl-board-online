@@ -175,7 +175,7 @@ impl App {
                 s.tries += 1;
                 let d = retry_delay(s.tries, s.local);
                 s.retry_at = Some(Instant::now() + d);
-                s.link = Link::Offline(reason);
+                s.link = Link::Offline(sync::plain(&reason).to_string());
                 self.wake_in(d);
             }
             _ => {}
@@ -433,6 +433,8 @@ impl App {
 
     /// ELMNTL_TEST_JOIN=<link>, ELMNTL_TEST_SHARE=1 (the board from the command line),
     /// ELMNTL_TEST_OPEN=<board name>[;<name>...] (as soon as a studio lists them),
+    /// ELMNTL_TEST_MENU=file|join (open that, 3 s after the start),
+    /// ELMNTL_TEST_ADD=<file> (put it on the showing live board),
     /// ELMNTL_TEST_NOTES=<ms> (a new note on the showing live board every <ms>).
     fn test_hooks(&mut self) {
         if !testing() {
@@ -446,6 +448,8 @@ impl App {
                 join: var("ELMNTL_TEST_JOIN"),
                 share: var("ELMNTL_TEST_SHARE").is_some(),
                 open: var("ELMNTL_TEST_OPEN").map(|v| v.split(';').map(str::to_string).collect()).unwrap_or_default(),
+                menu: var("ELMNTL_TEST_MENU"),
+                add: var("ELMNTL_TEST_ADD").map(PathBuf::from),
                 notes: var("ELMNTL_TEST_NOTES").and_then(|v| v.parse().ok()).map(Duration::from_millis),
                 last: Instant::now(),
                 count: 0,
@@ -470,6 +474,22 @@ impl App {
             }
             return;
         }
+        if t.last.elapsed() > Duration::from_secs(3)
+            && let Some(m) = t.menu.take()
+        {
+            self.save_prompt = None;
+            self.file_menu_open = m == "file";
+            if m == "join" {
+                self.open_join_dialog(String::new());
+            }
+            return;
+        }
+        if self.online.as_ref().is_some_and(|o| o.ever_live)
+            && let Some(f) = t.add.take()
+        {
+            self.import_files_beside(vec![f], None);
+            return;
+        }
         if let Some(every) = t.notes
             && t.last.elapsed() >= every
             && self.online.as_ref().is_some_and(|o| o.ever_live)
@@ -488,11 +508,13 @@ pub struct TestPlan {
     join: Option<String>,
     share: bool,
     open: Vec<String>,
+    menu: Option<String>,
+    add: Option<PathBuf>,
     notes: Option<Duration>,
     last: Instant,
     count: u64,
 }
 
 fn testing() -> bool {
-    ["ELMNTL_TEST_JOIN", "ELMNTL_TEST_SHARE", "ELMNTL_TEST_OPEN", "ELMNTL_TEST_NOTES"].iter().any(|v| std::env::var_os(v).is_some())
+    ["ELMNTL_TEST_JOIN", "ELMNTL_TEST_SHARE", "ELMNTL_TEST_OPEN", "ELMNTL_TEST_NOTES", "ELMNTL_TEST_ADD", "ELMNTL_TEST_MENU"].iter().any(|v| std::env::var_os(v).is_some())
 }
