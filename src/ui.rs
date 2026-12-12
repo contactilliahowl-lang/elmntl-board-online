@@ -803,7 +803,7 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         ("Scroll / pinch".into(), "Zoom to cursor"),
         ("Middle / right drag, Space+drag".into(), "Pan"),
         ("Click, Shift+click, drag box".into(), "Select"),
-        ("Drag corner handle".into(), "Scale"),
+        ("Drag a side or corner".into(), "Scale (keeps the ratio)"),
         (format!("{cmd}+drag a side or corner of a photo"), "Crop it (drag back out to undo the crop)"),
         (format!("{cmd}+V"), "Paste image, files, text (as a note), or a post link (downloads it)"),
         (format!("{cmd}+C"), "Copy the selected image in original quality (keeps transparency) / a note's text"),
@@ -842,16 +842,16 @@ fn cursor_icon(app: &App) -> CursorIcon {
     match &app.tool.drag {
         Drag::Pan { .. } => CursorIcon::Grabbing,
         Drag::Scale { crop: Some(c), .. } => side_icon(c.side),
-        Drag::Scale { anchor, corner, .. } => resize_icon(*corner - *anchor),
+        Drag::Scale { anchor, corner, .. } => {
+            let d = *corner - *anchor;
+            let sign = |v: f64| if v.abs() < 1e-9 { 0 } else { v.signum() as i8 };
+            side_icon((sign(d.x), sign(d.y)))
+        }
         Drag::Move { started: true, .. } => CursorIcon::Move,
         _ if app.space_down => CursorIcon::Grab,
         _ if app.tool.frame => CursorIcon::Crosshair,
         _ if app.link_at(app.cursor).is_some() => CursorIcon::PointingHand,
-        _ => match app.handle_at(app.cursor) {
-            Some(0 | 2) => CursorIcon::ResizeNwSe,
-            Some(_) => CursorIcon::ResizeNeSw,
-            None => app.crop_side_at(app.cursor).map_or(CursorIcon::Default, side_icon),
-        },
+        _ => app.handle_at(app.cursor).or_else(|| app.crop_side_at(app.cursor)).map_or(CursorIcon::Default, side_icon),
     }
 }
 
@@ -863,10 +863,6 @@ fn side_icon(side: (i8, i8)) -> CursorIcon {
         (x, y) if x == y => CursorIcon::ResizeNwSe,
         _ => CursorIcon::ResizeNeSw,
     }
-}
-
-fn resize_icon(diag: DVec2) -> CursorIcon {
-    if (diag.x > 0.0) == (diag.y > 0.0) { CursorIcon::ResizeNwSe } else { CursorIcon::ResizeNeSw }
 }
 
 /// Screen (physical px) -> egui points.

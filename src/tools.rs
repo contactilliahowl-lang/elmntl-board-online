@@ -31,7 +31,7 @@ pub struct CropDrag {
     pub side: (i8, i8),
     /// From the side's line to where it was grabbed.
     off: DVec2,
-    /// It's being cropped right now (a corner without Ctrl scales).
+    /// It's being cropped right now (without Ctrl it scales).
     on: bool,
 }
 
@@ -60,6 +60,30 @@ impl ToolState {
     }
 }
 
+/// The side or corner of a box (-1 = left / top, 1 = right / bottom) at a point. On a small box
+/// the sides reach less far in, so there's room left to grab it.
+fn box_handle(min: DVec2, max: DVec2, p: DVec2, scale: f64) -> Option<(i8, i8)> {
+    let near = |p: f64, lo: f64, hi: f64, r: f64, inner: f64| match (lo - p, p - hi) {
+        (l, h) if (-inner..=r).contains(&l) && l >= h => -1,
+        (_, h) if (-inner..=r).contains(&h) => 1,
+        _ => 0,
+    };
+    let r = HANDLE_SIZE * scale * 0.75;
+    let corner = (near(p.x, min.x, max.x, r, r), near(p.y, min.y, max.y, r, r));
+    if corner.0 != 0 && corner.1 != 0 {
+        return Some(corner);
+    }
+    let r = HANDLE_SIZE * scale * 0.5;
+    let inner = ((max - min) / 8.0).min(DVec2::splat(r));
+    let side = (near(p.x, min.x, max.x, r, inner.x), near(p.y, min.y, max.y, r, inner.y));
+    let along = |p: f64, lo: f64, hi: f64| (lo..=hi).contains(&p);
+    match side {
+        (x, 0) if x != 0 && along(p.y, min.y, max.y) => Some((x, 0)),
+        (0, y) if y != 0 && along(p.x, min.x, max.x) => Some((0, y)),
+        _ => None,
+    }
+}
+
 impl App {
     fn cmd(&self) -> bool {
         if cfg!(target_os = "macos") { self.mods.super_key() } else { self.mods.control_key() }
@@ -75,11 +99,10 @@ impl App {
         Some([c(min), c(DVec2::new(max.x, min.y)), c(max), c(DVec2::new(min.x, max.y))])
     }
 
-    /// Which scale handle (0..4, TL TR BR BL) is under a screen point.
-    pub fn handle_at(&self, screen: DVec2) -> Option<usize> {
-        let corners = self.selection_corners_screen()?;
-        let r = HANDLE_SIZE * self.window.scale_factor() * 0.75;
-        corners.iter().position(|c| (screen - *c).abs().max_element() <= r)
+    /// The side or corner of the selection box at a screen point: dragging it scales.
+    pub fn handle_at(&self, screen: DVec2) -> Option<(i8, i8)> {
+        let [min, _, max, _] = self.selection_corners_screen()?;
+        box_handle(min, max, screen, self.window.scale_factor())
     }
 
     /// The selected photo, if it's only one (clips and notes can't be cropped).
@@ -197,9 +220,14 @@ impl App {
         }
 
         // Scale handles take priority over items.
-        if let Some(i) = self.handle_at(self.cursor)
+        if let Some(side) = self.handle_at(self.cursor)
             && let Some((min, max)) = self.board.bounds(Some(&self.selection)) {
-                let corners = [min, DVec2::new(max.x, min.y), max, DVec2::new(min.x, max.y)];
+                // What's opposite stays in place (of a side: its middle).
+                let half = (max - min) * 0.5 * DVec2::new(side.0 as f64, side.1 as f64);
+                let (anchor, diag) = ((min + max) * 0.5 - half, half * 2.0);
+                // (From where it was grabbed, so it doesn't jump.)
+                let grab = (self.camera.screen_to_world(self.cursor) - anchor).dot(diag) / diag.length_squared().max(1e-9);
+                let corner = anchor + diag * grab.max(0.5);
                 self.board.checkpoint();
                 let ids = with_contents(self.board.items(), &self.selection);
                 let start = self
@@ -209,12 +237,11 @@ impl App {
                     .filter(|it| ids.contains(&it.id))
                     .map(|it| (it.id, it.pos, it.size))
                     .collect();
-                // (Ctrl can also be pressed, or let go, while dragging the corner of a photo.)
+                // (Ctrl can also be pressed, or let go, while dragging.)
                 let can = self.online.as_ref().is_none_or(|on| on.can_crop());
                 let photo = self.selected_photo().filter(|_| can).cloned();
-                let side = (if matches!(i, 0 | 3) { -1 } else { 1 }, if i < 2 { -1 } else { 1 });
                 let crop = photo.map(|it| self.crop_drag(&it, side, self.cmd()));
-                self.tool.drag = Drag::Scale { anchor: corners[(i + 2) % 4], corner: corners[i], start, crop };
+                self.tool.drag = Drag::Scale { anchor, corner, start, crop };
                 return;
             }
 
@@ -756,5 +783,23 @@ mod tests {
         }
         assert!(!m.active() && steps < 1000);
         assert!(cam.center.x < -200.0); // moved against the throw (view follows the drag)
+    }
+
+    #[test]
+    fn sides_and_corners_of_the_box() {
+        let at = |w: f64, h: f64, x: f64, y: f64| box_handle(DVec2::ZERO, DVec2::new(w, h), DVec2::new(x, y), 1.0);
+        assert_eq!(at(400.0, 300.0, 3.0, -3.0), Some((-1, -1)));
+        assert_eq!(at(400.0, 300.0, 405.0, 295.0), Some((1, 1)));
+        assert_eq!(at(400.0, 300.0, 402.0, 150.0), Some((1, 0)));
+        assert_eq!(at(400.0, 300.0, -4.0, 150.0), Some((-1, 0)));
+        assert_eq!(at(400.0, 300.0, 200.0, 3.0), Some((0, -1)));
+        assert_eq!(at(400.0, 300.0, 200.0, 304.0), Some((0, 1)));
+        assert_eq!(at(400.0, 300.0, 200.0, 150.0), None);
+        assert_eq!(at(400.0, 300.0, 410.0, 150.0), None);
+        assert_eq!(at(400.0, 300.0, 200.0, -400.0), None);
+        // Small on screen: its inside can still be grabbed to move it.
+        assert_eq!(at(60.0, 24.0, 30.0, 12.0), None);
+        assert_eq!(at(60.0, 24.0, 30.0, 5.0), None);
+        assert_eq!(at(60.0, 24.0, 30.0, 26.0), Some((0, 1)));
     }
 }

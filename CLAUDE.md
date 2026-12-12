@@ -436,7 +436,7 @@ serde_json. **ffmpeg is used as an external executable, not linked.**
 Scroll = zoom to cursor (eased: `tools::Motion` glides to the target zoom, log-space,
 ~70 ms; trackpad pinch / Ctrl+scroll stay direct) · a thrown pan (middle/right/Space drag
 released while moving) glides on and slows down (`Motion::glide`, any click stops it) · middle/right drag or Space+drag = pan · click/shift/box select ·
-corner handles = scale · Ctrl+drag a side or corner of a photo = crop · Ctrl+V = paste image/files/text (text → note; a single link →
+sides and corners of the selection = scale, ratio kept (`tools::box_handle`) · Ctrl+drag a side or corner of a photo = crop · Ctrl+V = paste image/files/text (text → note; a single link →
 download it) · Ctrl+C = copy the selected image (top one if several) at full original
 size with transparency (`copy_selection`: original bytes -> `media::decode_full` on a
 thread -> arboard, which writes PNG + DIBv5 on Windows; a note copies its text; clips
