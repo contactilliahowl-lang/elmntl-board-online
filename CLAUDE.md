@@ -70,8 +70,8 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
   name, colour, cursor (`profile.json`), sent as `proto::Look` in `Hello`/`PeerInfo` and, while
   connected, as `Me` -> `PeerChanged` (`FEAT_LOOKS`; older apps/servers never get them). Cursor
   skins: a square transparent PNG (128 x 128) in `assets/cursors` + a line in `prefs::SKINS`
-  (tip position, `tinted` = white parts take the person's colour). Only others see them. The six
-  there now are placeholders until Illia's own.
+  (tip position, `tinted` = white parts take the person's colour). Only others see them. Block and
+  Cat are Illia's; round, pixel, pencil, spark, target are placeholders.
 - **Editor and finished note look the same to the pixel** (Illia saw the text jump on release).
   Keep it so: `notes::shape` places letters with harfrust like egui (pair spacing: "//", "AV");
   `ui::note_galley` puts the editor's lines where `rasterize` has them; the editor's box is
