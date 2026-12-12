@@ -840,8 +840,7 @@ fn draw_bottom(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
     // Zoom pill (centre bottom).
     let tex = backdrop(app, true);
     egui::Area::new(egui::Id::unique("zoom")).anchor(Align2::CENTER_BOTTOM, [0.0, -(BOTTOM_ROW - theme::BAR_H * 0.5)]).show(ctx, |ui| {
-        let font_px = 14.0;
-        let font = theme::guaruja(font_px);
+        let font = theme::rubik(14.0);
         let num = galley(ctx, format!("{:.0}", app.camera.zoom * 100.0), font.clone(), theme::WHITE);
         let pct = galley(ctx, "%", font.clone(), theme::GREY);
         let pad = 17.862;
@@ -862,7 +861,7 @@ fn draw_bottom(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
         p.rect_stroke(rect, radius, Stroke::new(1.0, theme::ZOOM_BORDER), StrokeKind::Inside);
         // The number + "%" sit centred in the pill.
         let x = rect.center().x - (num.size().x + gap + pct.size().x) * 0.5;
-        let y = rect.center().y + font_px * theme::GUARUJA_NUDGE;
+        let y = rect.center().y;
         let nw = num.size();
         p.galley(Pos2::new(x, y - nw.y * 0.5), num, theme::WHITE);
         p.galley(Pos2::new(x + nw.x + gap, y - pct.size().y * 0.5), pct, theme::GREY);
@@ -893,7 +892,7 @@ fn draw_bottom(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
         _ => None,
     };
     if let Some(label) = update_label {
-        let ver_w = galley(ctx, concat!("V", env!("CARGO_PKG_VERSION")), theme::guaruja(12.0), theme::GREY).size().x + 20.0;
+        let ver_w = galley(ctx, concat!("V", env!("CARGO_PKG_VERSION")), theme::rubik(12.0), theme::GREY).size().x + 20.0;
         let right = 16.0 + theme::LOGO_SIZE.x + 15.0 + ver_w + 6.0;
         let clickable = matches!(app.updater.state, crate::update::State::Available { .. });
         egui::Area::new(egui::Id::unique("update-pill"))
@@ -921,10 +920,9 @@ fn draw_bottom(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                let g = galley(ctx, concat!("V", env!("CARGO_PKG_VERSION")), theme::guaruja(12.0), theme::GREY);
+                let g = galley(ctx, concat!("V", env!("CARGO_PKG_VERSION")), theme::rubik(12.0), theme::GREY);
                 let (r, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 20.0, theme::BAR_H), egui::Sense::hover());
-                let nudge = Vec2::new(0.0, 12.0 * theme::GUARUJA_NUDGE);
-                ui.painter().galley(r.center() - g.size() * 0.5 + nudge, g, theme::GREY);
+                ui.painter().galley(r.center() - g.size() * 0.5, g, theme::GREY);
                 ui.add_space(15.0);
                 let (r, _) = ui.allocate_exact_size(Vec2::new(theme::LOGO_SIZE.x, theme::BAR_H), egui::Sense::hover());
                 theme::paint_icon(ui.painter(), &logo, Rect::from_center_size(r.center(), theme::LOGO_SIZE), Color32::WHITE);

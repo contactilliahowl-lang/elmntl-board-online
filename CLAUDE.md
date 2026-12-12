@@ -90,7 +90,7 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
 - Windows Firewall asks once when the server first starts (Allow). Illia's router forwards
   47800 to his PC.
 - **App updates (GitHub)**: public repo `contactilliahowl-lang/elmntl-board-online` (Illia
-  chose public on 2026-12-11, Guaruja font included, his call). `src/update.rs`: checks
+  chose public on 2026-12-11). `src/update.rs`: checks
   `releases/latest` a few s after start + every 6 h (curl, no token), "Update to Vx" lilac
   pill left of the version (bottom right) -> downloads `ELMNTL-Board-Online-win64.zip`,
   unpacks (tar), renames the running exe to `.old`, copies the new one in, restarts via the
@@ -243,9 +243,8 @@ serde_json. **ffmpeg is used as an external executable, not linked.**
   may be open on a board); gallery-dl with the login, then without, then the site's public
   list (Instagram, X), then yt-dlp; if all fail the engines are updated once (max. every 2
   days) and it tries again; 2 downloads at a time. `ELMNTL_GRAB_DIR` = a test helper.
-- `theme.rs` — the HUD look from Illia's Figma design: colour constants, fonts (Rubik for
-  UI and notes — family `note` for the note editor —, Guaruja Neue Medium for
-  version/zoom), egui visuals, gradient helpers, and a tiny SVG rasterizer (absolute M/L/H/V/Z
+- `theme.rs` — the HUD look from Illia's Figma design: colour constants, fonts (Rubik
+  everywhere; family `note` for the note editor), egui visuals, gradient helpers, and a tiny SVG rasterizer (absolute M/L/H/V/Z
   paths only) for `assets/ui/logo.svg` and `assets/ui/tab-x.svg`.
 - `build.rs` — embeds the Windows manifest (crate `embed-manifest`, pure Rust, works on GNU;
   needed for Common Controls v6 = TaskDialog with custom buttons; without it the exe won't
@@ -298,9 +297,8 @@ serde_json. **ffmpeg is used as an external executable, not linked.**
   They never cover what's on the board: `import_files_beside` shifts the batch to the
   nearest free spot around the view centre (`free_spot`: square rings, R-tree queries,
   24 px gap); dropped/pasted files still land on the cursor as before. Fonts are embedded from
-  `assets/fonts/` (copied from his installed fonts; Guaruja Neue is the studio's licensed
-  font; the online repo is public with it by Illia's decision). Guaruja text gets a small
-  downward nudge (`GUARUJA_NUDGE`) to centre its capitals like Figma's cap-height trim.
+  `assets/fonts/`: only Rubik (open licence). Never put the studio's licensed fonts in
+  this repo: it's public.
 - **Tabs (several boards open):** the showing tab's state lives directly in `App`
   (`board`, `camera`, `selection`, `tool`, `current_file`, `untitled`, `saved_revision`,
   `save_rx`, `last_autosave`, `note_tex`), so all drawing/tool code is unchanged; other tabs
@@ -412,7 +410,7 @@ Closing a tab or the app with unsaved changes asks Save / Don't Save / Cancel.
   close prompt was invisible), Recent boards menu, 120 fps cap, version/zoom/items moved
   bottom-left and fps bottom-right, timeline scrub stays paused on release, dev-run
   closes the app gracefully; then the HUD was redone from his Figma design (File menu,
-  board tab, logo + version, zoom pill, Rubik/Guaruja fonts, lilac accent, #0d0d0d canvas), then real tabs: several boards open at once; no tab until a board has a file; zoom pill
+  board tab, logo + version, zoom pill, Rubik font, lilac accent, #0d0d0d canvas), then real tabs: several boards open at once; no tab until a board has a file; zoom pill
 at 140 % (fixed width, sized for "6400 %"); session restore on launch; Rubik notes.
   Then the v0.4 HUD redesign (frosted glass, layout above) + download from socials via the
   ELMNTL Grab helper (Paste pill / Ctrl+V of a link).

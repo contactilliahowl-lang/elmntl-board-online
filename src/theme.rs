@@ -76,14 +76,6 @@ pub fn rubik(size: f32) -> FontId {
     FontId::proportional(size) // Rubik is the first proportional font
 }
 
-pub fn guaruja(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("guaruja".into()))
-}
-
-/// Guaruja Neue's line box has a tall descender, so text centered by its box sits high.
-/// Shift it down by this much (per px of font size) to center the capitals like Figma does.
-pub const GUARUJA_NUDGE: f32 = 0.2;
-
 pub const RUBIK_TTF: &[u8] = include_bytes!("../assets/fonts/Rubik-Regular.ttf");
 
 /// Font family of notes: Rubik, the same font `notes.rs` rasterizes with, so the note
@@ -95,19 +87,12 @@ pub fn note_font(size: f32) -> FontId {
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert("Rubik".into(), Arc::new(FontData::from_static(RUBIK_TTF)));
-    fonts.font_data.insert(
-        "Guaruja".into(),
-        Arc::new(FontData::from_static(include_bytes!("../assets/fonts/GuarujaNeue-Medium.ttf"))),
-    );
     let default_prop = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let mut prop = vec!["Rubik".to_string()];
-    prop.extend(default_prop.iter().cloned());
+    prop.extend(default_prop);
     // Notes use Rubik too (same file `notes.rs` rasterizes with).
     fonts.families.insert(FontFamily::Name("note".into()), prop.clone());
     fonts.families.insert(FontFamily::Proportional, prop);
-    let mut g = vec!["Guaruja".to_string(), "Rubik".to_string()];
-    g.extend(default_prop);
-    fonts.families.insert(FontFamily::Name("guaruja".into()), g);
     ctx.set_fonts(fonts);
 
     ctx.all_styles_mut(|s| {
