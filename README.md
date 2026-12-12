@@ -4,6 +4,16 @@ Infinite moodboard for images, GIFs and lots of videos playing at once — saved
 `.elmb` file you can send to your mates.
 Rust: winit (window), wgpu (GPU: DX12/Vulkan on Windows, Metal on Mac), egui (UI), ffmpeg (video).
 
+## Download
+
+| | Direct download |
+|---|---|
+| **ELMNTL Board Online** (Windows app) | [**Download installer**](https://github.com/contactilliahowl-lang/elmntl-board-online/releases/latest/download/ELMNTL-Board-Online-Setup.exe) · [portable zip](https://github.com/contactilliahowl-lang/elmntl-board-online/releases/latest/download/ELMNTL-Board-Online-win64.zip) |
+| **ELMNTL Grab** (Chrome extension: download media from X, Instagram, YouTube, Behance...) | [**Download extension**](https://github.com/contactilliahowl-lang/elmntl-board-online/releases/download/grab-v1.5.3/ELMNTL-Grab-Chrome.zip) · [how to install](https://github.com/contactilliahowl-lang/elmntl-board-online/releases/tag/grab-v1.5.3) |
+
+To paste post links straight onto a board, install the helper from the extension zip too
+(steps are in `START HERE.txt`).
+
 ## Status
 
 | Phase | What | Status |
