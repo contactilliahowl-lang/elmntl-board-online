@@ -235,6 +235,28 @@ impl Helper {
     }
 }
 
+/// The extension + helper, as a direct download (keep this release's file up to date).
+pub const DOWNLOAD: &str =
+    "https://github.com/contactilliahowl-lang/elmntl-board-online/releases/download/grab-v1.5.3/ELMNTL-Grab-Chrome.zip";
+
+/// Is ELMNTL Grab set up here? (Its helper; browsers don't tell other programs which
+/// extensions they have.)
+pub fn installed() -> bool {
+    helper_command().is_ok()
+}
+
+/// Start the download in the normal browser.
+pub fn open_download() -> Result<(), String> {
+    let mut c = if cfg!(windows) {
+        let mut c = Command::new("rundll32.exe");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    } else {
+        Command::new("open")
+    };
+    c.arg(DOWNLOAD).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// How to start the helper: from the browser's native-messaging manifest that the
 /// ELMNTL Grab installer wrote (its "path" is a .bat on Windows, a script on macOS).
 fn helper_command() -> Result<Command, String> {
@@ -249,7 +271,7 @@ fn helper_command() -> Result<Command, String> {
             return Ok(cmd);
         }
     }
-    Err("The ELMNTL Grab helper isn't installed on this computer. Install ELMNTL Grab (the browser extension + helper) first.".into())
+    Err("ELMNTL Grab isn't set up on this PC: File > Download Chrome extension, then follow START HERE in the zip".into())
 }
 
 fn manifest_candidates() -> Vec<PathBuf> {

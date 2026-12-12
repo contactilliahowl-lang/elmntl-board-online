@@ -860,6 +860,12 @@ impl App {
         if a.join_dialog {
             self.open_join_dialog(String::new());
         }
+        if a.get_extension {
+            match crate::grab::open_download() {
+                Ok(()) => self.set_status("Downloading in your browser: unzip it and open START HERE"),
+                Err(e) => self.set_status(format!("Couldn't open the browser: {e}")),
+            }
+        }
         if let Some((link, name)) = a.join {
             self.set_profile_name(&name);
             self.join_studio(&link);

@@ -52,6 +52,8 @@ pub struct UiActions {
     /// .elmb / copy the studio link.
     pub share_online: bool,
     pub join_dialog: bool,
+    /// Get the ELMNTL Grab extension.
+    pub get_extension: bool,
     pub join: Option<(String, String)>,
     pub open_live: Option<String>,
     pub open_live_version: bool,
@@ -89,6 +91,7 @@ impl UiActions {
             || self.forget_studio.is_some()
             || self.start_server
             || self.join_dialog
+            || self.get_extension
             || self.join.is_some()
             || self.open_team_copy.is_some()
             || self.leave_online
@@ -370,6 +373,14 @@ fn draw_file_panel(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
                     .clicked()
                 {
                     actions.join_dialog = true;
+                    app.file_menu_open = false;
+                }
+                if !crate::grab::installed()
+                    && row(ui, "Download Chrome extension", "", false)
+                        .on_hover_text("ELMNTL Grab: save media from Instagram, X, YouTube, Behance...\nIts helper also lets you paste post links onto a board")
+                        .clicked()
+                {
+                    actions.get_extension = true;
                     app.file_menu_open = false;
                 }
                 let line = |ui: &mut egui::Ui| {

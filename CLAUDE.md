@@ -175,6 +175,8 @@ serde_json. **ffmpeg is used as an external executable, not linked.**
   run python directly) and speaks its protocol (4-byte LE length + JSON on stdin/stdout:
   `download` / `cancel` / `ping`; replies `status`/`progress`/`done`/`error`). Files land in
   `Downloads\ELMNTL Grabs\<site>` and are imported onto the board that asked.
+  `installed()` = helper found; if not, the File menu shows "Download Chrome extension"
+  (`DOWNLOAD` = the zip on the `grab-v1.5.3` release: replace the file there, keep its name).
 - `theme.rs` — the HUD look from Illia's Figma design: colour constants, fonts (Rubik for
   UI and notes — family `note` for the note editor —, Guaruja Neue Medium for
   version/zoom), egui visuals, gradient helpers, and a tiny SVG rasterizer (absolute M/L/H/V/Z
