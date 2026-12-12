@@ -372,6 +372,7 @@ mod tests {
                 local_token: local.then(|| "tok".into()),
                 open: open.map(str::to_string),
                 feats: proto::FEATS,
+                look: Default::default(),
             };
             Conn::connect(Target { addr: format!("127.0.0.1:{}", self.port), find: false }, hello, Arc::new(|| {}))
         }
@@ -492,6 +493,43 @@ mod tests {
         msg(&host, |m| matches!(m, Msg::PeerCursor { view: Some([_, _, 800.0, 600.0]), .. }));
         drop(max);
         msg(&host, |m| matches!(m, Msg::PeerLeft { .. }));
+    }
+
+    /// A new name, colour or cursor gets to those who are there and those who come later; an
+    /// app from before that isn't told (it would hang up).
+    #[test]
+    fn looks_reach_everyone() {
+        let s = Studio::new();
+        let board = s.board("Finals");
+        let (host, _, _) = s.open("Illia", true, &board);
+        let hello = Msg::Hello {
+            version: proto::VERSION,
+            code: CODE.into(),
+            name: "Old".into(),
+            local_token: None,
+            open: Some(board.clone()),
+            feats: proto::FEAT_FILES,
+            look: Default::default(),
+        };
+        let old = Conn::connect(Target { addr: format!("127.0.0.1:{}", s.port), find: false }, hello, Arc::new(|| {}));
+        msg(&old, |m| matches!(m, Msg::Welcome { .. }));
+        let (max, _, _) = s.open("Max", false, &board);
+        let look = proto::Look { color: Some([1, 2, 3]), skin: Some("spark".into()) };
+        max.send(&Msg::Me { name: "Maxim".into(), look: look.clone() });
+        let Msg::PeerChanged { peer } = msg(&host, |m| matches!(m, Msg::PeerChanged { .. })) else { unreachable!() };
+        assert_eq!((peer.name.as_str(), &peer.look), ("Maxim", &look));
+        let late = s.conn("Late", false, Some(&board));
+        let Msg::Welcome { peers, .. } = msg(&late, |m| matches!(m, Msg::Welcome { .. })) else { unreachable!() };
+        assert!(peers.contains(&peer));
+        // Strange cursor names and empty names aren't passed on.
+        max.send(&Msg::Me { name: " ".into(), look: proto::Look { color: None, skin: Some("../x".into()) } });
+        let Msg::PeerChanged { peer } = msg(&host, |m| matches!(m, Msg::PeerChanged { .. })) else { unreachable!() };
+        assert_eq!((peer.name.as_str(), peer.look), ("Maxim", proto::Look::default()));
+        max.send(&Msg::Cursor { pos: None, view: None });
+        msg(&old, |m| {
+            assert!(!matches!(m, Msg::PeerChanged { .. }));
+            matches!(m, Msg::PeerCursor { .. })
+        });
     }
 
     #[test]
@@ -621,7 +659,7 @@ mod tests {
         let crop = Some([0.25, 0.0, 1.0, 0.5]);
         anna.send(&ops(1, vec![ItemRec { crop, ..item(1, Some(&key)) }]));
         msg(&anna, |m| matches!(m, Msg::Ack { seq: 1 }));
-        let hello = Msg::Hello { version: proto::VERSION, code: CODE.into(), name: "Old".into(), local_token: None, open: Some(board.clone()), feats: proto::FEAT_FILES };
+        let hello = Msg::Hello { version: proto::VERSION, code: CODE.into(), name: "Old".into(), local_token: None, open: Some(board.clone()), feats: proto::FEAT_FILES, look: Default::default() };
         let old = Conn::connect(Target { addr: format!("127.0.0.1:{}", s.port), find: false }, hello, Arc::new(|| {}));
         msg(&old, |m| matches!(m, Msg::Welcome { .. }));
         old.send(&ops(1, vec![ItemRec { x: 50.0, ..item(1, Some(&key)) }]));
@@ -672,7 +710,7 @@ mod tests {
 
         // An app from before this feature is on the board too.
         let hello =
-            Msg::Hello { version: proto::VERSION, code: CODE.into(), name: "Old".into(), local_token: None, open: Some(board.clone()), feats: 0 };
+            Msg::Hello { version: proto::VERSION, code: CODE.into(), name: "Old".into(), local_token: None, open: Some(board.clone()), feats: 0, look: Default::default() };
         let old = Conn::connect(Target { addr: format!("127.0.0.1:{}", s.port), find: false }, hello, Arc::new(|| {}));
         msg(&old, |m| matches!(m, Msg::Welcome { .. }));
         host.send(&Msg::CleanFiles { key: None });

@@ -37,17 +37,6 @@ const PARALLEL_DOWNLOADS: usize = 2;
 const DOWNLOAD_TRIES: u32 = 3;
 
 /// Cursor / name colours, by peer id.
-const PEER_COLORS: [egui::Color32; 8] = [
-    egui::Color32::from_rgb(0xff, 0x9f, 0x6e),
-    egui::Color32::from_rgb(0x7e, 0xe0, 0xb5),
-    egui::Color32::from_rgb(0x7c, 0xc4, 0xff),
-    egui::Color32::from_rgb(0xff, 0x86, 0xc8),
-    egui::Color32::from_rgb(0xf2, 0xd8, 0x6a),
-    egui::Color32::from_rgb(0xb4, 0x9c, 0xff),
-    egui::Color32::from_rgb(0x6e, 0xe7, 0xe7),
-    egui::Color32::from_rgb(0xff, 0x6e, 0x6e),
-];
-
 #[derive(Clone, PartialEq, Debug)]
 pub enum Link {
     Connecting,
@@ -59,6 +48,8 @@ pub enum Link {
 pub struct Peer {
     pub name: String,
     pub color: egui::Color32,
+    /// Their cursor (`prefs::skin`).
+    pub skin: Option<String>,
     /// Where their cursor is (world), and where we draw it (eases after it).
     pub cursor: Option<DVec2>,
     pub shown: DVec2,
@@ -105,6 +96,9 @@ pub struct Online {
     pub(super) infos: HashMap<String, MediaInfo>,
     /// What the server can do (`proto::FEATS`).
     pub(super) server_feats: u32,
+    /// Our name and look as the server knows them, and since when.
+    me_sent: (String, proto::Look),
+    me_at: Instant,
     /// Files of ours on their way to the server, and ones it couldn't take.
     sending: HashSet<String>,
     pub sent: usize,
@@ -192,6 +186,8 @@ impl Online {
             announced: HashSet::new(),
             infos: HashMap::new(),
             server_feats: 0,
+            me_sent: Default::default(),
+            me_at: Instant::now(),
             sending: HashSet::new(),
             sent: 0,
             failed: HashSet::new(),
@@ -490,6 +486,7 @@ impl App {
         on.by_choice = false;
         on.retry_at = None;
         on.link = Link::Connecting;
+        on.me_sent = (self.profile.name.clone(), self.profile.look());
         let hello = Msg::Hello {
             version: proto::VERSION,
             code: on.code.clone(),
@@ -497,6 +494,7 @@ impl App {
             local_token: token,
             open: Some(on.board_id.clone()),
             feats: proto::FEATS,
+            look: self.profile.look(),
         };
         on.conn = Some(Conn::connect(target, hello, self.waker()));
     }
@@ -672,6 +670,7 @@ impl App {
         self.start_downloads(on);
         if on.link == Link::Live {
             self.send_cursor(on);
+            self.send_me(on);
         }
         // Others' cursors glide to where they are.
         let dt = on.tick_at.elapsed().as_secs_f64().clamp(0.001, 0.1);
@@ -767,6 +766,26 @@ impl App {
         on.base.extend(changed.into_iter().map(|it| (it.id, it)));
         on.base_order = cur_order;
         on.send(&Msg::Ops { seq, upserts, removes, order });
+    }
+
+    /// Our name, colour or cursor was changed in the preferences.
+    fn send_me(&mut self, on: &mut Online) {
+        if on.server_feats & proto::FEAT_LOOKS == 0 || (on.me_sent.0 == self.profile.name && on.me_sent.1 == self.profile.look()) {
+            return;
+        }
+        if on.me_at.elapsed() < CURSOR_EVERY {
+            self.animating = true;
+            on.more = true;
+            return;
+        }
+        on.me_at = Instant::now();
+        on.me_sent = (self.profile.name.clone(), self.profile.look());
+        on.send(&Msg::Me { name: on.me_sent.0.clone(), look: on.me_sent.1.clone() });
+    }
+
+    /// Others on this board won't see our new look yet (the preferences say so).
+    pub fn old_server_here(&self) -> bool {
+        self.online.as_ref().is_some_and(|o| o.link == Link::Live && o.server_feats & proto::FEAT_LOOKS == 0)
     }
 
     fn send_cursor(&mut self, on: &mut Online) {
@@ -962,8 +981,19 @@ impl App {
                 if !self.in_background {
                     self.set_status(format!("{} joined", peer.name));
                 }
-                on.peers.insert(peer.id, new_peer(peer.id, peer.name));
+                on.peers.insert(peer.id, new_peer(peer));
                 on.cursor_sent = None; // they don't know yet where we are
+            }
+            Msg::PeerChanged { peer } => {
+                let id = peer.id;
+                if let Some(p) = on.peers.get_mut(&id) {
+                    let new = new_peer(peer);
+                    (p.name, p.color, p.skin) = (new.name, new.color, new.skin);
+                    if let Some(f) = self.follow.as_mut().filter(|f| f.tab == self.media.owner && f.peer == id) {
+                        (f.name, f.color) = (p.name.clone(), p.color);
+                    }
+                    self.window.request_redraw();
+                }
             }
             Msg::PeerLeft { peer } => {
                 if let Some(p) = on.peers.remove(&peer)
@@ -997,7 +1027,7 @@ impl App {
         on.link = Link::Live;
         on.retries = 0;
         on.retry_at = None;
-        on.peers = peers.into_iter().map(|p| (p.id, new_peer(p.id, p.name))).collect();
+        on.peers = peers.into_iter().map(|p| (p.id, new_peer(p))).collect();
         on.seq = 1;
         on.acked = 0;
         on.pending.clear();
@@ -1358,8 +1388,9 @@ fn want(on: &mut Online, key: &str) {
     }
 }
 
-fn new_peer(id: u32, name: String) -> Peer {
-    Peer { name, color: PEER_COLORS[(id as usize) % PEER_COLORS.len()], cursor: None, shown: DVec2::ZERO, view: None }
+fn new_peer(p: proto::PeerInfo) -> Peer {
+    let [r, g, b] = p.look.color.unwrap_or(crate::prefs::COLORS[p.id as usize % crate::prefs::COLORS.len()]);
+    Peer { name: p.name, color: egui::Color32::from_rgb(r, g, b), skin: p.look.skin, cursor: None, shown: DVec2::ZERO, view: None }
 }
 
 /// Where our camera goes to see what they see: all of it, as big as our window allows.
@@ -1377,7 +1408,7 @@ mod tests {
     #[test]
     fn view_of_a_teammate() {
         let cam = crate::camera::Camera { center: DVec2::ZERO, zoom: 0.3, viewport: DVec2::new(1000.0, 800.0) };
-        let mut p = new_peer(1, "Max".into());
+        let mut p = new_peer(proto::PeerInfo { id: 1, name: "Max".into(), look: Default::default() });
         assert_eq!(view_of(&p, &cam), None);
         p.cursor = Some(DVec2::new(5.0, 6.0));
         assert_eq!(view_of(&p, &cam), Some((DVec2::new(5.0, 6.0), 0.3)));

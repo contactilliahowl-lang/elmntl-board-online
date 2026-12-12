@@ -149,10 +149,18 @@ pub fn unique_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
 
 /// Who I am online: the name others see, and the tag that keeps my new item ids apart
 /// from everyone else's (`board::set_id_tag`). Kept in the app's settings folder.
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq)]
 pub struct Profile {
     pub name: String,
     pub tag: u64,
+    /// Picked in the preferences; None: others see one the app picks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<String>,
+    /// As it is on disk.
+    #[serde(skip)]
+    saved: Option<Box<Profile>>,
 }
 
 fn profile_path() -> std::path::PathBuf {
@@ -168,18 +176,36 @@ impl Profile {
         if let Some(p) = std::fs::read(profile_path()).ok().and_then(|b| serde_json::from_slice::<Profile>(&b).ok())
             && p.tag > 0
         {
-            return p;
+            let saved = Some(Box::new(p.clone()));
+            return Profile { saved, ..p };
         }
         let name = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "Me".into());
-        let p = Profile { name, tag: random_u64() % ((1 << 23) - 1) + 1 };
+        let mut p = Profile { name, tag: random_u64() % ((1 << 23) - 1) + 1, color: None, skin: None, saved: None };
         p.save();
         p
     }
 
-    pub fn save(&self) {
-        if let Ok(b) = serde_json::to_vec_pretty(self) {
-            let _ = std::fs::write(profile_path(), b);
+    pub fn save(&mut self) {
+        self.saved = None;
+        if let Ok(b) = serde_json::to_vec_pretty(self)
+            && let Err(e) = std::fs::write(profile_path(), b)
+        {
+            log::warn!("can't write the profile: {e}");
         }
+        self.saved = Some(Box::new(self.clone()));
+    }
+
+    pub fn save_if_changed(&mut self) {
+        let saved = self.saved.take();
+        if saved.as_deref() == Some(self) {
+            self.saved = saved;
+        } else {
+            self.save();
+        }
+    }
+
+    pub fn look(&self) -> proto::Look {
+        proto::Look { color: self.color, skin: self.skin.clone() }
     }
 }
 

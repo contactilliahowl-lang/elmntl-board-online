@@ -72,6 +72,8 @@ pub struct UiActions {
     /// "Update to Vx" clicked.
     pub update: bool,
     pub check_updates: bool,
+    /// Open the preferences.
+    pub prefs: bool,
 }
 
 impl UiActions {
@@ -109,6 +111,7 @@ impl UiActions {
             || self.move_tab.is_some()
             || self.update
             || self.check_updates
+            || self.prefs
     }
 }
 
@@ -143,6 +146,7 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     draw_cursors(app, &ctx);
     draw_follow_frame(app, &ctx);
     draw_join(app, &ctx, &mut actions);
+    crate::prefs::draw(app, &ctx);
     draw_save_prompt(app, &ctx, &mut actions);
     draw_live_prompt(app, &ctx, &mut actions);
     draw_update_popup(app, &ctx, &mut actions);
@@ -191,7 +195,7 @@ fn draw_splash(app: &App, ctx: &egui::Context) {
 }
 
 /// Text laid out on one line.
-fn galley(ctx: &egui::Context, text: impl Into<String>, font: FontId, color: Color32) -> std::sync::Arc<egui::Galley> {
+pub(crate) fn galley(ctx: &egui::Context, text: impl Into<String>, font: FontId, color: Color32) -> std::sync::Arc<egui::Galley> {
     ctx.fonts_mut(|f| f.layout_no_wrap(text.into(), font, color))
 }
 
@@ -243,7 +247,7 @@ pub fn glass(ctx: &egui::Context, b: &Backdrop, rect: Rect, radius: f32, tint: C
 const HOVER_SECS: f32 = 0.15;
 
 /// 0..1: how "hovered" a widget looks (eases in and out over HOVER_SECS).
-fn hover_t(ctx: &egui::Context, resp: &egui::Response) -> f32 {
+pub(crate) fn hover_t(ctx: &egui::Context, resp: &egui::Response) -> f32 {
     ctx.animate_bool_with_time(resp.id.with("hover-fade"), resp.hovered(), HOVER_SECS)
 }
 
@@ -390,6 +394,10 @@ fn draw_file_panel(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
                         .clicked()
                 {
                     actions.get_extension = true;
+                    app.file_menu_open = false;
+                }
+                if row(ui, "Preferences", "", false).on_hover_text("Splash screen, smooth movement, your name, color and cursor").clicked() {
+                    actions.prefs = true;
                     app.file_menu_open = false;
                 }
                 if row(ui, app.updater.ask_label(), concat!("V", env!("CARGO_PKG_VERSION")), false).clicked() {
@@ -1780,7 +1788,12 @@ fn draw_note_editor(app: &mut App, ctx: &egui::Context, ppp: f64, actions: &mut 
 // Online
 // ---------------------------------------------------------------------------
 
-/// Teammates' cursors on the board, with their names.
+/// Text on someone's colour: dark, or white on a dark one.
+pub(crate) fn ink_on(c: Color32) -> Color32 {
+    let light = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
+    if light > 110.0 { Color32::from_rgb(0x14, 0x12, 0x22) } else { Color32::WHITE }
+}
+
 /// Who we're following (or just were): name, colour, and how visible that is (it fades).
 fn follow_look(app: &App, ctx: &egui::Context) -> Option<(String, Color32, f32)> {
     let id = egui::Id::unique("follow-look");
@@ -1806,6 +1819,7 @@ fn draw_follow_frame(app: &App, ctx: &egui::Context) {
     painter.rect_stroke(ctx.content_rect(), radius, Stroke::new(3.0, color.gamma_multiply(shown)), StrokeKind::Inside);
 }
 
+/// Teammates' cursors on the board, with their names.
 fn draw_cursors(app: &App, ctx: &egui::Context) {
     let Some(on) = app.online_here() else { return };
     if on.peers.is_empty() {
@@ -1822,15 +1836,7 @@ fn draw_cursors(app: &App, ctx: &egui::Context) {
         if !screen.expand(40.0).contains(at) {
             continue;
         }
-        let arrow: Vec<Pos2> = [(0.0, 0.0), (0.0, 17.0), (4.6, 12.8), (7.8, 19.6), (10.6, 18.4), (7.6, 11.8), (13.4, 11.8)]
-            .iter()
-            .map(|&(x, y)| at + Vec2::new(x, y))
-            .collect();
-        painter.add(egui::Shape::convex_polygon(arrow, p.color, Stroke::new(1.2, Color32::from_black_alpha(200))));
-        let g = galley(ctx, p.name.clone(), theme::rubik(12.0), Color32::from_rgb(0x14, 0x12, 0x22));
-        let r = Rect::from_min_size(at + Vec2::new(12.0, 18.0), g.size() + Vec2::new(12.0, 6.0));
-        painter.rect_filled(r, 6.0, p.color);
-        painter.galley(r.min + Vec2::new(6.0, 3.0), g, Color32::from_rgb(0x14, 0x12, 0x22));
+        crate::prefs::paint_cursor(&painter, at, &p.name, p.color, crate::prefs::skin(p.skin.as_deref()));
     }
 }
 
@@ -1970,7 +1976,7 @@ fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
                         }
                         ui.painter().circle_filled(r.center(), 11.0, *color);
                         let initial: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, initial, theme::rubik(12.0), Color32::from_rgb(0x14, 0x12, 0x22));
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, initial, theme::rubik(12.0), ink_on(*color));
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                         let tip = if followed { format!("Stop following {name}") } else { format!("{name}: click to follow them and see what they see") };
                         if resp.on_hover_text(tip).clicked() {

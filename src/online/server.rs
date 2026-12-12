@@ -248,7 +248,7 @@ impl Gate {
 }
 
 enum Ev {
-    Join { name: String, local: bool, feats: u32, open: Option<String>, out: Outbox, stream: TcpStream, reply: Sender<Option<u32>> },
+    Join { name: String, look: proto::Look, local: bool, feats: u32, open: Option<String>, out: Outbox, stream: TcpStream, reply: Sender<Option<u32>> },
     Msg(u32, Msg),
     Chunk(u32, String, u64, Vec<u8>),
     Left(u32),
@@ -274,7 +274,7 @@ fn handle(mut stream: TcpStream, tx: Sender<Ev>, gate: &Gate) {
     }
     let hello = proto::read_frame_max(&mut stream, proto::MAX_HELLO);
     gate.greeting.fetch_sub(1, Ordering::Relaxed);
-    let Ok(Frame::Msg(Msg::Hello { version, code, name, local_token, open, feats })) = hello else { return };
+    let Ok(Frame::Msg(Msg::Hello { version, code, name, local_token, open, feats, look })) = hello else { return };
     if let Err((kind, reason)) = gate.check(version, &code, ip) {
         log::info!("server: {ip} refused ({kind:?}, app protocol {version})");
         let _ = proto::write_msg(&mut stream, &Msg::Refused { reason, kind });
@@ -287,8 +287,8 @@ fn handle(mut stream: TcpStream, tx: Sender<Ev>, gate: &Gate) {
     let (out, out_rx) = outbox();
     spawn_writer(w, out_rx);
     let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
-    let name = name.chars().filter(|c| !c.is_control()).take(40).collect::<String>();
-    if tx.send(Ev::Join { name, local, feats, open, out, stream: keep, reply: reply_tx }).is_err() {
+    let (name, look) = (clean_name(&name), look.checked());
+    if tx.send(Ev::Join { name, look, local, feats, open, out, stream: keep, reply: reply_tx }).is_err() {
         return;
     }
     let Ok(Some(peer)) = reply_rx.recv() else { return };
@@ -307,6 +307,10 @@ fn handle(mut stream: TcpStream, tx: Sender<Ev>, gate: &Gate) {
     };
     log::info!("server: peer {peer} gone ({why})");
     let _ = tx.send(Ev::Left(peer));
+}
+
+fn clean_name(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).take(40).collect()
 }
 
 struct Peer {
@@ -683,8 +687,8 @@ impl Core {
 
     fn handle(&mut self, ev: Ev) {
         match ev {
-            Ev::Join { name, local, feats, open, out, stream, reply } => {
-                let id = self.join(name, local, feats, open, out, stream);
+            Ev::Join { name, look, local, feats, open, out, stream, reply } => {
+                let id = self.join((name, look), local, feats, open, out, stream);
                 let _ = reply.send(id);
             }
             Ev::Left(id) => self.leave(id),
@@ -803,10 +807,10 @@ impl Core {
         self.leave(id);
     }
 
-    fn join(&mut self, name: String, local: bool, feats: u32, open: Option<String>, out: Outbox, stream: TcpStream) -> Option<u32> {
+    fn join(&mut self, (name, look): (String, proto::Look), local: bool, feats: u32, open: Option<String>, out: Outbox, stream: TcpStream) -> Option<u32> {
         let id = self.next_peer;
         self.next_peer += 1;
-        let mut peer = Peer { info: PeerInfo { id, name }, out, stream, local, feats, seq: 0, saved: 0, known: HashSet::new() };
+        let mut peer = Peer { info: PeerInfo { id, name, look }, out, stream, local, feats, seq: 0, saved: 0, known: HashSet::new() };
         let here = if local { ", this PC" } else { "" };
         let Some(board) = open else {
             self.publish();
@@ -944,6 +948,15 @@ impl Core {
             Msg::ListFiles => r.send_files(from),
             Msg::CleanFiles { key } => r.clean_for(from, key.as_deref()),
             Msg::Cursor { pos, view } => r.send_others(from, &Msg::PeerCursor { peer: from, pos, view }),
+            Msg::Me { name, look } => {
+                let Some(p) = r.peers.get_mut(&from) else { return };
+                let name = Some(clean_name(&name)).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| p.info.name.clone());
+                p.info = PeerInfo { id: from, name, look: look.checked() };
+                let m = Msg::PeerChanged { peer: p.info.clone() };
+                for p in r.peers.values().filter(|p| p.info.id != from && p.feats & proto::FEAT_LOOKS != 0) {
+                    p.out.send(&m);
+                }
+            }
             _ => {}
         }
     }

@@ -333,6 +333,9 @@ pub struct App {
     /// Whose view we're following.
     pub follow: Option<Follow>,
     pub profile: crate::online::Profile,
+    pub prefs: crate::prefs::Prefs,
+    /// The preferences window, while it's open.
+    pub prefs_dialog: Option<crate::prefs::Dialog>,
     /// App updates from GitHub Releases.
     pub updater: crate::update::Updater,
     /// The welcome screen, until it has dissolved.
@@ -369,6 +372,7 @@ impl App {
     pub fn new(event_loop: &ActiveEventLoop) -> Self {
         ffmpeg::init();
         let profile = crate::online::Profile::load();
+        let prefs = crate::prefs::Prefs::load();
         crate::board::set_id_tag(profile.tag); // before any board exists
 
         let attrs = Window::default_attributes()
@@ -499,9 +503,12 @@ impl App {
             save_prompt: None,
             follow: None,
             profile,
+            prefs_dialog: None,
             updater: crate::update::Updater::new(),
-            splash: crate::splash::Splash::at_launch(),
+            splash: crate::splash::Splash::at_launch().filter(|_| prefs.splash),
+            prefs,
         };
+        app.motion.smooth = app.prefs.smooth;
         if app.splash.is_some() && app.blur.is_some() {
             let gpu = crate::splash::SplashGpu::new(&app.gpu.device, app.gpu.config.format);
             app.egui_renderer.callback_resources.insert(gpu);
@@ -524,6 +531,7 @@ impl App {
     fn modal_open(&self) -> bool {
         self.crop.is_some()
             || self.join.is_some()
+            || self.prefs_dialog.is_some()
             || self.save_prompt.is_some()
             || self.live_prompt.is_some()
             || self.updater.popup
@@ -961,6 +969,9 @@ impl App {
         }
         if a.share_online {
             self.share_online();
+        }
+        if a.prefs {
+            self.open_prefs();
         }
         if a.join_dialog {
             self.open_join_dialog(String::new());

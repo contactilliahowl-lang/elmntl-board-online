@@ -123,6 +123,7 @@ impl App {
                     local_token: token,
                     open: None,
                     feats: proto::FEATS,
+                    look: self.profile.look(),
                 };
                 let conn = Conn::connect(target, hello, self.waker());
                 let s = &mut self.studios[i];
@@ -216,7 +217,13 @@ impl App {
         self.join = Some(JoinDialog { link, name: self.profile.name.clone(), error: None, copies });
     }
 
-    /// Join dialog: remember a changed name.
+    pub fn open_prefs(&mut self) {
+        self.file_menu_open = false;
+        self.commit_edit();
+        self.prefs_dialog = Some(crate::prefs::Dialog::new(&self.profile.name));
+    }
+
+    /// Join dialog, preferences: remember a changed name.
     pub fn set_profile_name(&mut self, name: &str) {
         let name = name.trim();
         if !name.is_empty() && name != self.profile.name {
@@ -547,6 +554,32 @@ impl App {
                     }
                 }
                 "finish" => self.commit_edit(),
+                "prefs" => {
+                    self.open_prefs();
+                    if let Some(d) = self.prefs_dialog.as_mut().filter(|_| arg == "profile") {
+                        d.tab = crate::prefs::Tab::Profile;
+                    }
+                }
+                "closeprefs" => self.prefs_dialog = None,
+                "name" => self.set_profile_name(arg),
+                "skin" => self.profile.skin = Some(arg.into()),
+                "color" => self.profile.color = u32::from_str_radix(arg, 16).ok().map(|c| [(c >> 16) as u8, (c >> 8) as u8, c as u8]),
+                "point" => {
+                    self.on_cursor_moved(self.camera.viewport * uv);
+                    self.cursor_in_window = true;
+                }
+                // A click in the HUD or a popup (x,y in points).
+                "tap" => {
+                    let pos = egui::pos2(uv.x as f32, uv.y as f32);
+                    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                    self.egui_state.egui_input_mut().events.extend([egui::Event::PointerMoved(pos), button(true), button(false)]);
+                }
+                "type" => self.egui_state.egui_input_mut().events.push(egui::Event::Text(arg.into())),
+                "all" => {
+                    let key = egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+                    self.egui_state.egui_input_mut().events.push(key);
+                }
+                "wheel" => self.motion.zoom_to(uv.x, self.camera.viewport * 0.5),
                 // (In one go, so a hand on the real mouse doesn't get in between.)
                 "ctrlclick" | "dblclick" => {
                     let Some((pos, size)) = self.board.bounds(Some(&self.selection)).map(|(a, b)| (a, b - a)) else { return };

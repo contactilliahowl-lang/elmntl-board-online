@@ -21,9 +21,11 @@ pub const VERSION: u32 = 3;
 /// only go to those who said they know them.
 /// 1: `FilesGone` (and `ListFiles`, `CleanFiles`: the files inspector of 0.6.5 to 0.6.8).
 /// 2: cropped photos (`ItemRec::crop`).
-pub const FEATS: u32 = FEAT_FILES | FEAT_CROP;
+/// 4: `Me` and `PeerChanged`: a new name, colour or cursor while connected.
+pub const FEATS: u32 = FEAT_FILES | FEAT_CROP | FEAT_LOOKS;
 pub const FEAT_FILES: u32 = 1;
 pub const FEAT_CROP: u32 = 2;
+pub const FEAT_LOOKS: u32 = 4;
 pub const DEFAULT_PORT: u16 = 47800;
 
 /// The port we use (ELMNTL_PORT: another one, for test copies on one PC).
@@ -79,6 +81,28 @@ pub struct MediaInfo {
 pub struct PeerInfo {
     pub id: u32,
     pub name: String,
+    /// (Older apps don't look at it.)
+    #[serde(default)]
+    pub look: Look,
+}
+
+/// What someone picked in their preferences.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Look {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
+    /// Their cursor (`prefs::SKINS`; one we don't know is drawn as the arrow).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<String>,
+}
+
+impl Look {
+    /// It goes on to everyone: nothing but a plain name.
+    pub fn checked(mut self) -> Look {
+        let fine = |s: &String| s.len() <= 32 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        self.skin = self.skin.filter(fine);
+        self
+    }
 }
 
 /// Where the host's own app keeps a media file (served straight from there, no copy).
@@ -134,7 +158,11 @@ pub enum Msg {
         /// See `FEATS`.
         #[serde(default)]
         feats: u32,
+        #[serde(default)]
+        look: Look,
     },
+    /// I changed my name, colour or cursor.
+    Me { name: String, look: Look },
     /// Lobby, from the server's own PC: start sharing a new, empty board (its media come to
     /// about `size` bytes). Answered with `Created` or `CreateFailed`.
     CreateBoard { name: String, size: u64 },
@@ -233,6 +261,8 @@ pub enum Msg {
     DownloadFailed { key: String, reason: String },
     PeerJoined { peer: PeerInfo },
     PeerLeft { peer: u32 },
+    /// Another name, colour or cursor.
+    PeerChanged { peer: PeerInfo },
     PeerCursor {
         peer: u32,
         pos: Option<[f64; 2]>,

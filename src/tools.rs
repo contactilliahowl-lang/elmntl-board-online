@@ -513,6 +513,8 @@ pub struct Motion {
     glide: Option<DVec2>,
     fly: Option<Fly>,
     last_tick: Instant,
+    /// Off (preferences): the view is where it's going at once.
+    pub smooth: bool,
 }
 
 /// The view on its way to another place (centre, zoom).
@@ -549,7 +551,7 @@ const GLIDE_STOP: f64 = 15.0;
 impl Motion {
     pub fn new() -> Self {
         let now = Instant::now();
-        Self { zoom_target: None, pan_vel: DVec2::ZERO, last_pan: now, glide: None, fly: None, last_tick: now }
+        Self { zoom_target: None, pan_vel: DVec2::ZERO, last_pan: now, glide: None, fly: None, last_tick: now, smooth: true }
     }
 
     pub fn zoom_to(&mut self, zoom: f64, anchor: DVec2) {
@@ -608,7 +610,7 @@ impl Motion {
         if !self.active() {
             self.last_tick = Instant::now();
         }
-        self.glide = (recent && v.length() > GLIDE_MIN).then_some(v);
+        self.glide = (self.smooth && recent && v.length() > GLIDE_MIN).then_some(v);
         self.pan_vel = DVec2::ZERO;
     }
 
@@ -622,7 +624,7 @@ impl Motion {
         let dt = (now - self.last_tick).as_secs_f64().min(0.05);
         self.last_tick = now;
         if let Some(f) = &mut self.fly {
-            f.t += dt / FLY_SECS;
+            f.t += if self.smooth { dt / FLY_SECS } else { 1.0 };
             (camera.center, camera.zoom) = if f.t >= 1.0 { f.to } else { f.at() };
             if f.t >= 1.0 {
                 self.fly = None;
@@ -632,7 +634,7 @@ impl Motion {
             let k = 1.0 - (-dt / ZOOM_EASE).exp();
             // Ease in log space so zooming in and out feel the same.
             let z = (camera.zoom.ln() + (target.ln() - camera.zoom.ln()) * k).exp();
-            if (target / z - 1.0).abs() < 0.002 {
+            if !self.smooth || (target / z - 1.0).abs() < 0.002 {
                 camera.set_zoom_at(anchor, target);
                 self.zoom_target = None;
             } else {
@@ -693,6 +695,20 @@ mod tests {
             assert!((20..=60).contains(&steps), "{steps}");
             assert_eq!((cam.center, cam.zoom), (to, zoom));
         }
+    }
+
+    #[test]
+    fn reduced_motion_is_there_at_once() {
+        let mut cam = Camera::new(DVec2::new(1000.0, 800.0));
+        let mut m = Motion::new();
+        m.smooth = false;
+        m.zoom_to(4.0, DVec2::new(200.0, 300.0));
+        assert!(!m.tick(&mut cam) && cam.zoom == 4.0);
+        m.fly_to(&cam, DVec2::new(50.0, 60.0), 0.5);
+        assert!(!m.tick(&mut cam) && (cam.center, cam.zoom) == (DVec2::new(50.0, 60.0), 0.5));
+        m.track_pan(DVec2::new(90.0, 0.0));
+        m.release_pan();
+        assert!(!m.active());
     }
 
     #[test]
