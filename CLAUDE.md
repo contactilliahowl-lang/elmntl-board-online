@@ -64,7 +64,7 @@ Design + reasons: `docs/superpowers/specs/2026-12-12-board-server-design.md`.
 - **Links in notes** (http://, https://, www.; `notes::links`): bright purple (`LINK_COLOR`) and
   underlined, in the editor too (`ui::note_job`). Only Ctrl+click opens one (`App::link_at`,
   `open_link`, `grab::open_in_browser`: web links only); double-click edits as always. Nothing is
-  stored, the text alone decides. Test copies only log the link.
+  stored, the text alone decides. `ShellExecuteW` picks the default browser.
 - What's moved comes to the front (`Drag::Move` -> `bring_to_front`).
 - **Tabs can be dragged** (`ui::tab_strip`, `TabDrag`, `App::move_tab`); the order is in
   session.json. The online bar is beside the File button and the tabs get the room it leaves

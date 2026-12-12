@@ -395,14 +395,38 @@ pub fn open_in_browser(url: &str) -> Result<(), String> {
     if !web("https://") && !web("http://") {
         return Err("not a web link".into());
     }
-    let mut c = if cfg!(windows) {
-        let mut c = Command::new("rundll32.exe");
-        c.arg("url.dll,FileProtocolHandler");
-        c
-    } else {
-        Command::new("open")
-    };
-    c.arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
+    // The system knows the default browser. (On a thread: starting one can take a moment.)
+    let url = url.to_string();
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    std::thread::spawn(move || {
+        let r = open_url(&url);
+        if let Err(e) = &r {
+            log::warn!("couldn't open {url}: {e}");
+        }
+        let _ = tx.send(r);
+    });
+    // (An error comes at once; no answer yet = the browser is starting.)
+    rx.recv_timeout(std::time::Duration::from_millis(150)).unwrap_or(Ok(()))
+}
+
+#[cfg(windows)]
+fn open_url(url: &str) -> Result<(), String> {
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(hwnd: isize, verb: *const u16, file: *const u16, args: *const u16, dir: *const u16, show: i32) -> isize;
+    }
+    let file: Vec<u16> = url.encode_utf16().chain([0]).collect();
+    const SHOW_NORMAL: i32 = 1;
+    // SAFETY: `file` ends with a 0 and lives until the call returns; the others may be null.
+    let r = unsafe { ShellExecuteW(0, std::ptr::null(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SHOW_NORMAL) };
+    // (More than 32 = it worked.)
+    if r > 32 { Ok(()) } else { Err(format!("Windows has no browser for it (code {r})")) }
+}
+
+#[cfg(not(windows))]
+fn open_url(url: &str) -> Result<(), String> {
+    let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    Command::new(program).arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// How to start the helper: from the browser's native-messaging manifest that the

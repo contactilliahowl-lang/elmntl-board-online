@@ -443,7 +443,7 @@ impl App {
     /// ELMNTL_TEST_DO=<step>;<step>... (a step every second, from 6 s on): sel:<n> (the item with
     /// the n-th smallest id), delete, undo, save, ctrl:1|0, press:<u>,<v> / move:<u>,<v> (the mouse, in parts of
     /// the selected item as it was at the last press), up, edit (the selected note),
-    /// ctrlclick:<u>,<v>, dblclick:<u>,<v>,
+    /// ctrlclick:<u>,<v> (opens the browser for real!), dblclick:<u>,<v>,
     /// ELMNTL_TEST_NOTES=<ms> (a new note on the showing live board every <ms>).
     fn test_hooks(&mut self) {
         if !testing() {
@@ -633,11 +633,9 @@ impl App {
     /// A link in a note was clicked.
     pub fn open_link(&mut self, url: &str) {
         log::info!("link: {url}");
-        if testing() {
-            return; // (no browser windows from test copies)
-        }
-        if let Err(e) = crate::grab::open_in_browser(url) {
-            self.set_status(format!("Couldn't open the link: {e}"));
+        match crate::grab::open_in_browser(url) {
+            Ok(()) => self.set_status("Opening the link in your browser"),
+            Err(e) => self.set_status(format!("Couldn't open the link: {e}")),
         }
     }
 }
