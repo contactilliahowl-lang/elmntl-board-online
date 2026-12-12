@@ -537,6 +537,19 @@ impl App {
                 "add" => {
                     self.import_files_beside(vec![PathBuf::from(arg)], None);
                 }
+                // The left button at a point of the window.
+                "click" | "down" => {
+                    self.on_cursor_moved(self.camera.viewport * uv);
+                    self.on_mouse_button(Left, Pressed);
+                    if what == "click" {
+                        self.on_mouse_button(Left, Released);
+                    }
+                }
+                "to" => self.on_cursor_moved(self.camera.viewport * uv),
+                "frame" => self.set_frame_tool(arg == "1"),
+                "look" => {} // (time for a picture)
+                "tools" => self.show_tools(arg == "1"),
+                "dup" => self.duplicate_selection(),
                 "pick" => {
                     self.on_cursor_moved(self.camera.viewport * uv);
                     self.mods = winit::keyboard::ModifiersState::ALT;

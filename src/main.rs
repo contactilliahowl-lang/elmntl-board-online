@@ -22,6 +22,7 @@ mod board;
 mod camera;
 mod crop;
 mod ffmpeg;
+mod frames;
 mod gpu;
 mod grab;
 mod grab_setup;

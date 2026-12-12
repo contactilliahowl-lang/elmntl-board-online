@@ -415,6 +415,23 @@ serde_json. **ffmpeg is used as an external executable, not linked.**
 - Shortcuts use physical key codes (work with the Ukrainian layout).
 - Unsigned app → SmartScreen "More info → Run anyway".
 
+## Storyboarding (from 0.6.16)
+- Agreed order with Illia: 1) note colours + frames (done), 2) drawing (pen with colour and
+  scroll = size, Ctrl+scroll zooms then, Alt+click picks its colour, eraser, vector strokes),
+  3) duplicate / present / export PNG + PDF; later an animatic.
+- `src/frames.rs`: a frame = solid-colour item (`Item::is_frame`), white 1920 x 1080, so files,
+  live boards and older versions know it. Frames always stay below the rest
+  (`Board::bring_to_front` / `send_to_back`). What lies on one is found by place
+  (`with_contents`) and moves, scales, copies and deletes with it. Numbers = reading order.
+- `ui::draw_tools` = strip on the left (its button opens it, `Prefs::tools`). R = frame tool,
+  Shift+click = several, V / Esc = back. A box selects a frame only when it's all inside;
+  Ctrl+drag starts a box on a frame.
+- Note colours: circles above selected notes or the one being typed (`ui::draw_note_colors`,
+  `notes::COLORS`). Stored in `Note::color` with alpha 254 = "solid backdrop in this colour,
+  ink black or white" (`notes::look`), so no new field in files or the protocol; 0.6.15 and
+  older show letters in that colour.
+- Test copies with ELMNTL_TEST_DO ignore the real mouse and keyboard.
+
 ## Controls (current)
 Scroll = zoom to cursor (eased: `tools::Motion` glides to the target zoom, log-space,
 ~70 ms; trackpad pinch / Ctrl+scroll stay direct) · a thrown pan (middle/right/Space drag

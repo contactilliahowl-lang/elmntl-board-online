@@ -9,6 +9,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 
 use crate::app::App;
 use crate::board::{Item, ItemId};
+use crate::frames::with_contents;
 
 /// Handle size in logical pixels (multiplied by the display scale factor).
 pub const HANDLE_SIZE: f64 = 10.0;
@@ -16,7 +17,8 @@ pub const HANDLE_SIZE: f64 = 10.0;
 pub enum Drag {
     None,
     Pan { last: DVec2 },
-    Move { last_world: DVec2, started: bool, press_screen: DVec2 },
+    /// `ids`: what moves (also what lies on selected frames), once it started.
+    Move { last_world: DVec2, started: bool, press_screen: DVec2, ids: HashSet<ItemId> },
     Scale { anchor: DVec2, corner: DVec2, start: Vec<(ItemId, DVec2, DVec2)>, crop: Option<CropDrag> },
     Marquee { start: DVec2, current: DVec2, base: HashSet<ItemId> },
 }
@@ -48,11 +50,13 @@ pub struct ToolState {
     /// released. Opening on the press made the release count as a click outside the new
     /// editor, so egui took focus away and the editor closed right away.
     edit_on_release: Option<ItemId>,
+    /// The next click puts a storyboard frame there.
+    pub frame: bool,
 }
 
 impl ToolState {
     pub fn new() -> Self {
-        Self { drag: Drag::None, click_item: None, last_press: None, edit_on_release: None }
+        Self { drag: Drag::None, click_item: None, last_press: None, edit_on_release: None, frame: false }
     }
 }
 
@@ -165,6 +169,12 @@ impl App {
             return;
         }
 
+        if self.tool.frame {
+            self.tool.last_press = None;
+            self.place_frame();
+            return;
+        }
+
         if let Some(link) = self.link_at(self.cursor) {
             self.tool.last_press = None;
             self.open_link(&link);
@@ -191,11 +201,12 @@ impl App {
             && let Some((min, max)) = self.board.bounds(Some(&self.selection)) {
                 let corners = [min, DVec2::new(max.x, min.y), max, DVec2::new(min.x, max.y)];
                 self.board.checkpoint();
+                let ids = with_contents(self.board.items(), &self.selection);
                 let start = self
                     .board
                     .items()
                     .iter()
-                    .filter(|it| self.selection.contains(&it.id))
+                    .filter(|it| ids.contains(&it.id))
                     .map(|it| (it.id, it.pos, it.size))
                     .collect();
                 // (Ctrl can also be pressed, or let go, while dragging the corner of a photo.)
@@ -209,7 +220,11 @@ impl App {
 
         let world = self.camera.screen_to_world(self.cursor);
         let shift = self.mods.shift_key();
-        let hit = self.board.hit_test(world);
+        let mut hit = self.board.hit_test(world);
+        // Ctrl+drag on a frame: a box to select what's on it.
+        if self.cmd() && hit.is_some_and(|id| self.board.get(id).is_some_and(|it| it.is_frame())) {
+            hit = None;
+        }
 
         // Double-click on a note = edit it (opened on release, see `edit_on_release`).
         // Double-clicking empty board does nothing: T is the only way to make a note.
@@ -242,7 +257,7 @@ impl App {
                 self.selection.clear();
                 self.selection.insert(id);
             }
-            self.tool.drag = Drag::Move { last_world: world, started: false, press_screen: self.cursor };
+            self.tool.drag = Drag::Move { last_world: world, started: false, press_screen: self.cursor, ids: HashSet::new() };
         } else {
             let base = if shift { self.selection.clone() } else { HashSet::new() };
             if !shift {
@@ -272,7 +287,7 @@ impl App {
                 self.camera.pan_screen(d);
                 self.motion.track_pan(d);
             }
-            Drag::Move { last_world, started, press_screen } => {
+            Drag::Move { last_world, started, press_screen, ids } => {
                 if !*started {
                     if (p - *press_screen).length() < 3.0 {
                         return;
@@ -280,12 +295,13 @@ impl App {
                     *started = true;
                     self.tool.click_item = None;
                     self.board.checkpoint();
-                    self.board.bring_to_front(&self.selection); // what's moved is on top
+                    *ids = with_contents(self.board.items(), &self.selection);
+                    self.board.bring_to_front(ids); // what's moved is on top
                 }
                 let w = self.camera.screen_to_world(p);
                 let d = w - *last_world;
                 *last_world = w;
-                for id in &self.selection {
+                for id in ids.iter() {
                     if let Some(it) = self.board.get_mut(*id) {
                         it.pos += d;
                     }
@@ -321,7 +337,10 @@ impl App {
                 *current = p;
                 let a = self.camera.screen_to_world(*start);
                 let b = self.camera.screen_to_world(p);
-                let hits = self.board.query_rect(a.min(b), a.max(b));
+                let (a, b) = (a.min(b), a.max(b));
+                let mut hits = self.board.query_rect(a, b);
+                // A frame only when all of it is in the box, or what's on it couldn't be selected.
+                hits.retain(|id| self.board.get(*id).is_none_or(|it| !it.is_frame() || (it.pos.cmpge(a).all() && it.max().cmple(b).all())));
                 self.selection = base.clone();
                 self.selection.extend(hits);
             }
@@ -443,6 +462,12 @@ impl App {
                 self.board.checkpoint();
                 self.board.send_to_back(&self.selection);
             }
+            KeyCode::KeyR if !cmd => {
+                self.set_frame_tool(true);
+                self.show_tools(true);
+            }
+            KeyCode::KeyV if !cmd => self.set_frame_tool(false),
+            KeyCode::Escape if self.tool.frame => self.set_frame_tool(false),
             KeyCode::Escape if self.follow.is_some() => self.stop_following(),
             KeyCode::Escape => {
                 if self.selection.is_empty() && self.grab.busy() {
@@ -460,23 +485,30 @@ impl App {
             return;
         }
         self.board.checkpoint();
-        self.board.remove(&self.selection);
+        let ids = with_contents(self.board.items(), &self.selection);
+        self.board.remove(&ids);
         self.selection.clear();
     }
 
-    fn duplicate_selection(&mut self) {
+    pub fn duplicate_selection(&mut self) {
         if self.selection.is_empty() {
             return;
         }
         self.board.checkpoint();
-        let offset = DVec2::splat(24.0 / self.camera.zoom);
-        let copies: Vec<_> =
-            self.board.items().iter().filter(|it| self.selection.contains(&it.id)).cloned().collect();
-        self.selection.clear();
+        let offset = self.duplicate_offset(&self.selection);
+        let ids = with_contents(self.board.items(), &self.selection);
+        let copies: Vec<_> = self.board.items().iter().filter(|it| ids.contains(&it.id)).cloned().collect();
+        let was = std::mem::take(&mut self.selection);
         for mut item in copies {
             item.pos += offset;
+            let old = item.id;
             let id = self.board.push_item(item);
-            self.selection.insert(id);
+            if was.contains(&old) {
+                self.selection.insert(id);
+            }
+        }
+        if self.board.items().iter().any(Item::is_frame) {
+            self.board.bring_to_front(&HashSet::new()); // (frames go below the rest)
         }
     }
 

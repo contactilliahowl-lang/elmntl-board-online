@@ -131,11 +131,13 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
         ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.content_rect(), 0.0, Color32::from_black_alpha((dim * 255.0) as u8));
     }
     draw_bottom(app, &ctx, &mut actions); // its darkening strip goes under the overlays
+    draw_frames(app, &ctx, ppp);
     draw_selection_overlay(app, &ctx, ppp);
     draw_video_badges(app, &ctx, ppp, visible);
 
     draw_file_panel(app, &ctx, &mut actions);
     draw_activity(app, &ctx, &mut actions);
+    draw_tools(app, &ctx);
     draw_online_bar(app, &ctx, &mut actions); // (tabs get the room it leaves)
     draw_tabs(app, &ctx, &mut actions);
     draw_notification(app, &ctx);
@@ -150,6 +152,7 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     draw_save_prompt(app, &ctx, &mut actions);
     draw_live_prompt(app, &ctx, &mut actions);
     draw_update_popup(app, &ctx, &mut actions);
+    draw_note_colors(app, &ctx, ppp);
     draw_note_editor(app, &ctx, ppp, &mut actions);
 
     if app.show_help {
@@ -260,7 +263,7 @@ fn glass_button(ui: &mut egui::Ui, b: &Backdrop, label: &str, width: f32) -> egu
     let w = width.max(g.size().x + 30.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, theme::BTN_H), egui::Sense::click());
     let p = ui.painter();
-    p.add(glass(&ctx, b, rect, 10.0, theme::BUTTON_FILL));
+    p.add(glass(&ctx, b, rect, 10.0, theme::BUTTON_GLASS));
     let t = hover_t(&ctx, &resp);
     if t > 0.0 {
         p.rect_filled(rect, 10.0, theme::BUTTON_FILL.gamma_multiply(t));
@@ -815,6 +818,9 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         (format!("{cmd}+A / {cmd}+D"), "Select all / duplicate"),
         ("Delete".into(), "Delete selection"),
         ("T".into(), "New note (or edit the selected note)"),
+        ("R".into(), "Storyboard frame: click to place it (Shift+click: several)"),
+        (format!("{cmd}+drag on a frame"), "Select what's on it"),
+        ("V / Esc".into(), "Back to the normal mouse"),
         ("Enter".into(), "Edit selected note (Esc or click away to finish)"),
         (format!("{cmd}+click a link in a note"), "Open it in the browser"),
         ("P / Shift+P".into(), "Pause/play selected videos / all videos"),
@@ -839,6 +845,7 @@ fn cursor_icon(app: &App) -> CursorIcon {
         Drag::Scale { anchor, corner, .. } => resize_icon(*corner - *anchor),
         Drag::Move { started: true, .. } => CursorIcon::Move,
         _ if app.space_down => CursorIcon::Grab,
+        _ if app.tool.frame => CursorIcon::Crosshair,
         _ if app.link_at(app.cursor).is_some() => CursorIcon::PointingHand,
         _ => match app.handle_at(app.cursor) {
             Some(0 | 2) => CursorIcon::ResizeNwSe,
@@ -1193,6 +1200,134 @@ fn draw_selection_overlay(app: &mut App, ctx: &egui::Context, ppp: f64) {
         painter.rect_filled(r, 0.0, ACCENT.gamma_multiply(0.12));
         painter.rect_stroke(r, 0.0, Stroke::new(1.0, ACCENT), StrokeKind::Inside);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Storyboard: frames, tools, note colours
+// ---------------------------------------------------------------------------
+
+/// The frames' numbers, and where the frame tool would put the next one.
+fn draw_frames(app: &App, ctx: &egui::Context, ppp: f64) {
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let on_screen = |pos: DVec2, size: DVec2| {
+        Rect::from_two_pos(pt(app.camera.world_to_screen(pos), ppp), pt(app.camera.world_to_screen(pos + size), ppp))
+    };
+    let screen = ctx.content_rect().expand(30.0);
+    for (i, f) in crate::frames::in_order(app.board.items()).iter().enumerate() {
+        let r = on_screen(f.pos, f.size);
+        if r.width() < 70.0 || !screen.intersects(r) {
+            continue;
+        }
+        painter.text(r.min - Vec2::new(0.0, 8.0), Align2::LEFT_BOTTOM, format!("{:02}", i + 1), theme::rubik(13.0), theme::WHITE);
+    }
+    if app.tool.frame && app.cursor_in_window && !app.space_down && !ctx.is_pointer_over_egui() {
+        let r = on_screen(app.frame_spot(), crate::frames::SIZE);
+        painter.rect_filled(r, 0.0, Color32::from_white_alpha(36));
+        painter.rect_stroke(r, 0.0, Stroke::new(1.5, ACCENT), StrokeKind::Outside);
+    }
+}
+
+type ToolIcon<'a> = &'a dyn Fn(&egui::Painter, Pos2, Color32);
+
+fn tool_button(ui: &mut egui::Ui, rect: Rect, name: &str, on: bool, tip: &str, icon: ToolIcon) -> bool {
+    let resp = ui.interact(rect, egui::Id::unique(("tool", name)), egui::Sense::click());
+    let t = hover_t(ui.ctx(), &resp);
+    let p = ui.painter();
+    if on {
+        p.rect_filled(rect.shrink(4.0), 8.0, theme::TAB_ACTIVE_BOTTOM);
+    } else if t > 0.0 {
+        p.rect_filled(rect.shrink(4.0), 8.0, theme::BUTTON_FILL.gamma_multiply(1.6 * t));
+    }
+    icon(p, rect.center(), if on { theme::LILAC } else { theme::lerp_color(theme::GREY, theme::WHITE, t) });
+    resp.on_hover_text(tip).clicked()
+}
+
+/// On the left: a button that opens and closes the storyboard tools under it.
+fn draw_tools(app: &mut App, ctx: &egui::Context) {
+    const B: f32 = theme::BTN_H;
+    let tex = backdrop(app, true);
+    let open = ctx.animate_bool_with_time(egui::Id::unique("tools-open"), app.prefs.tools, 0.16);
+    let at = Pos2::new(29.0, (ctx.content_rect().center().y - 1.5 * B).round().max(90.0));
+    egui::Area::new(egui::Id::unique("tools")).fixed_pos(at).show(ctx, |ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(B, B + 2.0 * B * open), egui::Sense::click());
+        ui.painter().add(glass(ctx, &tex, rect, 10.0, theme::BUTTON_GLASS));
+        let cell = |i: f32| Rect::from_min_size(rect.min + Vec2::new(0.0, i * B), Vec2::splat(B));
+        let tip = if app.prefs.tools { "Hide the storyboard tools" } else { "Storyboard tools" };
+        let sheets = |p: &egui::Painter, c: Pos2, col: Color32| {
+            for (x, y) in [(-5.0, -4.0), (5.0, -4.0), (-5.0, 4.0), (5.0, 4.0)] {
+                let r = Rect::from_center_size(c + Vec2::new(x, y), Vec2::new(7.0, 5.0));
+                p.rect_stroke(r, 1.0, Stroke::new(1.3, col), StrokeKind::Middle);
+            }
+        };
+        if tool_button(ui, cell(0.0), "toggle", false, tip, &sheets) {
+            app.show_tools(!app.prefs.tools);
+            app.tool.frame = false;
+        }
+        if open < 1.0 {
+            return;
+        }
+        let arrow = |p: &egui::Painter, c: Pos2, col: Color32| {
+            let at = |x: f32, y: f32| c + Vec2::new(x, y);
+            p.add(egui::Shape::closed_line(vec![at(-4.5, -7.0), at(-4.5, 6.5), at(-0.9, 3.0), at(5.5, 3.0)], Stroke::new(1.4, col)));
+        };
+        if tool_button(ui, cell(1.0), "select", !app.tool.frame, "Select and move (V)", &arrow) {
+            app.set_frame_tool(false);
+        }
+        let sheet = |p: &egui::Painter, c: Pos2, col: Color32| {
+            p.rect_stroke(Rect::from_center_size(c, Vec2::new(18.0, 11.0)), 1.0, Stroke::new(1.5, col), StrokeKind::Middle);
+        };
+        if tool_button(ui, cell(2.0), "frame", app.tool.frame, "Frame, 1920 x 1080 (R). Shift+click places several", &sheet) {
+            app.set_frame_tool(!app.tool.frame);
+        }
+    });
+}
+
+/// Circles above the selected note(s), or the one being typed: click = that colour.
+fn draw_note_colors(app: &mut App, ctx: &egui::Context, ppp: f64) {
+    const STEP: f32 = 22.0;
+    const H: f32 = 28.0;
+    app.note_colors = Rect::NOTHING;
+    let Some(now) = app.note_color() else { return };
+    let (a, b) = if let Some(ed) = &app.editing {
+        let text = if ed.text.is_empty() { "Type a note…".to_string() } else { ed.text.clone() };
+        (ed.pos, ed.pos + notes::Note { text, size: ed.size, color: ed.color }.natural_size() * ed.scale)
+    } else {
+        let Some(r) = app.board.bounds(Some(&app.selection)) else { return };
+        r
+    };
+    let (a, b) = (pt(app.camera.world_to_screen(a), ppp), pt(app.camera.world_to_screen(b), ppp));
+    let screen = ctx.content_rect();
+    if !screen.intersects(Rect::from_min_max(a, b)) {
+        return;
+    }
+    let size = Vec2::new(notes::COLORS.len() as f32 * STEP + 10.0, H);
+    let above = a.y - 12.0 - H;
+    let y = if above >= screen.top() + 8.0 { above } else { b.y + 12.0 };
+    let at = Pos2::new(a.x.clamp(8.0, (screen.right() - size.x - 8.0).max(8.0)), y.clamp(8.0, (screen.bottom() - H - 8.0).max(8.0)));
+    let rect = Rect::from_min_size(at, size);
+    app.note_colors = rect;
+    let tex = backdrop(app, true);
+    egui::Area::new(egui::Id::unique("note-colors")).fixed_pos(at).constrain(false).order(egui::Order::Foreground).show(ctx, |ui| {
+        ui.allocate_exact_size(size, egui::Sense::click());
+        ui.painter().add(glass(ctx, &tex, rect, H * 0.5, theme::FILE_PANEL));
+        for (i, c) in notes::COLORS.into_iter().enumerate() {
+            let center = Pos2::new(rect.left() + 5.0 + STEP * (i as f32 + 0.5), rect.center().y);
+            let hit = Rect::from_center_size(center, Vec2::new(STEP, H));
+            let resp = ui.interact(hit, egui::Id::unique(("note-color", i)), egui::Sense::click());
+            let t = hover_t(ctx, &resp);
+            let p = ui.painter();
+            match notes::look(c).fill {
+                Some([r, g, b]) => p.circle_filled(center, 6.5 + t, Color32::from_rgb(r, g, b)),
+                None => p.circle(center, 6.0 + t, theme::BG32, Stroke::new(1.0, theme::GREY)),
+            };
+            if c == now {
+                p.circle_stroke(center, 9.5, Stroke::new(1.5, theme::LILAC));
+            }
+            if resp.clicked() {
+                app.set_note_color(c);
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1692,9 +1827,7 @@ fn draw_crop(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
 // ---------------------------------------------------------------------------
 
 /// A note's text, never wrapped, with its links as the finished note shows them.
-fn note_job(text: &str, font: egui::FontId, color: Color32, ppp: f32) -> egui::text::LayoutJob {
-    let [r, g, b] = notes::LINK_COLOR;
-    let link = Color32::from_rgb(r, g, b);
+fn note_job(text: &str, font: egui::FontId, color: Color32, link: Color32, ppp: f32) -> egui::text::LayoutJob {
     let line = Stroke::new(notes::link_line(font.size * ppp) / ppp, link);
     let plain = egui::TextFormat::simple(font.clone(), color);
     let linked = egui::TextFormat { underline: line, ..egui::TextFormat::simple(font, link) };
@@ -1714,10 +1847,10 @@ fn note_job(text: &str, font: egui::FontId, color: Color32, ppp: f32) -> egui::t
 
 /// The text as the finished note has it: egui makes every line a whole number of pixels high,
 /// which adds up over many lines; here each one is just moved to the nearest pixel.
-pub fn note_galley(ctx: &egui::Context, text: &str, font: egui::FontId, color: Color32) -> std::sync::Arc<egui::Galley> {
+pub fn note_galley(ctx: &egui::Context, text: &str, font: egui::FontId, color: Color32, link: Color32) -> std::sync::Arc<egui::Galley> {
     let ppp = ctx.pixels_per_point();
     let line_h = notes::line_height(font.size * ppp);
-    let mut galley = ctx.fonts_mut(|f| f.layout_job(note_job(text, font, color, ppp)));
+    let mut galley = ctx.fonts_mut(|f| f.layout_job(note_job(text, font, color, link, ppp)));
     if galley.rows.len() > 1 {
         let g = std::sync::Arc::make_mut(&mut galley);
         for (i, row) in g.rows.iter_mut().enumerate() {
@@ -1740,19 +1873,27 @@ fn draw_note_editor(app: &mut App, ctx: &egui::Context, ppp: f64, actions: &mut 
     let px = |v: f32| (v * ppp as f32).round() / ppp as f32;
     let tl = Pos2::new(px(tl.x), px(tl.y));
     let pad = px(font_pt * notes::PAD_EM);
-    let [r, g, b, a] = ed.color;
+    let look = notes::look(ed.color);
+    let [r, g, b, a] = look.ink;
     let color = Color32::from_rgba_unmultiplied(r, g, b, a);
+    let rgb = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
+    let link = rgb(look.link);
+    let back = look.fill.map_or(Color32::from_black_alpha(notes::BACKDROP_ALPHA), rgb);
+    let colors = app.note_colors;
     let font_id = theme::note_font(font_pt);
 
     // The box is the finished note's.
     let shown = if ed.text.is_empty() { "Type a note…".to_string() } else { ed.text.clone() };
     let natural = notes::Note { text: shown, size: ed.size, color: ed.color }.natural_size() * (font_pt / ed.size) as f64;
     let rect = Rect::from_min_size(tl, Vec2::new(natural.x as f32, natural.y as f32));
-    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| note_galley(ui.ctx(), buf.as_str(), font_id.clone(), color);
+    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| note_galley(ui.ctx(), buf.as_str(), font_id.clone(), color, link);
 
     let area = egui::Area::new(egui::Id::unique("note-editor")).fixed_pos(tl).constrain(false).order(egui::Order::Foreground);
     area.show(ctx, |ui| {
-        ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(notes::BACKDROP_ALPHA));
+        ui.painter().rect_filled(rect, 0.0, back);
+        if look.fill.is_some() {
+            ui.visuals_mut().text_cursor.stroke.color = color;
+        }
         ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.5, ACCENT), StrokeKind::Outside);
         // (The text goes on to the right edge: room for the text cursor.)
         let text = Rect::from_min_max(rect.min + Vec2::splat(pad), rect.max);
@@ -1765,12 +1906,15 @@ fn draw_note_editor(app: &mut App, ctx: &egui::Context, ppp: f64, actions: &mut 
                     .desired_width(text.width())
                     .desired_rows(1)
                     .layouter(&mut layouter)
-                    .hint_text("Type a note…"),
+                    .hint_text(egui::RichText::new("Type a note…").color(color.gamma_multiply(0.45))),
             );
             if ed.focus_frames > 0 {
                 resp.request_focus();
                 ed.focus_frames -= 1;
                 ctx.request_repaint(); // run the guard frames even if nothing else changes
+            } else if resp.lost_focus() && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| colors.contains(p)) {
+                ed.focus_frames = 3; // a colour was clicked: go on typing
+                ctx.request_repaint();
             } else if resp.lost_focus() {
                 actions.commit_note = true;
             }

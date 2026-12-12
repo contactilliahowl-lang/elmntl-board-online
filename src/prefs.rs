@@ -27,11 +27,13 @@ pub struct Prefs {
     pub splash: bool,
     /// Zooming eases, a thrown view glides on, flying to places. Off: the view is there at once.
     pub smooth: bool,
+    /// The storyboard tools on the left are open.
+    pub tools: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { splash: true, smooth: true }
+        Prefs { splash: true, smooth: true, tools: false }
     }
 }
 
@@ -44,7 +46,7 @@ impl Prefs {
         std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
-    fn save(&self) {
+    pub fn save(&self) {
         let r = serde_json::to_vec_pretty(self).map_err(std::io::Error::other).and_then(|b| std::fs::write(path(), b));
         if let Err(e) = r {
             log::warn!("can't write settings.json: {e}");
@@ -485,7 +487,7 @@ mod tests {
 
     #[test]
     fn settings_default_to_on() {
-        assert_eq!(serde_json::from_str::<Prefs>("{}").unwrap(), Prefs { splash: true, smooth: true });
-        assert_eq!(serde_json::from_str::<Prefs>(r#"{"smooth":false,"later":1}"#).unwrap(), Prefs { splash: true, smooth: false });
+        assert_eq!(serde_json::from_str::<Prefs>("{}").unwrap(), Prefs { splash: true, smooth: true, tools: false });
+        assert_eq!(serde_json::from_str::<Prefs>(r#"{"smooth":false,"later":1}"#).unwrap(), Prefs { splash: true, smooth: false, tools: false });
     }
 }

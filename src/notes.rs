@@ -31,6 +31,20 @@ pub const PAD_EM: f32 = 0.35;
 pub const BACKDROP_ALPHA: u8 = 80;
 /// Links in the text: this colour and underlined.
 pub const LINK_COLOR: [u8; 3] = [0xb4, 0x5c, 0xff];
+/// Alpha of `Note::color` that marks a note in that colour (the backdrop has it, the letters
+/// are black or white). So it needs nothing new in files and on live boards, and versions before
+/// 0.6.16 show letters in that colour.
+const SOLID: u8 = 254;
+/// What the circles above a note offer: the usual see-through one, then solid ones.
+pub const COLORS: [[u8; 4]; 7] = [
+    DEFAULT_COLOR,
+    [0xf5, 0xf5, 0xf5, SOLID],
+    [0xff, 0xd8, 0x4d, SOLID],
+    [0xe8, 0x48, 0x3f, SOLID],
+    [0x4f, 0xc2, 0x7a, SOLID],
+    [0x5b, 0x9d, 0xff, SOLID],
+    [0xc2, 0xbc, 0xff, SOLID],
+];
 const LINK_LINE_EM: f32 = 0.06;
 const MAX_SIDE: f32 = 8192.0;
 const MAX_PIXELS: f32 = 24_000_000.0;
@@ -45,6 +59,11 @@ pub struct Note {
 impl Note {
     pub fn new(text: String) -> Self {
         Self { text, size: DEFAULT_SIZE, color: DEFAULT_COLOR }
+    }
+
+    /// How it's drawn.
+    pub fn look(&self) -> NoteLook {
+        look(self.color)
     }
 
     /// Identity of the rendered look (text + style).
@@ -93,6 +112,25 @@ impl Note {
         let link = &self.text[hit.range.clone()];
         Some(if link.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("www.")) { format!("https://{link}") } else { link.to_string() })
     }
+}
+
+pub struct NoteLook {
+    /// The letters.
+    pub ink: [u8; 4],
+    pub link: [u8; 3],
+    /// Solid backdrop; None: the dark see-through one.
+    pub fill: Option<[u8; 3]>,
+}
+
+pub fn look(color: [u8; 4]) -> NoteLook {
+    let [r, g, b, a] = color;
+    if a != SOLID {
+        return NoteLook { ink: color, link: LINK_COLOR, fill: None };
+    }
+    let light = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+    let ink = if light > 125.0 { [0x14, 0x12, 0x22] } else { [0xff; 3] };
+    // (Purple links can't be read on every colour: there they're just underlined.)
+    NoteLook { ink: [ink[0], ink[1], ink[2], 255], link: ink, fill: Some([r, g, b]) }
 }
 
 /// Width of the line under links, for a font size (whole pixels).
@@ -302,19 +340,19 @@ pub fn rasterize(note: &Note, scale: f32) -> Vec<MipLevel> {
         let s = if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
         (s.clamp(0.0, 1.0) * 255.0).round() as u8
     };
-    let [r, g, bl, alpha] = note.color;
-    let bg_a = 1.0 - (1.0 - BACKDROP_ALPHA as f32 / 255.0).powf(2.2);
+    let NoteLook { ink: [r, g, bl, alpha], link, fill } = note.look();
+    let bg_a = if fill.is_some() { 1.0 } else { 1.0 - (1.0 - BACKDROP_ALPHA as f32 / 255.0).powf(2.2) };
     // Letters too: what egui shows for each coverage (it makes thin parts stronger and blends in
     // gamma space), turned into the colour that gives the same on the board.
     let canvas = to_lin(crate::theme::BG32.r());
-    let behind = crate::theme::BG32.r() as f32 * (1.0 - BACKDROP_ALPHA as f32 / 255.0);
+    let behind = fill.map_or([crate::theme::BG32.r() as f32 * (1.0 - BACKDROP_ALPHA as f32 / 255.0); 3], |f| f.map(f32::from));
     let table = |rgb: [u8; 3]| -> Vec<[u8; 4]> {
         (0..256).map(|i| {
             let c = i as f32 / 255.0;
             let ta = (2.0 * c - c * c) * alpha as f32 / 255.0;
             let out_a = ta + bg_a * (1.0 - ta);
-            let [r, g, b] = rgb.map(|v| {
-                let shown = v as f32 * ta + behind * (1.0 - ta);
+            let [r, g, b] = std::array::from_fn(|n| {
+                let shown = rgb[n] as f32 * ta + behind[n] * (1.0 - ta);
                 let l = shown / 255.0;
                 let l = if l <= 0.04045 { l / 12.92 } else { ((l + 0.055) / 1.055).powf(2.4) };
                 to_srgb(((l - canvas * (1.0 - out_a)) / out_a).max(0.0))
@@ -322,7 +360,7 @@ pub fn rasterize(note: &Note, scale: f32) -> Vec<MipLevel> {
             [r, g, b, (out_a * 255.0).round() as u8]
         }).collect()
     };
-    let (lut, link_lut) = (table([r, g, bl]), table(LINK_COLOR));
+    let (lut, link_lut) = (table([r, g, bl]), table(link));
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);
     for c in coverage {
         let lut = if c < 0.0 { &link_lut } else { &lut };
@@ -425,7 +463,7 @@ mod tests {
         for text in ["Hello world", "Привіт, ґїє!
 Second line", "ELMNTL WORKS 2026", "see https://www.behance.net/a_b?c=1 ok", "AVATAR To.Ty, файл: ГА\n\nУТ\thttps://x.com/i/history"] {
             let size = 32.0;
-            let g = crate::ui::note_galley(&ctx, text, crate::theme::note_font(size), egui::Color32::WHITE);
+            let g = crate::ui::note_galley(&ctx, text, crate::theme::note_font(size), egui::Color32::WHITE, egui::Color32::WHITE);
             let l = layout(text, size);
             // Each letter in the same place.
             let there = g.rows.iter().enumerate().flat_map(|(i, r)| r.row.glyphs.iter().map(move |g| (i, g.pos.x, g.font_ascent)));

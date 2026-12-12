@@ -1,0 +1,191 @@
+//! Storyboard frames: white 1920 x 1080 sheets that carry what's on them.
+//!
+//! A frame is a solid-color item (`SOLID_MEDIA`), so files, live boards and older versions know
+//! it. Frames stay below everything else (`Board::bring_to_front`, `send_to_back`), and what
+//! lies on one is found by its place: nothing is stored. Numbers follow the reading order.
+
+use std::collections::HashSet;
+
+use glam::DVec2;
+
+use crate::app::App;
+use crate::board::{Item, ItemId, SOLID_MEDIA};
+
+pub const SIZE: DVec2 = DVec2::new(1920.0, 1080.0);
+const GAP: f64 = 120.0;
+/// Between rows (the numbers are there).
+const ROW_GAP: f64 = 200.0;
+
+type Rect = (DVec2, DVec2); // top left, size
+
+fn inside(p: DVec2, (pos, size): Rect) -> bool {
+    p.cmpge(pos).all() && p.cmple(pos + size).all()
+}
+
+fn overlap(a: Rect, b: Rect) -> bool {
+    a.0.cmplt(b.0 + b.1).all() && b.0.cmplt(a.0 + a.1).all()
+}
+
+fn rects(items: &[Item]) -> Vec<Rect> {
+    items.iter().filter(|it| it.is_frame()).map(|it| (it.pos, it.size)).collect()
+}
+
+/// Right of `from`, further until it's free.
+fn next_to(frames: &[Rect], from: Rect, size: DVec2) -> DVec2 {
+    let mut pos = DVec2::new(from.0.x + from.1.x + GAP, from.0.y);
+    while let Some(f) = frames.iter().find(|f| overlap(**f, (pos, size))) {
+        pos.x = f.0.x + f.1.x + GAP;
+    }
+    pos
+}
+
+/// Where a click at `p` puts a new frame: in line with the frame it's next to, or around `p`.
+fn spot(frames: &[Rect], p: DVec2) -> DVec2 {
+    if let Some(f) = frames.iter().rev().find(|f| inside(p, **f)) {
+        return next_to(frames, *f, SIZE);
+    }
+    let gap = DVec2::new(GAP, ROW_GAP);
+    let free = p - SIZE * 0.5;
+    let blocked = frames.iter().any(|f| overlap(*f, (free, SIZE)));
+    frames
+        .iter()
+        .flat_map(|(pos, size)| {
+            [
+                DVec2::new(pos.x + size.x + GAP, pos.y),
+                DVec2::new(pos.x, pos.y + size.y + ROW_GAP),
+                DVec2::new(pos.x - SIZE.x - GAP, pos.y),
+                DVec2::new(pos.x, pos.y - SIZE.y - ROW_GAP),
+            ]
+        })
+        .filter(|at| blocked || inside(p, (*at - gap, SIZE + gap * 2.0)))
+        .filter(|at| !frames.iter().any(|f| overlap(*f, (*at, SIZE))))
+        .min_by(|a, b| a.distance_squared(free).total_cmp(&b.distance_squared(free)))
+        .unwrap_or(free)
+}
+
+/// The frames in reading order: row by row, each from left to right.
+pub fn in_order(items: &[Item]) -> Vec<&Item> {
+    let mut left: Vec<&Item> = items.iter().filter(|it| it.is_frame()).collect();
+    left.sort_by(|a, b| a.pos.y.total_cmp(&b.pos.y));
+    let mut out = Vec::with_capacity(left.len());
+    while let Some(first) = left.first() {
+        // A row: whose middle is level with its topmost frame.
+        let (id, top, bottom) = (first.id, first.pos.y, first.max().y);
+        let (mut row, rest): (Vec<&Item>, Vec<&Item>) =
+            left.into_iter().partition(|it| it.id == id || (top..=bottom).contains(&(it.pos.y + it.size.y * 0.5)));
+        row.sort_by(|a, b| a.pos.x.total_cmp(&b.pos.x));
+        out.extend(row);
+        left = rest;
+    }
+    out
+}
+
+/// `ids` and everything that lies on the frames among them (its middle is on the frame, and
+/// it isn't much bigger than it).
+pub fn with_contents(items: &[Item], ids: &HashSet<ItemId>) -> HashSet<ItemId> {
+    let frames: Vec<&Item> = items.iter().filter(|it| it.is_frame()).collect();
+    let mut out = ids.clone();
+    if !frames.iter().any(|f| ids.contains(&f.id)) {
+        return out;
+    }
+    for it in items.iter().filter(|it| !it.is_frame()) {
+        let mid = it.pos + it.size * 0.5;
+        let on = frames.iter().rev().find(|f| inside(mid, (f.pos, f.size)) && it.size.cmple(f.size * 1.5).all());
+        if on.is_some_and(|f| ids.contains(&f.id)) {
+            out.insert(it.id);
+        }
+    }
+    out
+}
+
+impl App {
+    pub fn set_frame_tool(&mut self, on: bool) {
+        self.tool.frame = on;
+        if on {
+            self.commit_edit();
+            self.selection.clear();
+        }
+        self.window.request_redraw();
+    }
+
+    /// Where the frame tool would put a frame now.
+    pub fn frame_spot(&self) -> DVec2 {
+        spot(&rects(self.board.items()), self.camera.screen_to_world(self.cursor))
+    }
+
+    pub fn place_frame(&mut self) {
+        let pos = self.frame_spot();
+        self.board.checkpoint();
+        let id = self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size: SIZE, color: [1.0; 3], note: None, crop: None });
+        self.selection = HashSet::from([id]);
+        self.board.bring_to_front(&self.selection); // (above the other frames, below the rest)
+        self.tool.frame = self.mods.shift_key(); // Shift: more of them
+    }
+
+    /// How far duplicates of these go: frames to the right, where there's room.
+    pub fn duplicate_offset(&self, ids: &HashSet<ItemId>) -> DVec2 {
+        let mine: HashSet<ItemId> =
+            self.board.items().iter().filter(|it| it.is_frame() && ids.contains(&it.id)).map(|it| it.id).collect();
+        match self.board.bounds(Some(&mine)) {
+            Some((min, max)) => next_to(&rects(self.board.items()), (min, max - min), max - min) - min,
+            None => DVec2::splat(24.0 / self.camera.zoom),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: ItemId, media: u64, x: f64, y: f64, size: DVec2) -> Item {
+        Item { id, media, pos: DVec2::new(x, y), size, color: [1.0; 3], note: None, crop: None }
+    }
+
+    #[test]
+    fn frames_line_up() {
+        assert_eq!(spot(&[], DVec2::new(1000.0, 1000.0)), DVec2::new(40.0, 460.0));
+        let one = [(DVec2::ZERO, SIZE)];
+        // Beside it, under it, and on it.
+        assert_eq!(spot(&one, DVec2::new(2100.0, 300.0)), DVec2::new(1920.0 + GAP, 0.0));
+        assert_eq!(spot(&one, DVec2::new(900.0, 1500.0)), DVec2::new(0.0, 1080.0 + ROW_GAP));
+        assert_eq!(spot(&one, DVec2::new(500.0, 500.0)), DVec2::new(1920.0 + GAP, 0.0));
+        // Far away: right there.
+        assert_eq!(spot(&one, DVec2::new(9000.0, 9000.0)), DVec2::new(8040.0, 8460.0));
+        let two = [one[0], (DVec2::new(1920.0 + GAP, 0.0), SIZE)];
+        assert_eq!(spot(&two, DVec2::new(500.0, 500.0)), DVec2::new(2.0 * (1920.0 + GAP), 0.0));
+        for x in 0..40 {
+            for y in 0..40 {
+                let at = spot(&two, DVec2::new(x as f64 * 200.0 - 2500.0, y as f64 * 120.0 - 1800.0));
+                assert!(!two.iter().any(|f| overlap(*f, (at, SIZE))), "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn numbers_follow_the_reading_order() {
+        let items = [
+            item(1, SOLID_MEDIA, 2040.0, 15.0, SIZE), // (a bit lower: still the first row)
+            item(2, SOLID_MEDIA, 0.0, 1200.0, SIZE),
+            item(3, SOLID_MEDIA, 0.0, 0.0, SIZE),
+            item(4, 7, 0.0, 0.0, SIZE),
+            item(5, SOLID_MEDIA, 2040.0, 1190.0, SIZE),
+        ];
+        assert_eq!(in_order(&items).iter().map(|it| it.id).collect::<Vec<_>>(), [3, 1, 2, 5]);
+    }
+
+    #[test]
+    fn frames_carry_what_is_on_them() {
+        let small = DVec2::new(200.0, 100.0);
+        let items = [
+            item(1, SOLID_MEDIA, 0.0, 0.0, SIZE),
+            item(2, SOLID_MEDIA, 2040.0, 0.0, SIZE),
+            item(3, 7, 100.0, 100.0, small),
+            item(4, 7, 2100.0, 100.0, small),
+            item(5, 7, 1850.0, 100.0, small), // mostly beside it
+            item(6, 7, -2000.0, -1500.0, DVec2::new(6000.0, 4000.0)), // a huge picture around it
+        ];
+        assert_eq!(with_contents(&items, &HashSet::from([1])), HashSet::from([1, 3]));
+        assert_eq!(with_contents(&items, &HashSet::from([4])), HashSet::from([4]));
+        assert_eq!(with_contents(&items, &HashSet::from([1, 2])), HashSet::from([1, 2, 3, 4]));
+    }
+}

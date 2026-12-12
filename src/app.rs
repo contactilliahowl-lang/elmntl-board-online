@@ -254,6 +254,8 @@ pub struct App {
     pub top_right_width: f32,
     /// Right edge of the File panel, and the tabs container (last frame), for HUD layout.
     pub file_panel_right: f32,
+    /// The colour circles above a note (nothing: not there).
+    pub note_colors: egui::Rect,
     pub tabs_panel_width: f32,
     pub tabs_rect: egui::Rect,
     /// The tab that's being dragged.
@@ -449,6 +451,7 @@ impl App {
             quit_answered: HashSet::new(),
             tab_scroll: 0,
             top_right_width: 0.0,
+            note_colors: egui::Rect::NOTHING,
             file_panel_right: 120.0,
             tabs_panel_width: 0.0,
             tabs_rect: egui::Rect::NOTHING,
@@ -597,6 +600,14 @@ impl App {
     }
 
     pub fn on_window_event(&mut self, _event_loop: &ActiveEventLoop, event: WindowEvent) {
+        // (A test copy plays its steps: a real mouse passing over it mustn't get in between.)
+        let input = matches!(
+            event,
+            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::KeyboardInput { .. }
+        );
+        if input && std::env::var_os("ELMNTL_TEST_DO").is_some() {
+            return;
+        }
         if self.splash_takes(&event) {
             self.window.request_redraw();
             return;
@@ -1476,6 +1487,52 @@ impl App {
         self.selection.clear();
         self.selection.insert(id);
         self.window.request_redraw();
+    }
+
+    pub fn show_tools(&mut self, on: bool) {
+        if self.prefs.tools != on {
+            self.prefs.tools = on;
+            self.prefs.save();
+        }
+    }
+
+    /// The colour the circles show: of the note being typed, or the selected ones (if it's
+    /// only notes). None: no circles.
+    pub fn note_color(&self) -> Option<[u8; 4]> {
+        if let Some(ed) = &self.editing {
+            return Some(ed.color);
+        }
+        if self.selection.is_empty() || !matches!(self.tool.drag, crate::tools::Drag::None) {
+            return None;
+        }
+        let mut color = None;
+        for it in self.board.items().iter().filter(|it| self.selection.contains(&it.id)) {
+            color = Some(it.note.as_ref()?.color);
+        }
+        color
+    }
+
+    pub fn set_note_color(&mut self, color: [u8; 4]) {
+        if let Some(ed) = &mut self.editing {
+            ed.color = color; // (saved when the typing is done)
+            return;
+        }
+        let change: Vec<ItemId> = self
+            .board
+            .items()
+            .iter()
+            .filter(|it| self.selection.contains(&it.id) && it.note.as_ref().is_some_and(|n| n.color != color))
+            .map(|it| it.id)
+            .collect();
+        if change.is_empty() {
+            return;
+        }
+        self.board.checkpoint();
+        for id in change {
+            if let Some(note) = self.board.get_mut(id).and_then(|it| it.note.as_mut()) {
+                Arc::make_mut(note).color = color;
+            }
+        }
     }
 
     /// Finish typing: add/update the note (one undo step), or remove it if emptied.

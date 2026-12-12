@@ -31,6 +31,9 @@ const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color32 {
 pub const FILE_PANEL: Color32 = rgba(0, 0, 0, 0.5);
 /// Active button / hovered menu row.
 pub const BUTTON_FILL: Color32 = rgba(67, 73, 80, 0.25);
+/// The same on glass of its own: as light over the empty board, and dark enough to read over
+/// white (storyboard frames).
+pub const BUTTON_GLASS: Color32 = rgba(30, 32, 35, 0.72);
 /// Tabs container (top right). Rounded 25.
 pub const TABS_PANEL: Color32 = rgba(0x1e, 0x1f, 0x20, 0.65);
 /// Tab "default" variant (other boards): flat dark.

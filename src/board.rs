@@ -8,7 +8,7 @@ use rstar::{AABB, RTree};
 pub type ItemId = u64;
 pub type MediaId = u64;
 
-/// Media id 0 is reserved for solid-color items (used by the stress test).
+/// Media id 0 is reserved for solid-color items: storyboard frames (and the stress test).
 pub const SOLID_MEDIA: MediaId = 0;
 /// Notes carry their content in `Item::note` instead of a media file.
 pub const NOTE_MEDIA: MediaId = MediaId::MAX;
@@ -33,6 +33,11 @@ pub struct Item {
 impl Item {
     pub fn is_note(&self) -> bool {
         self.note.is_some()
+    }
+
+    /// A storyboard frame (see `frames`).
+    pub fn is_frame(&self) -> bool {
+        self.media == SOLID_MEDIA && self.note.is_none()
     }
 }
 
@@ -325,22 +330,21 @@ impl Board {
         hits.into_iter().map(|(_, id)| id).collect()
     }
 
+    /// On top of everything. Frames: on top of the other frames, they stay below the rest.
     pub fn bring_to_front(&mut self, ids: &HashSet<ItemId>) {
-        let first = self.items.iter().position(|it| ids.contains(&it.id)).unwrap_or(self.items.len());
-        if self.items[first..].iter().all(|it| ids.contains(&it.id)) {
-            return; // they are already
-        }
-        let (sel, mut rest): (Vec<Item>, Vec<Item>) = self.items.drain(..).partition(|it| ids.contains(&it.id));
-        rest.extend(sel);
-        self.items = rest;
-        self.mark_structure_changed();
+        self.reorder(|it| (!it.is_frame(), ids.contains(&it.id)));
     }
 
+    /// Below everything but the frames. Frames: below the other frames.
     pub fn send_to_back(&mut self, ids: &HashSet<ItemId>) {
-        let (mut sel, rest): (Vec<Item>, Vec<Item>) = self.items.drain(..).partition(|it| ids.contains(&it.id));
-        sel.extend(rest);
-        self.items = sel;
-        self.mark_structure_changed();
+        self.reorder(|it| (!it.is_frame(), !ids.contains(&it.id)));
+    }
+
+    fn reorder(&mut self, key: impl Fn(&Item) -> (bool, bool)) {
+        if !self.items.is_sorted_by_key(&key) {
+            self.items.sort_by_key(key); // (keeps the order among equals)
+            self.mark_structure_changed();
+        }
     }
 
     /// Bounding box of the given items, or of everything when `ids` is None.
