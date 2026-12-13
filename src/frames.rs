@@ -89,13 +89,18 @@ pub fn with_contents(items: &[Item], ids: &HashSet<ItemId>) -> HashSet<ItemId> {
         return out;
     }
     for it in items.iter().filter(|it| !it.is_frame()) {
-        let mid = it.pos + it.size * 0.5;
-        let on = frames.iter().rev().find(|f| inside(mid, (f.pos, f.size)) && it.size.cmple(f.size * 1.5).all());
-        if on.is_some_and(|f| ids.contains(&f.id)) {
+        if frame_of(&frames, it).is_some_and(|f| ids.contains(&f)) {
             out.insert(it.id);
         }
     }
     out
+}
+
+/// The frame `it` lies on (its middle is on the frame, and it isn't much bigger than it).
+/// `frames` in draw order.
+pub fn frame_of(frames: &[&Item], it: &Item) -> Option<ItemId> {
+    let mid = it.pos + it.size * 0.5;
+    frames.iter().rev().find(|f| inside(mid, (f.pos, f.size)) && it.size.cmple(f.size * 1.5).all()).map(|f| f.id)
 }
 
 impl App {

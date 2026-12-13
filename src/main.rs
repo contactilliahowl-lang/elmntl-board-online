@@ -16,6 +16,7 @@
 //! - `project`— the .elmb single-file board format
 //! - `online` — live boards: server, connections, protocol; `server_app` — the server program
 
+mod align;
 mod app;
 mod blur;
 mod board;

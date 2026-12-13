@@ -582,6 +582,11 @@ impl App {
                 "look" => {} // (time for a picture)
                 "tools" => self.show_tools(arg == "1"),
                 "dup" => self.duplicate_selection(),
+                "align" => {
+                    if let Some(k) = crate::align::Align::from_name(arg) {
+                        self.align(k);
+                    }
+                }
                 "pick" => {
                     self.on_cursor_moved(self.camera.viewport * uv);
                     self.mods = winit::keyboard::ModifiersState::ALT;

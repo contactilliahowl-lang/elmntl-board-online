@@ -509,11 +509,14 @@ fn draw_file_panel(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
     app.file_panel_right = app.file_button_rect.right();
 }
 
-/// Bottom left: Pause all / Play all (when the board has clips).
+/// Bottom left: Pause all / Play all (when the board has clips), then the align buttons
+/// (while 2 or more things are selected, `align.rs`).
 fn draw_activity(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
     let s = app.video_stats;
     app.top_right_width = 0.0; // nothing left of the tabs any more
-    if s.videos == 0 {
+    let can_align = app.editing.is_none() && app.align_units().len() >= 2;
+    let align_shown = ctx.animate_bool_with_time(egui::Id::unique("align-shown"), can_align, HOVER_SECS);
+    if s.videos == 0 && align_shown == 0.0 {
         return;
     }
     // Bottom left, centred on the bottom row with the zoom pill and the logo.
@@ -542,9 +545,86 @@ fn draw_activity(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
                 if glass_button(ui, &tex, label, w).on_hover_text(format!("Shift+P\n{detail}")).clicked() {
                     actions.pause_all = Some(any_playing);
                 }
+                if align_shown > 0.0 {
+                    ui.add_space(10.0);
+                }
+            }
+            if align_shown > 0.0 {
+                let picked = ui.scope(|ui| {
+                    ui.multiply_opacity(align_shown);
+                    align_row(ui, &tex)
+                });
+                if let Some(kind) = picked.inner.filter(|_| can_align) {
+                    app.align(kind);
+                }
             }
         });
     });
+}
+
+/// The align buttons in one glass row: left, centre, right | top, middle, bottom | space
+/// across, down | tidy up.
+fn align_row(ui: &mut egui::Ui, b: &Backdrop) -> Option<crate::align::Align> {
+    use crate::align::Align;
+    const CELL: f32 = 34.0;
+    const SEP: f32 = 9.0;
+    let ctx = ui.ctx().clone();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(CELL * 9.0 + SEP * 3.0 + 6.0, theme::BTN_H), egui::Sense::hover());
+    ui.painter().add(glass(&ctx, b, rect, 10.0, theme::BUTTON_GLASS));
+    let mut x = rect.left() + 3.0;
+    let mut picked = None;
+    for (i, kind) in Align::ALL.into_iter().enumerate() {
+        if matches!(i, 3 | 6 | 8) {
+            let sx = x + SEP * 0.5;
+            ui.painter().line_segment([Pos2::new(sx, rect.top() + 12.0), Pos2::new(sx, rect.bottom() - 12.0)], Stroke::new(1.0, theme::DARK_GREY));
+            x += SEP;
+        }
+        let cell = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(CELL, theme::BTN_H));
+        x += CELL;
+        let icon = move |p: &egui::Painter, c: Pos2, col: Color32| align_icon(p, c, col, kind);
+        if tool_button(ui, cell, &format!("align-{}", kind.name()), false, kind.tip(), &icon) {
+            picked = Some(kind);
+        }
+    }
+    picked
+}
+
+/// A line for the edge (or the centre) and two bars against it; space = two lines with a
+/// box between; tidy = a 2 x 2 grid. Top / middle / bottom / down are the same turned.
+fn align_icon(p: &egui::Painter, c: Pos2, col: Color32, kind: crate::align::Align) {
+    use crate::align::Align::*;
+    let s = Stroke::new(1.3, col);
+    let turned = matches!(kind, Top | Middle | Bottom | SpaceY);
+    let at = |x: f32, y: f32| if turned { c + Vec2::new(y, x) } else { c + Vec2::new(x, y) };
+    let line = |x: f32| p.line_segment([at(x, -8.0), at(x, 8.0)], s);
+    let bar = |x0: f32, x1: f32, y0: f32, y1: f32| p.rect_stroke(Rect::from_two_pos(at(x0, y0), at(x1, y1)), 1.0, s, StrokeKind::Middle);
+    match kind {
+        Left | Top => {
+            line(-7.0);
+            bar(-4.0, 7.0, -5.5, -1.5);
+            bar(-4.0, 2.0, 1.5, 5.5);
+        }
+        Center | Middle => {
+            line(0.0);
+            bar(-6.5, 6.5, -5.5, -1.5);
+            bar(-3.5, 3.5, 1.5, 5.5);
+        }
+        Right | Bottom => {
+            line(7.0);
+            bar(-7.0, 4.0, -5.5, -1.5);
+            bar(-2.0, 4.0, 1.5, 5.5);
+        }
+        SpaceX | SpaceY => {
+            line(-8.0);
+            line(8.0);
+            bar(-2.5, 2.5, -5.0, 5.0);
+        }
+        Tidy => {
+            for (x, y) in [(-4.0, -4.0), (4.0, -4.0), (-4.0, 4.0), (4.0, 4.0)] {
+                p.rect_filled(Rect::from_center_size(c + Vec2::new(x, y), Vec2::splat(5.0)), 1.0, col);
+            }
+        }
+    }
 }
 
 /// Longest tab label before it's shortened with "…".
