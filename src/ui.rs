@@ -823,9 +823,9 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         ("T".into(), "New note (or edit the selected note)"),
         ("R".into(), "Storyboard frame: click to place it (Shift+click: several)"),
         (format!("{cmd}+drag on a frame"), "Select what's on it"),
-        ("B".into(), "Pen: scroll = size, Shift = straight line, Alt+click = pick its colour"),
+        ("B".into(), "Pen: Shift = straight line, Alt+click = pick its colour"),
         ("E".into(), "Eraser: takes away whole lines"),
-        (format!("{cmd}+scroll (pen / eraser)"), "Zoom"),
+        (format!("{cmd}+scroll (pen / eraser)"), "Its size"),
         ("V / Esc".into(), "Back to the normal mouse"),
         ("Enter".into(), "Edit selected note (Esc or click away to finish)"),
         (format!("{cmd}+click a link in a note"), "Open it in the browser"),
@@ -1290,7 +1290,7 @@ fn draw_tools(app: &mut App, ctx: &egui::Context) {
             p.circle_filled(at(6.0, 6.0), 2.6, ink);
         };
         let on = app.tool.pen == Some(Pen::Draw);
-        if tool_button(ui, cell(3.0), "pen", on, "Pen (B). Scroll = size, Ctrl+scroll = zoom, Shift = straight line, Alt+click = pick a colour", &pen) {
+        if tool_button(ui, cell(3.0), "pen", on, "Pen (B). Ctrl+scroll = size, Shift = straight line, Alt+click = pick a colour", &pen) {
             app.set_pen(if on { None } else { Some(Pen::Draw) });
         }
         let eraser = |p: &egui::Painter, c: Pos2, col: Color32| {
@@ -1299,7 +1299,7 @@ fn draw_tools(app: &mut App, ctx: &egui::Context) {
             p.line_segment([at(-3.0, -2.0), at(3.0, 4.0)], Stroke::new(1.3, col));
         };
         let on = app.tool.pen == Some(Pen::Erase);
-        if tool_button(ui, cell(4.0), "eraser", on, "Eraser (E): takes away whole lines. Scroll = size", &eraser) {
+        if tool_button(ui, cell(4.0), "eraser", on, "Eraser (E): takes away whole lines. Ctrl+scroll = size", &eraser) {
             app.set_pen(if on { None } else { Some(Pen::Erase) });
         }
     });

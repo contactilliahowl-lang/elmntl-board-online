@@ -406,8 +406,8 @@ impl App {
         match delta {
             // Mouse wheel: zoom to cursor.
             // Mouse wheel: zoom to cursor, eased (the view glides to the new zoom).
-            // With the pen or eraser: its size (Ctrl: zoom).
-            MouseScrollDelta::LineDelta(_, y) if self.tool.pen.is_some() && !self.cmd() => self.pen_wheel(y),
+            // Ctrl + wheel with the pen or eraser: its size.
+            MouseScrollDelta::LineDelta(_, y) if self.tool.pen.is_some() && self.cmd() => self.pen_wheel(y),
             MouseScrollDelta::LineDelta(_, y) => {
                 let from = self.motion.zoom_target.map_or(self.camera.zoom, |(z, _)| z);
                 let to = (from * 1.2f64.powf(y as f64)).clamp(crate::camera::MIN_ZOOM, crate::camera::MAX_ZOOM);

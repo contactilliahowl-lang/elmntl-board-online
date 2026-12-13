@@ -426,8 +426,8 @@ serde_json. **ffmpeg is used as an external executable, not linked.**
   simplified (RDP, 0.25 px at the drawing zoom: nothing jumps) and pushed. Drawn by the GPU as
   round-ended pieces (`render::Seg`, `shaders/stroke.wgsl`, `BatchKey::Segs`, interleaved with
   the quads in draw order; points < 0.75 px apart on screen are skipped). 400 lines of 400
-  points on screen: 120 fps. Scroll = size (`Prefs::pen_size`, `eraser_size`), Ctrl+scroll
-  zooms, Shift = straight line, Alt+click picks the pen colour, colour row beside the strip
+  points on screen: 120 fps. Ctrl+scroll = size (`Prefs::pen_size`, `eraser_size`; Illia:
+  plain scroll keeps zooming), Shift = straight line, Alt+click picks the pen colour, colour row beside the strip
   (`ui::draw_pen_colors`, own colour = colour wheel popup), circle cursor (`draw_pen_cursor`).
   Clicks hit a line only near it (`Board::hit_test` tol 4 px); selected lines drag by their
   whole box. The eraser removes whole strokes (one undo step per drag). Mouse only (no pressure).
