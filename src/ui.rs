@@ -177,7 +177,7 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
         painter.text(r.center(), Align2::CENTER_CENTER, "Drop to add to board", theme::rubik(22.0), theme::WHITE);
     }
 
-    ctx.set_cursor_icon(if app.splash.is_some() { egui::CursorIcon::Default } else { cursor_icon(app) });
+    ctx.set_cursor_icon(if app.splash.is_some() { egui::CursorIcon::Default } else { cursor_icon(app, ctx.is_pointer_over_egui()) });
     crate::picker::draw(app, &ctx);
     draw_splash(app, &ctx);
     actions
@@ -844,7 +844,7 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
     });
 }
 
-fn cursor_icon(app: &App) -> CursorIcon {
+fn cursor_icon(app: &App, over_hud: bool) -> CursorIcon {
     match &app.tool.drag {
         Drag::Pan { .. } => CursorIcon::Grabbing,
         Drag::Scale { crop: Some(c), .. } => side_icon(c.side),
@@ -855,7 +855,10 @@ fn cursor_icon(app: &App) -> CursorIcon {
         }
         Drag::Move { started: true, .. } => CursorIcon::Move,
         _ if app.space_down => CursorIcon::Grab,
-        _ if app.tool.frame || app.tool.pen.is_some() => CursorIcon::Crosshair,
+        // The pen and eraser: only their circle (`draw_pen_cursor`).
+        _ if app.tool.pen.is_some() && !over_hud => CursorIcon::None,
+        _ if app.tool.pen.is_some() => CursorIcon::Default,
+        _ if app.tool.frame => CursorIcon::Crosshair,
         _ if app.link_at(app.cursor).is_some() => CursorIcon::PointingHand,
         _ => app.handle_at(app.cursor).or_else(|| app.crop_side_at(app.cursor)).map_or(CursorIcon::Default, side_icon),
     }
@@ -1383,7 +1386,7 @@ fn draw_pen_colors(app: &mut App, ctx: &egui::Context) {
     });
 }
 
-/// With the pen or eraser: a circle as big as it is, around the mouse (under the panels).
+/// With the pen or eraser: a circle as big as it is, instead of the mouse pointer (under the panels).
 fn draw_pen_cursor(app: &App, ctx: &egui::Context, ppp: f64) {
     let Some(pen) = app.tool.pen else { return };
     if !app.cursor_in_window || app.picking() || app.space_down || ctx.is_pointer_over_egui() || matches!(app.tool.drag, Drag::Pan { .. }) {
@@ -1393,10 +1396,7 @@ fn draw_pen_cursor(app: &App, ctx: &egui::Context, ppp: f64) {
         Pen::Draw => app.prefs.pen_size,
         Pen::Erase => app.prefs.eraser_size,
     };
-    let r = size * 0.5 / ppp as f32;
-    if r < 3.0 {
-        return; // (the crosshair is enough)
-    }
+    let r = (size * 0.5 / ppp as f32).max(2.5); // (a tiny pen still shows)
     let at = pt(app.cursor, ppp);
     let p = ctx.layer_painter(egui::LayerId::background());
     p.circle_stroke(at, r + 0.5, Stroke::new(1.0, Color32::from_black_alpha(140)));
