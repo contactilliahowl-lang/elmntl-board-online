@@ -2,6 +2,13 @@
 /dist
 /vendor/ffmpeg/ffmpeg*
 /handoff-tools
+# Notes for whoever works on it (local only: this repo is public)
+/CLAUDE.md
+/AGENTS.md
+/HANDOFF.md
+/START PROMPT.txt
+/docs
+/.claude
 *.zip
 /test
 *.elmb

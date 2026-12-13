@@ -1593,7 +1593,7 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
                         actions.playback.push(PlayAction::ScrubStart(mid));
                     }
                     // Clicking or dragging the timeline pauses at that frame, and it stays
-                    // paused when you let go (Illia picks a moment and wants it held).
+                    // paused when you let go (you pick a moment and want it held).
                     if resp.changed() {
                         actions.playback.push(PlayAction::Seek(mid, value, true));
                     }

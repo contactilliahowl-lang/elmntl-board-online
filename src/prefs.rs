@@ -83,7 +83,7 @@ macro_rules! png {
 /// The first one is everybody's until they pick another (and for ones this version doesn't know).
 pub static SKINS: [Skin; 6] = [
     Skin { id: "arrow", name: "Arrow", png: png!("arrow"), tip: [2.0, 2.0], tinted: true },
-    // (Illia's own.)
+    // (Made for this app.)
     Skin { id: "block", name: "Block", png: png!("block"), tip: [0.5, 0.5], tinted: true },
     Skin { id: "cat", name: "Cat", png: png!("cat"), tip: [4.1, 0.6], tinted: true },
     Skin { id: "paw", name: "Paw", png: png!("paw"), tip: [10.0, 0.3], tinted: false },

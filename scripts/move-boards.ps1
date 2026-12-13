@@ -1,6 +1,6 @@
 ﻿# Moves the server's boards to another folder (drive). The studio link stays the same.
 # The old folder isn't touched: delete its boards yourself when all is well.
-#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\move-boards.ps1 -To "D:\ELMNTL BOARD SERVER"
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\move-boards.ps1 -To "D:\Boards"
 param(
     [Parameter(Mandatory)][string]$To,
     [string]$AppDir = "$env:LOCALAPPDATA\ELMNTL Board Online"

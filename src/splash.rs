@@ -14,7 +14,7 @@ const OUT_SECS: f32 = 1.07;
 const TEXT_IN_SECS: f32 = 0.9;
 /// A slow frame (big pictures arriving) doesn't make the animation jump.
 const MAX_STEP: f32 = 1.0 / 30.0;
-/// How much of the blurred board shows through the dark, and that dark (Illia's design).
+/// How much of the blurred board shows through the dark, and that dark (from the design).
 const LIGHT: f32 = 0.13;
 const DARK: f32 = 10.0 / 255.0;
 /// Blur strength in halvings, on a window 1080 px high.

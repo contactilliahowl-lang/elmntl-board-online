@@ -492,7 +492,7 @@ mod tests {
         let (bytes, key) = data(CHUNK * 2 + 123);
         let elmb = s.dir.join("old.elmb");
         std::fs::write(&elmb, [&[1u8; 10][..], &bytes[..], &[2u8; 10][..]].concat()).unwrap();
-        let (host, _, _) = s.open("Illia", true, &board);
+        let (host, _, _) = s.open("Host", true, &board);
         let local = Some(LocalSrc { path: elmb.clone(), offset: 10, len: bytes.len() as u64 });
         host.send(&Msg::AddMedia { media: info(&key, "clip.mp4", 0), local });
         host.send(&ops(1, vec![item(5, Some(&key))]));
@@ -503,7 +503,7 @@ mod tests {
         let (max, items, media) = s.open("Max", false, &board);
         assert_eq!(items, vec![item(5, Some(&key))]);
         assert!(media[0].ready && media[0].size == bytes.len() as u64);
-        msg(&lobby, |m| matches!(m, Msg::Boards { boards } if boards[0].people == ["Illia", "Max"]));
+        msg(&lobby, |m| matches!(m, Msg::Boards { boards } if boards[0].people == ["Host", "Max"]));
         max.download(&key, &s.dir.join("max"), &media[0].name, &media[0].kind);
         let Event::Downloaded { path, .. } = event(&max, |e| matches!(e, Event::Downloaded { .. } | Event::DownloadFailed { .. })) else { panic!() };
         assert!(std::fs::read(&path).unwrap() == bytes && path.ends_with("clip.mp4"));
@@ -534,7 +534,7 @@ mod tests {
     fn looks_reach_everyone() {
         let s = Studio::new();
         let board = s.board("Finals");
-        let (host, _, _) = s.open("Illia", true, &board);
+        let (host, _, _) = s.open("Host", true, &board);
         let hello = Msg::Hello {
             version: proto::VERSION,
             code: CODE.into(),
@@ -589,7 +589,7 @@ mod tests {
         let s = Studio::new();
         let board = s.board("Finals");
         let (bytes, key) = data(CHUNK * 5 + 77);
-        let (host, _, _) = s.open("Illia", true, &board);
+        let (host, _, _) = s.open("Host", true, &board);
         std::fs::write(s.dir.join("a.mp4"), &bytes).unwrap();
         host.send(&Msg::AddMedia { media: info(&key, "a.mp4", 0), local: Some(LocalSrc { path: s.dir.join("a.mp4"), offset: 0, len: bytes.len() as u64 }) });
         msg(&host, |m| matches!(m, Msg::MediaReady { .. }));
@@ -735,7 +735,7 @@ mod tests {
         let board = s.board("Finals");
         let (a, key_a) = data(70_000);
         let (b, key_b) = data(1234);
-        let (host, _, _) = s.open("Illia", true, &board);
+        let (host, _, _) = s.open("Host", true, &board);
         let (anna, _, _) = s.open("Anna", false, &board);
         for (bytes, key, name) in [(&a, &key_a, "a.mp4"), (&b, &key_b, "b.mp4")] {
             anna.send(&Msg::AddMedia { media: info(key, name, bytes.len()), local: None });

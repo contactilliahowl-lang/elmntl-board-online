@@ -6,8 +6,7 @@
 #   3. Downloads ffmpeg (once) and bundles it
 #   4. Makes dist\ELMNTL-Board-Online-win64.zip - a portable copy you can send to mates
 #
-# It no longer installs anything: the Desktop/Start Menu shortcuts and .elmb files point
-# straight at target\release\elmntl-board.exe (see scripts\dev-run.ps1).
+#   5. Makes dist\ELMNTL-Board-Online-Setup.exe (installer) and the small zip for in-app updates
 #
 # Run via "Build and Install.bat" in the project folder.
 param([switch]$NoOpen)
@@ -160,6 +159,7 @@ New-Item -ItemType Directory -Force (Join-Path $stage "ffmpeg") | Out-Null
 Copy-Item $builtExe (Join-Path $stage "ELMNTL Board Online.exe")
 Copy-Item $ffmpeg (Join-Path $stage "ffmpeg\ffmpeg.exe")
 Copy-Item (Join-Path $root "assets\icon.ico") (Join-Path $stage "icon.ico")
+Copy-Item (Join-Path $root "licenses") (Join-Path $stage "licenses") -Recurse
 @"
 ELMNTL Board
 ============
@@ -182,7 +182,7 @@ $zipOut = Join-Path $root "dist\ELMNTL-Board-Online-win64.zip"
 if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
 Compress-Archive -Path $stage -DestinationPath $zipOut
 
-# Lightweight update zip (exe + icon + README only — ~8x smaller for in-app auto-updates).
+# Lightweight update zip (exe + icon + README only, about 8x smaller, for in-app updates).
 $updateStage = Join-Path $root "dist\_update_stage\ELMNTL Board Online"
 if (Test-Path (Split-Path $updateStage)) { Remove-Item (Split-Path $updateStage) -Recurse -Force }
 New-Item -ItemType Directory -Force $updateStage | Out-Null

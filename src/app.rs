@@ -3325,7 +3325,7 @@ impl App {
     }
 
     // -----------------------------------------------------------------------
-    // Stress tests (not on any key any more: Illia's F-keys are bound to other apps;
+    // Stress tests (not on any key any more: F-keys are often bound to other apps;
     // kept for performance checks from code)
     // -----------------------------------------------------------------------
 

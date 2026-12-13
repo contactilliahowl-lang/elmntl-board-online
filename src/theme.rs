@@ -1,4 +1,4 @@
-//! Look of the HUD, from Illia's Figma "Base workspace" design: colours, fonts, gradients,
+//! Look of the HUD, from the Figma "Base workspace" design: colours, fonts, gradients,
 //! and SVG icons (logo, tab close "x") rasterized into egui textures.
 
 use std::sync::Arc;
@@ -27,7 +27,7 @@ pub const TAB_BOTTOM: Color32 = Color32::from_rgb(0x25, 0x29, 0x2f);
 const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied_const(r, g, b, (a * 255.0 + 0.5) as u8)
 }
-/// File menu panel (Illia: black, not the design's blue-grey). Rounded 10.
+/// File menu panel (black, not the design's blue-grey). Rounded 10.
 pub const FILE_PANEL: Color32 = rgba(0, 0, 0, 0.5);
 /// Active button / hovered menu row.
 pub const BUTTON_FILL: Color32 = rgba(67, 73, 80, 0.25);
