@@ -269,10 +269,20 @@ fn curl() -> Command {
 }
 
 /// Strict release tag check (prevents path traversal or query injection into GitHub release URLs).
+/// Allows `v0.7.0`, `v0.7.0R`, or `v0.7.0-R` (optional short alphanumeric suffix).
 pub fn is_valid_tag(tag: &str) -> bool {
     let body = tag.strip_prefix('v').or_else(|| tag.strip_prefix('V')).unwrap_or(tag);
-    let parts: Vec<&str> = body.split('.').collect();
-    (2..=3).contains(&parts.len()) && parts.iter().all(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
+    let (core, suffix) = match body.split_once('-') {
+        Some((c, s)) => (c, s),
+        None => {
+            let cut = body.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(body.len());
+            (&body[..cut], &body[cut..])
+        }
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    let core_ok = (2..=3).contains(&parts.len()) && parts.iter().all(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()));
+    let suffix_ok = suffix.len() <= 12 && suffix.bytes().all(|b| b.is_ascii_alphanumeric());
+    core_ok && suffix_ok
 }
 
 /// True when we don't need ffmpeg bundled in the update zip (server copy, or ffmpeg is already there).
@@ -294,9 +304,15 @@ fn run(mut c: Command) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
-/// (major, minor, patch) of "v0.4.1" / "0.4.1".
+/// (major, minor, patch) of "v0.4.1" / "0.7.0R" / "0.7.0-R".
 pub fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
-    let mut it = s.trim().trim_start_matches(['v', 'V']).split('.').map(|p| p.parse::<u32>().ok());
+    let body = s.trim().trim_start_matches(['v', 'V']);
+    let core = body.split('-').next().unwrap_or(body);
+    let num = |p: &str| {
+        let digits: &str = p.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
+        (!digits.is_empty()).then(|| digits.parse::<u32>().ok()).flatten()
+    };
+    let mut it = core.split('.').map(num);
     Some((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)))
 }
 
@@ -590,8 +606,13 @@ mod tests {
         // Tampered zip must fail.
         std::fs::write(&zip, b"tampered release archive!").unwrap();
         assert!(verify_signature(&zip, &sig_hex, &pk_hex).is_err());
-        // Invalid tags must be rejected.
+        // Valid & invalid tags.
         assert!(is_valid_tag("v0.6.21"));
+        assert!(is_valid_tag("v0.7.0R"));
+        assert!(is_valid_tag("v0.7.0-R"));
+        assert_eq!(parse_version("v0.7.0R"), Some((0, 7, 0)));
+        assert_eq!(parse_version("0.7.0-R"), Some((0, 7, 0)));
+        assert_eq!(parse_version("0.7.1R"), Some((0, 7, 1)));
         assert!(!is_valid_tag("v0.6.21/../../evil"));
         assert!(!is_valid_tag("v0.6.21?foo=bar"));
         let _ = std::fs::remove_dir_all(&dir);

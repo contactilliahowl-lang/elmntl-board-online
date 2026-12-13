@@ -12,7 +12,9 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $root
 $repo = "contactilliahowl-lang/elmntl-board-online"
 
-if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Version must look like 0.4.1" }
+if ($Version -notmatch '^\d+\.\d+\.\d+(-?[A-Za-z0-9]+)?$') { throw "Version must look like 0.7.0 or 0.7.0R" }
+# Cargo.toml requires SemVer hyphen for suffixes (e.g. 0.7.0R -> 0.7.0-R).
+$cargoVersion = $Version -replace '^(\d+\.\d+\.\d+)([A-Za-z])', '$1-$2'
 # (git and gh print progress on stderr: don't let PowerShell 5 treat that as an error)
 $ErrorActionPreference = "Continue"
 $tags = gh release list --repo $repo --json tagName --jq ".[].tagName"
@@ -23,9 +25,9 @@ if ($tags -contains "v$Version") { throw "v$Version is already released - pick a
 $toml = Join-Path $root "Cargo.toml"
 $text = [IO.File]::ReadAllText($toml)
 $re = [regex]'(?m)^version = "[^"]*"'
-$text = $re.Replace($text, "version = `"$Version`"", 1)
+$text = $re.Replace($text, "version = `"$cargoVersion`"", 1)
 [IO.File]::WriteAllText($toml, $text)
-Write-Host "Version set to $Version"
+Write-Host "Version set to $Version (Cargo.toml: $cargoVersion)"
 
 $signKey = if ($env:ELMNTL_SIGNING_KEY) { $env:ELMNTL_SIGNING_KEY } else { Join-Path $env:USERPROFILE ".elmntl-release-key.hex" }
 if (-not (Test-Path $signKey)) { throw "Signing key missing at $signKey. Refusing to publish an unsigned release." }
