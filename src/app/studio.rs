@@ -547,6 +547,38 @@ impl App {
                 }
                 "to" => self.on_cursor_moved(self.camera.viewport * uv),
                 "frame" => self.set_frame_tool(arg == "1"),
+                // Pen: "draw", "erase" or "off"; its size (px) and colour (hex).
+                "pen" => self.set_pen(match arg {
+                    "draw" => Some(crate::draw::Pen::Draw),
+                    "erase" => Some(crate::draw::Pen::Erase),
+                    _ => None,
+                }),
+                "size" => self.prefs.pen_size = arg.parse().unwrap_or(4.0),
+                "ink" => {
+                    if let Ok(c) = u32::from_str_radix(arg, 16) {
+                        self.prefs.pen_color = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
+                    }
+                }
+                // Many long wavy lines over the view, to see how fast it stays.
+                "scribble" => {
+                    let (min, max) = self.camera.visible_world();
+                    let n: usize = arg.parse().unwrap_or(300);
+                    let zoom = self.camera.zoom;
+                    for k in 0..n {
+                        let f = k as f64 / n as f64;
+                        let pts: Vec<DVec2> = (0..400)
+                            .map(|i| {
+                                let t = i as f64 / 399.0;
+                                let x = min.x + (max.x - min.x) * (0.05 + 0.9 * t);
+                                let y = min.y + (max.y - min.y) * (f + 0.04 * (t * 40.0 + k as f64).sin());
+                                DVec2::new(x, y)
+                            })
+                            .collect();
+                        self.tool.drag = crate::tools::Drag::Draw { points: pts, width: 3.0 / zoom };
+                        self.finish_stroke();
+                    }
+                }
+                "shift" => self.mods = if arg == "1" { winit::keyboard::ModifiersState::SHIFT } else { Default::default() },
                 "look" => {} // (time for a picture)
                 "tools" => self.show_tools(arg == "1"),
                 "dup" => self.duplicate_selection(),
@@ -669,7 +701,7 @@ impl App {
             let text = format!("{} {}", self.profile.name, t.count);
             let pos = DVec2::new((t.count % 20) as f64 * 220.0, (t.count / 20) as f64 * 80.0);
             let note = Some(Arc::new(Note::new(text)));
-            self.board.push_item(Item { id: 0, media: NOTE_MEDIA, pos, size: DVec2::new(200.0, 40.0), color: [1.0; 3], note, crop: None });
+            self.board.push_item(Item { id: 0, media: NOTE_MEDIA, pos, size: DVec2::new(200.0, 40.0), color: [1.0; 3], note, crop: None, stroke: None });
         }
     }
 }

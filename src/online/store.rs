@@ -340,7 +340,7 @@ mod tests {
     }
 
     fn item(id: u64) -> ItemRec {
-        ItemRec { id, media: None, x: 1.0, y: 2.0, w: 3.0, h: 4.0, color: Some([1.0, 0.0, 0.0]), note: None, crop: None }
+        ItemRec { id, media: None, x: 1.0, y: 2.0, w: 3.0, h: 4.0, color: Some([1.0, 0.0, 0.0]), note: None, crop: None, stroke: None }
     }
 
     #[test]

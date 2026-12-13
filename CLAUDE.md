@@ -251,6 +251,7 @@ serde_json. **ffmpeg is used as an external executable, not linked.**
   egui; panels draw it with UV = their screen rect, then their translucent tint. Needs a
   non-sRGB surface with TEXTURE_BINDING (`Gpu::can_blur`); otherwise panels get a dark
   plain fill.
+- `draw.rs` — pen and eraser (see Storyboarding).
 - `crop.rs` — crop editor ("Crop" button on a selected clip): `CropEditor` = popup state
   (in/out range, playhead, own preview `DecodeSession` at 720p from the original, exact
   frames via `spawn_seek` when paused, 10 strip thumbnails from the 360p proxy on a
@@ -416,9 +417,25 @@ serde_json. **ffmpeg is used as an external executable, not linked.**
 - Unsigned app → SmartScreen "More info → Run anyway".
 
 ## Storyboarding (from 0.6.16)
-- Agreed order with Illia: 1) note colours + frames (done), 2) drawing (pen with colour and
-  scroll = size, Ctrl+scroll zooms then, Alt+click picks its colour, eraser, vector strokes),
+- Agreed order with Illia: 1) note colours + frames (done), 2) drawing (done, 0.6.18),
   3) duplicate / present / export PNG + PDF; later an animatic.
+- **Drawing** (`src/draw.rs`): Pen (B) and Eraser (E) in the tool strip (`ToolState::pen`).
+  Each press-to-release = one item: a solid item with `Item::stroke` (points relative to its box
+  as u16, width relative to box w + h, so scaling scales it) and `color` = ink (linear). The line
+  so far shows while the button is held (`Drag::Draw`, `App::live_stroke`); on release it's
+  simplified (RDP, 0.25 px at the drawing zoom: nothing jumps) and pushed. Drawn by the GPU as
+  round-ended pieces (`render::Seg`, `shaders/stroke.wgsl`, `BatchKey::Segs`, interleaved with
+  the quads in draw order; points < 0.75 px apart on screen are skipped). 400 lines of 400
+  points on screen: 120 fps. Scroll = size (`Prefs::pen_size`, `eraser_size`), Ctrl+scroll
+  zooms, Shift = straight line, Alt+click picks the pen colour, colour row beside the strip
+  (`ui::draw_pen_colors`, own colour = colour wheel popup), circle cursor (`draw_pen_cursor`).
+  Clicks hit a line only near it (`Board::hit_test` tol 4 px); selected lines drag by their
+  whole box. The eraser removes whole strokes (one undo step per drag). Mouse only (no pressure).
+  Live: `FEAT_DRAW`; no pen when the server lacks it (`Online::can_draw`); the server never
+  sends strokes to apps without it (`send_remote`, `without_strokes`: they'd show frames) and
+  keeps the line when such an app moves one. Older apps opening an `.elmb` with lines show
+  them as coloured rectangles. Test steps: `pen:draw|erase|off`, `size:`, `ink:<hex>`,
+  `shift:1`, `scribble:<n>`.
 - `src/frames.rs`: a frame = solid-colour item (`Item::is_frame`), white 1920 x 1080, so files,
   live boards and older versions know it. Frames always stay below the rest
   (`Board::bring_to_front` / `send_to_back`). What lies on one is found by place
@@ -444,7 +461,7 @@ can't) · T = new note or
 edit selected note · Enter or double-click = edit a note · Esc/click away = finish note ·
 P = play/pause selected clips · Shift+P = all · ←/→ = frame step · Shift+←/→ = ±1 s ·
 Home = start · Ctrl+S / Ctrl+Shift+S = save / save a copy · Ctrl+O / Ctrl+N · Ctrl+Z/Y ·
-Ctrl+A/D · Delete · ] [ = front/back · F = fit · 0 = 100% · F1 = help.
+Ctrl+A/D · Delete · ] [ = front/back · F = fit · 0 = 100% · B = pen · E = eraser · F1 = help.
 (F7/F8/F9 stress tests were unbound: Illia has F-keys bound to other apps; the
 `stress_*` functions remain in app.rs.)
 Selected clip's control bar: play/pause · frame step · timeline · speed (1 / 0.5 /

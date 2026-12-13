@@ -372,6 +372,22 @@ impl Room {
         }
     }
 
+    /// Changes to the others. Apps that don't know pen strokes don't get those.
+    fn send_remote(&self, from: u32, upserts: Vec<proto::ItemRec>, removes: Vec<u64>, order: Option<Vec<u64>>) {
+        let plain = upserts.iter().any(|u| u.stroke.is_some()).then(|| {
+            let upserts = without_strokes(&upserts);
+            proto::encode_msg(&Msg::Remote { from, upserts, removes: removes.clone(), order: order.clone() })
+        });
+        let all = proto::encode_msg(&Msg::Remote { from, upserts, removes, order });
+        for p in self.peers.values().filter(|p| p.info.id != from) {
+            let frame = match &plain {
+                Some(plain) if p.feats & proto::FEAT_DRAW == 0 => plain,
+                _ => &all,
+            };
+            let _ = p.out.ctrl.send(frame.clone());
+        }
+    }
+
     /// Before others get these items: tell those who don't know their files yet (an undo can
     /// bring back a file that nobody used when they opened the board).
     fn introduce(&mut self, from: u32, items: &[proto::ItemRec]) {
@@ -442,11 +458,17 @@ impl Room {
     }
 
     /// A change of items: the files of those it deletes go in a while (`clean_deleted`).
-    fn apply(&mut self, upserts: &mut [proto::ItemRec], removes: &[u64], order: Option<&[u64]>, knows_crop: bool) {
-        if !knows_crop {
+    fn apply(&mut self, upserts: &mut [proto::ItemRec], removes: &[u64], order: Option<&[u64]>, feats: u32) {
+        if feats & proto::FEAT_CROP == 0 {
             // An app that can't tell us about the crop of a photo: it's as it was.
             for u in upserts.iter_mut().filter(|u| u.media.is_some()) {
                 u.crop = self.store.items.iter().find(|it| it.id == u.id).and_then(|it| it.crop);
+            }
+        }
+        if feats & proto::FEAT_DRAW == 0 {
+            // Nor about pen strokes: a line stays a line.
+            for u in upserts.iter_mut().filter(|u| u.media.is_none() && u.note.is_none()) {
+                u.stroke = self.store.items.iter().find(|it| it.id == u.id).and_then(|it| it.stroke.clone());
             }
         }
         let mut files: Vec<String> = if removes.is_empty() {
@@ -831,7 +853,7 @@ impl Core {
             peer: id,
             board: name.clone(),
             peers: r.peers.values().map(|p| p.info.clone()).collect(),
-            items: r.store.items.clone(),
+            items: if feats & proto::FEAT_DRAW != 0 { r.store.items.clone() } else { without_strokes(&r.store.items) },
             media: r.store.media.iter().filter(|m| used.contains(&m.info.key)).map(|m| m.info.clone()).collect(),
             feats: proto::FEATS,
         });
@@ -902,15 +924,15 @@ impl Core {
         let Some(r) = self.room_of(from) else { return };
         match msg {
             Msg::Ops { seq, mut upserts, removes, order } => {
-                let knows_crop = r.peers.get(&from).is_some_and(|p| p.feats & proto::FEAT_CROP != 0);
-                r.apply(&mut upserts, &removes, order.as_deref(), knows_crop);
+                let feats = r.peers.get(&from).map_or(0, |p| p.feats);
+                r.apply(&mut upserts, &removes, order.as_deref(), feats);
                 r.touch();
                 r.introduce(from, &upserts);
                 if let Some(p) = r.peers.get_mut(&from) {
                     p.seq = p.seq.max(seq);
                     p.out.send(&Msg::Ack { seq });
                 }
-                r.send_others(from, &Msg::Remote { from, upserts, removes, order });
+                r.send_remote(from, upserts, removes, order);
             }
             Msg::AddMedia { media, local } => add_media(r, from, media, local, &copy),
             Msg::UploadDone { key } => {
@@ -1122,6 +1144,11 @@ fn send_file(bulk: &Sender<Vec<u8>>, key: &str, path: &Path, from: u64) {
         Err(e) => Msg::DownloadFailed { key: key.into(), reason: e.to_string() },
     };
     let _ = bulk.send(proto::encode_msg(&done));
+}
+
+/// For apps that don't know pen strokes (they'd show one as a frame).
+fn without_strokes(items: &[proto::ItemRec]) -> Vec<proto::ItemRec> {
+    items.iter().filter(|it| it.stroke.is_none()).cloned().collect()
 }
 
 #[cfg(test)]

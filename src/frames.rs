@@ -102,6 +102,7 @@ impl App {
     pub fn set_frame_tool(&mut self, on: bool) {
         self.tool.frame = on;
         if on {
+            self.set_pen(None);
             self.commit_edit();
             self.selection.clear();
         }
@@ -116,7 +117,7 @@ impl App {
     pub fn place_frame(&mut self) {
         let pos = self.frame_spot();
         self.board.checkpoint();
-        let id = self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size: SIZE, color: [1.0; 3], note: None, crop: None });
+        let id = self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size: SIZE, color: [1.0; 3], note: None, crop: None, stroke: None });
         self.selection = HashSet::from([id]);
         self.board.bring_to_front(&self.selection); // (above the other frames, below the rest)
         self.tool.frame = self.mods.shift_key(); // Shift: more of them
@@ -138,7 +139,7 @@ mod tests {
     use super::*;
 
     fn item(id: ItemId, media: u64, x: f64, y: f64, size: DVec2) -> Item {
-        Item { id, media, pos: DVec2::new(x, y), size, color: [1.0; 3], note: None, crop: None }
+        Item { id, media, pos: DVec2::new(x, y), size, color: [1.0; 3], note: None, crop: None, stroke: None }
     }
 
     #[test]

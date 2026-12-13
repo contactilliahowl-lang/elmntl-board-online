@@ -28,6 +28,8 @@ pub struct Item {
     /// A cropped photo: the part of the picture that shows, as left, top, right, bottom in
     /// 0..1 of it. `pos` and `size` are those of that part. None = all of it.
     pub crop: Option<[f64; 4]>,
+    /// A line drawn with the pen (see `draw`): a solid item, `color` is the ink.
+    pub stroke: Option<Arc<crate::draw::Stroke>>,
 }
 
 impl Item {
@@ -37,7 +39,7 @@ impl Item {
 
     /// A storyboard frame (see `frames`).
     pub fn is_frame(&self) -> bool {
-        self.media == SOLID_MEDIA && self.note.is_none()
+        self.media == SOLID_MEDIA && self.note.is_none() && self.stroke.is_none()
     }
 }
 
@@ -214,7 +216,7 @@ impl Board {
     }
 
     pub fn new_item(&mut self, media: MediaId, pos: DVec2, size: DVec2) -> ItemId {
-        self.push_item(Item { id: 0, media, pos, size, color: [1.0; 3], note: None, crop: None })
+        self.push_item(Item { id: 0, media, pos, size, color: [1.0; 3], note: None, crop: None, stroke: None })
     }
 
     /// Append an item on top (assigns a fresh id). O(1): the index is updated in place.
@@ -308,12 +310,17 @@ impl Board {
         self.revision += 1;
     }
 
-    /// Topmost item under a world point.
-    pub fn hit_test(&mut self, p: DVec2) -> Option<ItemId> {
+    /// Topmost item under a world point. A stroke only near its line (`tol` away at most).
+    pub fn hit_test(&mut self, p: DVec2, tol: f64) -> Option<ItemId> {
         self.refresh();
+        let on_line = |id: &ItemId| {
+            let it = self.index.get(id).and_then(|i| self.items.get(*i));
+            it.is_none_or(|it| it.stroke.as_ref().is_none_or(|s| crate::draw::edge_distance(it, s, p) <= tol))
+        };
         self.tree
             .locate_all_at_point(&[p.x, p.y])
             .map(|e| e.data)
+            .filter(on_line)
             .max_by_key(|id| self.index.get(id).copied().unwrap_or(0))
     }
 

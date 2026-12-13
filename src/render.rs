@@ -24,6 +24,26 @@ pub struct Instance {
     pub uv: [f32; 4],
 }
 
+/// One piece of a pen stroke (see `shaders/stroke.wgsl`).
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct Seg {
+    /// From x, y to x, y in screen pixels.
+    pub ends: [f32; 4],
+    /// Linear RGBA.
+    pub color: [f32; 4],
+    /// Half the line width in pixels (the rest is unused).
+    pub width: [f32; 4],
+}
+
+/// What to draw, in order.
+pub enum Batch<'a> {
+    /// Quads with this texture.
+    Quads(&'a wgpu::BindGroup, Range<u32>),
+    /// Pieces of pen strokes.
+    Segs(Range<u32>),
+}
+
 pub struct GpuTexture {
     pub texture: wgpu::Texture,
     pub bind_group: wgpu::BindGroup,
@@ -40,6 +60,9 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
     instance_buf: wgpu::Buffer,
     instance_cap: usize,
+    seg_pipeline: wgpu::RenderPipeline,
+    seg_buf: wgpu::Buffer,
+    seg_cap: usize,
     pub white: GpuTexture,
 }
 
@@ -175,17 +198,68 @@ impl Renderer {
         });
 
         let instance_cap = 1024;
-        let instance_buf = Self::make_instance_buffer(device, instance_cap);
+        let instance_buf = Self::make_buffer::<Instance>(device, instance_cap);
+
+        let seg_shader = device.create_shader_module(wgpu::include_wgsl!("shaders/stroke.wgsl"));
+        let seg_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("stroke"),
+            bind_group_layouts: &[Some(&globals_bgl)],
+            immediate_size: 0,
+        });
+        let seg_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("stroke"),
+            layout: Some(&seg_layout),
+            vertex: wgpu::VertexState {
+                module: &seg_shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Seg>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &instance_attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &seg_shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let seg_cap = 1024;
+        let seg_buf = Self::make_buffer::<Seg>(device, seg_cap);
 
         let white = build_texture(device, queue, &tex_bgl, &sampler, &[(1, 1, &[255, 255, 255, 255])]);
 
-        Self { grid_pipeline, quad_pipeline, globals_buf, globals_bg, tex_bgl, sampler, instance_buf, instance_cap, white }
+        Self {
+            grid_pipeline,
+            quad_pipeline,
+            globals_buf,
+            globals_bg,
+            tex_bgl,
+            sampler,
+            instance_buf,
+            instance_cap,
+            seg_pipeline,
+            seg_buf,
+            seg_cap,
+            white,
+        }
     }
 
-    fn make_instance_buffer(device: &wgpu::Device, cap: usize) -> wgpu::Buffer {
+    fn make_buffer<T>(device: &wgpu::Device, cap: usize) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("instances"),
-            size: (cap * std::mem::size_of::<Instance>()) as u64,
+            size: (cap * std::mem::size_of::<T>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
@@ -202,31 +276,51 @@ impl Renderer {
     }
 
     /// Upload per-frame data. Call before the render pass begins.
-    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, globals: &Globals, instances: &[Instance]) {
+    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, globals: &Globals, instances: &[Instance], segs: &[Seg]) {
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(globals));
         if instances.len() > self.instance_cap {
             self.instance_cap = instances.len().next_power_of_two();
-            self.instance_buf = Self::make_instance_buffer(device, self.instance_cap);
+            self.instance_buf = Self::make_buffer::<Instance>(device, self.instance_cap);
         }
         if !instances.is_empty() {
             queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(instances));
         }
+        if segs.len() > self.seg_cap {
+            self.seg_cap = segs.len().next_power_of_two();
+            self.seg_buf = Self::make_buffer::<Seg>(device, self.seg_cap);
+        }
+        if !segs.is_empty() {
+            queue.write_buffer(&self.seg_buf, 0, bytemuck::cast_slice(segs));
+        }
     }
 
-    /// Draw the grid, then the media quads in batches that share a texture.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, batches: &[(&wgpu::BindGroup, Range<u32>)]) {
+    /// Draw the grid, then the media quads (in batches that share a texture) and strokes.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, batches: &[Batch<'_>]) {
         pass.set_bind_group(0, &self.globals_bg, &[]);
         pass.set_pipeline(&self.grid_pipeline);
         pass.draw(0..3, 0..1);
 
-        if batches.is_empty() {
-            return;
-        }
-        pass.set_pipeline(&self.quad_pipeline);
-        pass.set_vertex_buffer(0, self.instance_buf.slice(..));
-        for (bind_group, range) in batches {
-            pass.set_bind_group(1, *bind_group, &[]);
-            pass.draw(0..6, range.clone());
+        let mut quads: Option<bool> = None; // which pipeline is set: quads or strokes
+        for b in batches {
+            match b {
+                Batch::Quads(bind_group, range) => {
+                    if quads != Some(true) {
+                        pass.set_pipeline(&self.quad_pipeline);
+                        pass.set_vertex_buffer(0, self.instance_buf.slice(..));
+                        quads = Some(true);
+                    }
+                    pass.set_bind_group(1, *bind_group, &[]);
+                    pass.draw(0..6, range.clone());
+                }
+                Batch::Segs(range) => {
+                    if quads != Some(false) {
+                        pass.set_pipeline(&self.seg_pipeline);
+                        pass.set_vertex_buffer(0, self.seg_buf.slice(..));
+                        quads = Some(false);
+                    }
+                    pass.draw(0..6, range.clone());
+                }
+            }
         }
     }
 }
@@ -279,6 +373,10 @@ fn write_level(queue: &wgpu::Queue, texture: &wgpu::Texture, level: u32, w: u32,
 }
 
 /// sRGB (0..1) -> linear, for colors written into an sRGB render target.
+pub fn linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+}
+
 pub fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }

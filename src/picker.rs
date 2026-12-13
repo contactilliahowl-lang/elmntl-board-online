@@ -1,5 +1,6 @@
-//! Eyedropper: hold Alt and click anywhere to copy the color there as hex (without #). While
-//! Alt is held, a small label next to the mouse shows the color under it.
+//! Eyedropper: hold Alt and click anywhere to copy the color there as hex (without #); with the
+//! pen it becomes the pen's colour. While Alt is held, a small label next to the mouse shows
+//! the color under it.
 //!
 //! The color is read back from the picture the graphics card just made, so it's what's on
 //! the screen. On the board that's before the HUD is drawn: selection frames, teammates'
@@ -134,6 +135,11 @@ impl App {
             return;
         }
         let hex = hex(color);
+        if self.tool.pen == Some(crate::draw::Pen::Draw) {
+            self.set_pen_color(color); // with the pen: its colour
+            self.set_status(format!("Pen colour {hex}"));
+            return;
+        }
         // (Test copies leave the clipboard alone: someone is working on this PC.)
         let ok = crate::ffmpeg::test_copy() || arboard::Clipboard::new().and_then(|mut cb| cb.set_text(hex.clone())).is_ok();
         if ok {

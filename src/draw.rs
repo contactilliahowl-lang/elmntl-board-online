@@ -1,0 +1,365 @@
+//! Drawing: the pen (B) and the eraser (E) in the tool strip.
+//!
+//! Every press-to-release of the pen is one item of its own (`Item::stroke`), so it's clicked,
+//! moved, scaled, copied, deleted and undone like a photo. While the button is held the line
+//! drawn so far shows as it goes (`Drag::Draw`); on release its points are simplified and
+//! stored as a line (vectors), so it stays sharp at every zoom. The graphics card draws it as
+//! round pieces (`render::Seg`). The eraser takes away whole strokes.
+//!
+//! A stroke is a solid item (`SOLID_MEDIA`) with `Item::color` = its colour (linear RGB) and
+//! its points in `Stroke`, relative to the item's box: files, live boards and undo keep it
+//! with no other changes.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use glam::DVec2;
+use serde::{Deserialize, Serialize};
+
+use crate::app::App;
+use crate::board::{Item, ItemId, SOLID_MEDIA};
+use crate::tools::Drag;
+
+/// The line of a stroke.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Stroke {
+    /// Line width as a part of the box's width + height (so scaling the item scales it).
+    pub w: f32,
+    /// Points: x, y, x, y ... with 0 = left / top and 65535 = right / bottom of the box.
+    pub p: Vec<u16>,
+}
+
+const Q: f64 = 65535.0;
+
+impl Stroke {
+    /// The points in 0..1 of the box.
+    pub fn points(&self) -> impl Iterator<Item = DVec2> + '_ {
+        self.p.chunks_exact(2).map(|c| DVec2::new(c[0] as f64 / Q, c[1] as f64 / Q))
+    }
+
+    pub fn width(&self, size: DVec2) -> f64 {
+        self.w as f64 * (size.x + size.y)
+    }
+
+    /// Something that can be drawn (from a file or another app).
+    pub fn good(self) -> Option<Stroke> {
+        let ok = !self.p.is_empty() && self.p.len() % 2 == 0 && self.w.is_finite() && self.w > 0.0 && self.w <= 1.0;
+        ok.then_some(self)
+    }
+
+    /// The points in world units, for an item at `pos` with `size`.
+    pub fn world(&self, pos: DVec2, size: DVec2) -> Vec<DVec2> {
+        self.points().map(|q| pos + q * size).collect()
+    }
+}
+
+/// A finished line from points in world units: its box (top left, size) and the stroke.
+/// Points nearer than `tolerance` to the simplified line are left out.
+pub fn make(pts: &[DVec2], width: f64, tolerance: f64) -> (DVec2, DVec2, Stroke) {
+    let kept = simplify(pts, tolerance);
+    let r = width * 0.5;
+    let (mut min, mut max) = (kept[0], kept[0]);
+    for p in &kept {
+        min = min.min(*p);
+        max = max.max(*p);
+    }
+    let (min, max) = (min - r, max + r);
+    let size = max - min;
+    let q = |v: f64| (v.clamp(0.0, 1.0) * Q).round() as u16;
+    let p = kept.iter().flat_map(|k| { let n = (*k - min) / size; [q(n.x), q(n.y)] }).collect();
+    (min, size, Stroke { w: (width / (size.x + size.y)) as f32, p })
+}
+
+/// Fewer points, none of the left-out ones further than `tolerance` from the line
+/// (Ramer-Douglas-Peucker). Never empty when `pts` isn't.
+pub fn simplify(pts: &[DVec2], tolerance: f64) -> Vec<DVec2> {
+    let mut pts: Vec<DVec2> = pts.to_vec();
+    pts.dedup();
+    if pts.len() <= 2 {
+        return pts;
+    }
+    let mut keep = vec![false; pts.len()];
+    let last = pts.len() - 1;
+    (keep[0], keep[last]) = (true, true);
+    let mut todo = vec![(0, last)];
+    while let Some((a, b)) = todo.pop() {
+        let (mut far, mut at) = (0.0, 0);
+        for i in a + 1..b {
+            let d = seg_dist(pts[i], pts[a], pts[b]);
+            if d > far {
+                (far, at) = (d, i);
+            }
+        }
+        if far > tolerance {
+            keep[at] = true;
+            todo.push((a, at));
+            todo.push((at, b));
+        }
+    }
+    pts.iter().zip(keep).filter(|(_, k)| *k).map(|(p, _)| *p).collect()
+}
+
+fn seg_dist(p: DVec2, a: DVec2, b: DVec2) -> f64 {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    let t = if len2 > 0.0 { ((p - a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    (p - (a + ab * t)).length()
+}
+
+/// How far `p` is from the edge of the line (0 or less = on it).
+pub fn edge_distance(it: &Item, s: &Stroke, p: DVec2) -> f64 {
+    let pts = s.world(it.pos, it.size);
+    let d = match pts.len() {
+        1 => (p - pts[0]).length(),
+        _ => pts.windows(2).map(|w| seg_dist(p, w[0], w[1])).fold(f64::MAX, f64::min),
+    };
+    d - s.width(it.size) * 0.5
+}
+
+/// The points to draw on screen: those closer than `min_px` to the last one drawn are skipped
+/// (far away a long line costs next to nothing), the last one always stays.
+pub fn screen_points(pts: impl Iterator<Item = DVec2>, to_screen: impl Fn(DVec2) -> DVec2, min_px: f64) -> Vec<DVec2> {
+    let mut out: Vec<DVec2> = Vec::new();
+    let mut skipped = None;
+    for p in pts.map(to_screen) {
+        match out.last() {
+            Some(l) if (p - *l).length_squared() < min_px * min_px => skipped = Some(p),
+            _ => {
+                out.push(p);
+                skipped = None;
+            }
+        }
+    }
+    out.extend(skipped);
+    out
+}
+
+/// Which tool the pointer is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pen {
+    Draw,
+    Erase,
+}
+
+/// The pen's colours, sRGB.
+pub const COLORS: [[u8; 3]; 9] = [
+    [0xff, 0xff, 0xff],
+    [0x00, 0x00, 0x00],
+    [0x82, 0x87, 0x8c],
+    [0xff, 0x4d, 0x4d],
+    [0xff, 0x9f, 0x1a],
+    [0xff, 0xe1, 0x4d],
+    [0x3d, 0xdc, 0x84],
+    [0x3d, 0x8b, 0xff],
+    [0xc2, 0xbc, 0xff],
+];
+
+/// Pen and eraser size on screen, in pixels.
+pub const MIN_SIZE: f32 = 1.0;
+pub const MAX_SIZE: f32 = 200.0;
+
+/// A new point only after the mouse moved this far on screen (px).
+const STEP_PX: f64 = 0.75;
+/// Simplified on release: no point moves further than this on screen (px), so nothing jumps.
+const SIMPLIFY_PX: f64 = 0.25;
+
+pub fn linear([r, g, b]: [u8; 3]) -> [f32; 3] {
+    [r, g, b].map(|c| crate::render::srgb_to_linear(c as f32 / 255.0))
+}
+
+impl App {
+    /// Pen, eraser, or neither (the normal mouse).
+    pub fn set_pen(&mut self, pen: Option<Pen>) {
+        if matches!(self.tool.drag, Drag::Draw { .. } | Drag::Erase { .. }) {
+            self.tool.drag = Drag::None;
+        }
+        self.tool.pen = pen;
+        if pen.is_some() {
+            self.tool.frame = false;
+            self.commit_edit();
+            self.selection.clear();
+            self.show_tools(true);
+        }
+        self.window.request_redraw();
+    }
+
+    /// The board server knows strokes (an older one would lose them).
+    fn can_draw(&self) -> bool {
+        self.online.as_ref().is_none_or(|on| on.can_draw())
+    }
+
+    /// Pen size or eraser size, by the mouse wheel.
+    pub fn pen_wheel(&mut self, steps: f32) {
+        let size = match self.tool.pen {
+            Some(Pen::Draw) => &mut self.prefs.pen_size,
+            Some(Pen::Erase) => &mut self.prefs.eraser_size,
+            None => return,
+        };
+        *size = (*size * 1.15f32.powf(steps)).clamp(MIN_SIZE, MAX_SIZE);
+        if (*size - size.round()).abs() < 0.08 {
+            *size = size.round();
+        }
+        self.prefs.save();
+        self.window.request_redraw();
+    }
+
+    /// The left button went down with the pen or eraser.
+    pub fn pen_press(&mut self, pen: Pen) {
+        let world = self.camera.screen_to_world(self.cursor);
+        match pen {
+            Pen::Draw => {
+                if !self.can_draw() {
+                    self.set_status("The board server needs the newest version for drawing");
+                    return;
+                }
+                let width = self.prefs.pen_size as f64 / self.camera.zoom;
+                self.tool.drag = Drag::Draw { points: vec![world], width };
+            }
+            Pen::Erase => {
+                self.tool.drag = Drag::Erase { last: world, erased: false };
+                self.erase_along(world, world);
+            }
+        }
+    }
+
+    /// The mouse moved while drawing or erasing.
+    pub fn pen_moved(&mut self, p: DVec2) {
+        let w = self.camera.screen_to_world(p);
+        let zoom = self.camera.zoom;
+        match &mut self.tool.drag {
+            Drag::Draw { points, .. } => {
+                let last = *points.last().expect("a point");
+                if (w - last).length() * zoom >= STEP_PX {
+                    points.push(w);
+                }
+            }
+            Drag::Erase { last, .. } => {
+                let from = std::mem::replace(last, w);
+                self.erase_along(from, w);
+            }
+            _ => {}
+        }
+    }
+
+    /// The line being drawn right now as it looks (Shift: straight from where it started).
+    pub fn live_stroke(&self) -> Option<(Vec<DVec2>, f64, [f32; 3])> {
+        let Drag::Draw { points, width } = &self.tool.drag else { return None };
+        let pts = if self.mods.shift_key() {
+            vec![points[0], self.camera.screen_to_world(self.cursor)]
+        } else {
+            points.clone()
+        };
+        Some((pts, *width, linear(self.prefs.pen_color)))
+    }
+
+    /// The button came up: the line becomes an item of its own.
+    pub fn finish_stroke(&mut self) {
+        let Some((pts, width, color)) = self.live_stroke() else { return };
+        self.tool.drag = Drag::None;
+        let (pos, size, stroke) = make(&pts, width, SIMPLIFY_PX / self.camera.zoom);
+        self.board.checkpoint();
+        self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color, note: None, crop: None, stroke: Some(Arc::new(stroke)) });
+    }
+
+    /// Take away the strokes the eraser passes over between two points.
+    fn erase_along(&mut self, from: DVec2, to: DVec2) {
+        let r = self.prefs.eraser_size as f64 * 0.5 / self.camera.zoom;
+        let hits = self.board.query_rect(from.min(to) - r, from.max(to) + r);
+        let steps = ((to - from).length() / (r * 0.5).max(1e-9)).ceil().clamp(1.0, 500.0) as usize;
+        let gone: HashSet<ItemId> = hits
+            .into_iter()
+            .filter(|id| {
+                let Some(it) = self.board.get(*id) else { return false };
+                let Some(s) = &it.stroke else { return false };
+                (0..=steps).any(|i| edge_distance(it, s, from.lerp(to, i as f64 / steps as f64)) <= r)
+            })
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        if let Drag::Erase { erased, .. } = &mut self.tool.drag
+            && !std::mem::replace(erased, true)
+        {
+            self.board.checkpoint(); // one undo step for the whole drag
+        }
+        self.board.remove(&gone);
+        self.selection.retain(|id| !gone.contains(id));
+    }
+
+    /// Alt+click with the pen: that colour.
+    pub fn set_pen_color(&mut self, c: [u8; 3]) {
+        self.prefs.pen_color = c;
+        self.prefs.save();
+        self.window.request_redraw();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(x: f64, y: f64) -> DVec2 {
+        DVec2::new(x, y)
+    }
+
+    #[test]
+    fn simplify_keeps_the_shape() {
+        // A straight line: only its ends stay.
+        let line: Vec<DVec2> = (0..100).map(|i| p(i as f64, 0.0)).collect();
+        assert_eq!(simplify(&line, 0.25), [p(0.0, 0.0), p(99.0, 0.0)]);
+        // A corner stays.
+        let mut corner = line.clone();
+        corner.extend((1..50).map(|i| p(99.0, i as f64)));
+        assert_eq!(simplify(&corner, 0.25), [p(0.0, 0.0), p(99.0, 0.0), p(99.0, 49.0)]);
+        // A circle: every left-out point is within the tolerance of the result.
+        let circle: Vec<DVec2> = (0..=400).map(|i| { let a = i as f64 / 400.0 * std::f64::consts::TAU; p(a.cos() * 100.0, a.sin() * 100.0) }).collect();
+        let s = simplify(&circle, 0.25);
+        assert!(s.len() < 100 && s.len() > 10, "{}", s.len());
+        for q in &circle {
+            let d = s.windows(2).map(|w| seg_dist(*q, w[0], w[1])).fold(f64::MAX, f64::min);
+            assert!(d <= 0.25 + 1e-9, "{d}");
+        }
+        // A dot, and the same point many times.
+        assert_eq!(simplify(&[p(5.0, 5.0)], 0.25), [p(5.0, 5.0)]);
+        assert_eq!(simplify(&[p(5.0, 5.0); 4], 0.25), [p(5.0, 5.0)]);
+    }
+
+    #[test]
+    fn a_stroke_lands_where_it_was_drawn() {
+        let pts = [p(100.0, 200.0), p(300.0, 260.0), p(320.0, 400.0)];
+        let (pos, size, s) = make(&pts, 10.0, 0.01);
+        assert_eq!(pos, p(95.0, 195.0));
+        assert_eq!(size, p(230.0, 210.0));
+        assert!((s.width(size) - 10.0).abs() < 1e-4);
+        for (a, b) in s.world(pos, size).iter().zip(pts) {
+            assert!((*a - b).length() < 0.01, "{a} {b}");
+        }
+        // Scaled twice as big: twice as wide.
+        assert!((s.width(size * 2.0) - 20.0).abs() < 1e-3);
+        // A dot has a box as big as the pen.
+        let (pos, size, s) = make(&[p(10.0, 10.0)], 4.0, 0.01);
+        assert_eq!((pos, size, s.p.len()), (p(8.0, 8.0), p(4.0, 4.0), 2));
+        assert!(Stroke { w: 0.0, p: vec![1, 2] }.good().is_none());
+        assert!(Stroke { w: 0.1, p: vec![1] }.good().is_none());
+        assert!(s.good().is_some());
+    }
+
+    #[test]
+    fn only_the_line_is_hit() {
+        // An L: the corner inside its box isn't the line.
+        let (pos, size, s) = make(&[p(0.0, 0.0), p(100.0, 0.0), p(100.0, 100.0)], 4.0, 0.01);
+        let it = Item { id: 1, media: SOLID_MEDIA, pos, size, color: [1.0; 3], note: None, crop: None, stroke: None };
+        assert!(edge_distance(&it, &s, p(50.0, 1.0)) <= 0.0);
+        assert!(edge_distance(&it, &s, p(101.0, 50.0)) <= 0.0);
+        assert!(edge_distance(&it, &s, p(30.0, 70.0)) > 20.0);
+    }
+
+    #[test]
+    fn far_away_points_are_skipped() {
+        let pts = (0..1000).map(|i| p(i as f64 * 0.01, 0.0));
+        let s = screen_points(pts, |q| q, 0.75);
+        assert_eq!(s.first(), Some(&p(0.0, 0.0)));
+        assert_eq!(s.last(), Some(&p(9.99, 0.0)));
+        assert!(s.len() <= 15, "{}", s.len());
+    }
+}

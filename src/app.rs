@@ -18,7 +18,7 @@ use crate::gpu::Gpu;
 use crate::media::{self, Animation, Decoded, Loader, MediaKind, MediaState, MediaStore, Origin, Source};
 use crate::notes::{self, Note, RasterJob, Rasterizer};
 use crate::project::{self, CameraRec, NoteRec, SaveItem, SaveJob, SaveMedia, SaveOutcome};
-use crate::render::{GpuTexture, Globals, Instance, Renderer, rgb_hex};
+use crate::render::{Batch, GpuTexture, Globals, Instance, Renderer, Seg, rgb_hex};
 use crate::tools::ToolState;
 use crate::ui;
 use crate::video::{self, DecodeSession, JobResult, Tier, VideoJobs, VideoSource};
@@ -54,6 +54,8 @@ enum BatchKey {
     White,
     Media(MediaId),
     Note(ItemId),
+    /// Pen strokes (the range is in the strokes' list).
+    Segs,
 }
 
 struct NoteTexture {
@@ -808,7 +810,7 @@ impl App {
         self.poll_unsaved_dialog();
         self.pump_notes();
         self.update_notes(&visible);
-        let (instances, batch_keys) = self.build_instances(&visible);
+        let (instances, segs, batch_keys) = self.build_instances(&visible);
         stages.mark("build");
 
         // UI pass.
@@ -847,7 +849,7 @@ impl App {
         let device = &self.gpu.device;
         let queue = &self.gpu.queue;
         let globals = self.globals();
-        self.renderer.prepare(device, queue, &globals, &instances);
+        self.renderer.prepare(device, queue, &globals, &instances, &segs);
 
         for (id, deltas) in textures.set.drain() {
             for delta in &deltas {
@@ -877,7 +879,7 @@ impl App {
                 multiview_mask: None,
             });
             let white = &self.renderer.white.bind_group;
-            let batches: Vec<(&wgpu::BindGroup, Range<u32>)> = batch_keys
+            let batches: Vec<Batch> = batch_keys
                 .iter()
                 .map(|(key, range)| {
                     let bg = match key {
@@ -886,8 +888,9 @@ impl App {
                             self.media.get(*id).and_then(|m| m.texture.as_ref()).map_or(white, |t| &t.bind_group)
                         }
                         BatchKey::Note(id) => self.note_tex.get(id).map_or(white, |t| &t.texture.bind_group),
+                        BatchKey::Segs => return Batch::Segs(range.clone()),
                     };
-                    (bg, range.clone())
+                    Batch::Quads(bg, range.clone())
                 })
                 .collect();
             self.renderer.draw(&mut pass, &batches);
@@ -1324,12 +1327,21 @@ impl App {
         }
     }
 
-    fn build_instances(&self, visible: &[Item]) -> (Vec<Instance>, Vec<(BatchKey, Range<u32>)>) {
+    fn build_instances(&self, visible: &[Item]) -> (Vec<Instance>, Vec<Seg>, Vec<(BatchKey, Range<u32>)>) {
         let lin = self.linear_output;
         let editing_item = self.editing.as_ref().and_then(|e| e.item);
         let mut instances = Vec::with_capacity(visible.len());
+        let mut segs: Vec<Seg> = Vec::new();
         let mut batches: Vec<(BatchKey, Range<u32>)> = Vec::new();
         for it in visible {
+            if let Some(s) = &it.stroke {
+                let mut color = self.ink(it.color);
+                if !self.fade_start.is_empty() || !self.fade_queue.is_empty() {
+                    color[3] *= self.fade_alpha(it.id);
+                }
+                self.add_stroke(&mut segs, &mut batches, s.world(it.pos, it.size).into_iter(), s.width(it.size), color);
+                continue;
+            }
             let (key, color) = if it.is_note() {
                 // The editor draws the note while it's being typed; skip until rendered once.
                 if editing_item == Some(it.id) || !self.note_tex.contains_key(&it.id) {
@@ -1380,7 +1392,39 @@ impl App {
                 _ => batches.push((key, i..end)),
             }
         }
-        (instances, batches)
+        // The line being drawn, on top of everything.
+        if let Some((pts, width, color)) = self.live_stroke() {
+            let color = self.ink(color);
+            self.add_stroke(&mut segs, &mut batches, pts.into_iter(), width, color);
+        }
+        (instances, segs, batches)
+    }
+
+    /// A stroke's colour for the canvas (`Item::color` is linear RGB).
+    fn ink(&self, c: [f32; 3]) -> [f32; 4] {
+        let c = if self.linear_output { c } else { c.map(crate::render::linear_to_srgb) };
+        [c[0], c[1], c[2], 1.0]
+    }
+
+    /// The pieces of a stroke (points and width in world units).
+    fn add_stroke(&self, segs: &mut Vec<Seg>, batches: &mut Vec<(BatchKey, Range<u32>)>, pts: impl Iterator<Item = DVec2>, width: f64, color: [f32; 4]) {
+        if color[3] <= 0.0 {
+            return;
+        }
+        let pts = crate::draw::screen_points(pts, |p| self.camera.world_to_screen(p), 0.75);
+        let r = (width * 0.5 * self.camera.zoom) as f32;
+        let i = segs.len() as u32;
+        let seg = |a: DVec2, b: DVec2| Seg { ends: [a.x as f32, a.y as f32, b.x as f32, b.y as f32], color, width: [r, 0.0, 0.0, 0.0] };
+        match pts.len() {
+            0 => return,
+            1 => segs.push(seg(pts[0], pts[0])),
+            _ => segs.extend(pts.windows(2).map(|w| seg(w[0], w[1]))),
+        }
+        let end = segs.len() as u32;
+        match batches.last_mut() {
+            Some((BatchKey::Segs, r)) => r.end = end,
+            _ => batches.push((BatchKey::Segs, i..end)),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1576,6 +1620,7 @@ impl App {
                     color: [1.0; 3],
                     note: Some(Arc::new(note)),
                     crop: None,
+                    stroke: None,
                 });
                 self.selection.clear();
                 self.selection.insert(id);
@@ -1603,6 +1648,7 @@ impl App {
             color: [1.0; 3],
             note: Some(Arc::new(note)),
             crop: None,
+            stroke: None,
         });
         self.selection.clear();
         self.selection.insert(id);
@@ -2493,6 +2539,7 @@ impl App {
                     color: [1.0; 3],
                     note: Some(Arc::new(note)),
                     crop: None,
+                    stroke: None,
                 });
                 continue;
             }
@@ -2511,6 +2558,7 @@ impl App {
                 color,
                 note: None,
                 crop: it.crop.and_then(crate::board::good_crop),
+                stroke: it.stroke.clone().filter(|_| it.media.is_none()).and_then(crate::draw::Stroke::good).map(Arc::new),
             });
         }
         self.camera.center = DVec2::new(file.camera.x, file.camera.y);
@@ -2560,6 +2608,7 @@ impl App {
                     color: solid.then_some(it.color),
                     note,
                     crop: it.crop,
+                    stroke: it.stroke.as_deref().cloned(),
                 }
             })
             .collect();
@@ -3297,7 +3346,7 @@ impl App {
             let size = DVec2::new(40.0 + rng.f64() * 80.0, 40.0 + rng.f64() * 80.0);
             let pos = origin + DVec2::new(cx * 140.0, cy * 140.0);
             let color = [rng.f32() * 0.5 + 0.05, rng.f32() * 0.5 + 0.05, rng.f32() * 0.5 + 0.05];
-            self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color, note: None, crop: None });
+            self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color, note: None, crop: None, stroke: None });
         }
         self.set_status(format!("Stress test: added {n} items"));
         self.fit_view();

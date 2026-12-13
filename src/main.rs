@@ -21,6 +21,7 @@ mod blur;
 mod board;
 mod camera;
 mod crop;
+mod draw;
 mod ffmpeg;
 mod frames;
 mod gpu;

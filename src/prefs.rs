@@ -29,11 +29,15 @@ pub struct Prefs {
     pub smooth: bool,
     /// The storyboard tools on the left are open.
     pub tools: bool,
+    /// The pen's colour (sRGB) and size, and the eraser's size (pixels on screen).
+    pub pen_color: [u8; 3],
+    pub pen_size: f32,
+    pub eraser_size: f32,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { splash: true, smooth: true, tools: false }
+        Prefs { splash: true, smooth: true, tools: false, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0 }
     }
 }
 
@@ -487,7 +491,7 @@ mod tests {
 
     #[test]
     fn settings_default_to_on() {
-        assert_eq!(serde_json::from_str::<Prefs>("{}").unwrap(), Prefs { splash: true, smooth: true, tools: false });
-        assert_eq!(serde_json::from_str::<Prefs>(r#"{"smooth":false,"later":1}"#).unwrap(), Prefs { splash: true, smooth: false, tools: false });
+        assert_eq!(serde_json::from_str::<Prefs>("{}").unwrap(), Prefs::default());
+        assert_eq!(serde_json::from_str::<Prefs>(r#"{"smooth":false,"later":1}"#).unwrap(), Prefs { smooth: false, ..Prefs::default() });
     }
 }

@@ -22,10 +22,13 @@ pub const VERSION: u32 = 3;
 /// 1: `FilesGone` (and `ListFiles`, `CleanFiles`: the files inspector of 0.6.5 to 0.6.8).
 /// 2: cropped photos (`ItemRec::crop`).
 /// 4: `Me` and `PeerChanged`: a new name, colour or cursor while connected.
-pub const FEATS: u32 = FEAT_FILES | FEAT_CROP | FEAT_LOOKS;
+/// 8: pen strokes (`ItemRec::stroke`). Apps without it never get them (they'd show a stroke as
+/// a frame), and the server keeps the line when such an app moves one.
+pub const FEATS: u32 = FEAT_FILES | FEAT_CROP | FEAT_LOOKS | FEAT_DRAW;
 pub const FEAT_FILES: u32 = 1;
 pub const FEAT_CROP: u32 = 2;
 pub const FEAT_LOOKS: u32 = 4;
+pub const FEAT_DRAW: u32 = 8;
 pub const DEFAULT_PORT: u16 = 47800;
 
 /// The port we use (ELMNTL_PORT: another one, for test copies on one PC).
@@ -62,6 +65,9 @@ pub struct ItemRec {
     /// The part of a photo that shows (see `board::Item::crop`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop: Option<[f64; 4]>,
+    /// A line drawn with the pen (see `draw`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<crate::draw::Stroke>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

@@ -9,6 +9,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 
 use crate::app::App;
 use crate::board::{Item, ItemId};
+use crate::draw::Pen;
 use crate::frames::with_contents;
 
 /// Handle size in logical pixels (multiplied by the display scale factor).
@@ -21,6 +22,10 @@ pub enum Drag {
     Move { last_world: DVec2, started: bool, press_screen: DVec2, ids: HashSet<ItemId> },
     Scale { anchor: DVec2, corner: DVec2, start: Vec<(ItemId, DVec2, DVec2)>, crop: Option<CropDrag> },
     Marquee { start: DVec2, current: DVec2, base: HashSet<ItemId> },
+    /// The pen is down: the line so far (world units) and its width.
+    Draw { points: Vec<DVec2>, width: f64 },
+    /// The eraser is down: where it was last, and whether it took something away yet.
+    Erase { last: DVec2, erased: bool },
 }
 
 /// A side or corner of a photo is being dragged: with Ctrl that crops it.
@@ -52,11 +57,13 @@ pub struct ToolState {
     edit_on_release: Option<ItemId>,
     /// The next click puts a storyboard frame there.
     pub frame: bool,
+    /// The pen or the eraser instead of the normal mouse (see `draw`).
+    pub pen: Option<Pen>,
 }
 
 impl ToolState {
     pub fn new() -> Self {
-        Self { drag: Drag::None, click_item: None, last_press: None, edit_on_release: None, frame: false }
+        Self { drag: Drag::None, click_item: None, last_press: None, edit_on_release: None, frame: false, pen: None }
     }
 }
 
@@ -162,6 +169,7 @@ impl App {
                 self.tool.drag = Drag::Pan { last: self.cursor };
             }
             (MouseButton::Left, ElementState::Pressed) => self.on_left_press(),
+            (MouseButton::Left, ElementState::Released) if matches!(self.tool.drag, Drag::Draw { .. }) => self.finish_stroke(),
             (_, ElementState::Released) => {
                 if matches!(self.tool.drag, Drag::Pan { .. }) {
                     self.motion.release_pan(); // keeps gliding a little if it was thrown
@@ -195,6 +203,12 @@ impl App {
         if self.tool.frame {
             self.tool.last_press = None;
             self.place_frame();
+            return;
+        }
+
+        if let Some(pen) = self.tool.pen {
+            self.tool.last_press = None;
+            self.pen_press(pen);
             return;
         }
 
@@ -247,10 +261,20 @@ impl App {
 
         let world = self.camera.screen_to_world(self.cursor);
         let shift = self.mods.shift_key();
-        let mut hit = self.board.hit_test(world);
+        let mut hit = self.board.hit_test(world, 4.0 * self.window.scale_factor() / self.camera.zoom);
         // Ctrl+drag on a frame: a box to select what's on it.
         if self.cmd() && hit.is_some_and(|id| self.board.get(id).is_some_and(|it| it.is_frame())) {
             hit = None;
+        }
+
+        // A thin line is hard to hit: when lines are selected, their whole box drags them.
+        if hit.is_none() && !shift && !self.cmd() && self.board.items().iter().any(|it| it.stroke.is_some() && self.selection.contains(&it.id))
+            && let Some((min, max)) = self.board.bounds(Some(&self.selection))
+            && world.cmpge(min).all() && world.cmple(max).all()
+        {
+            self.tool.last_press = None;
+            self.tool.drag = Drag::Move { last_world: world, started: false, press_screen: self.cursor, ids: HashSet::new() };
+            return;
         }
 
         // Double-click on a note = edit it (opened on release, see `edit_on_release`).
@@ -305,9 +329,13 @@ impl App {
         self.cursor_in_window = true;
         self.window.request_redraw();
         let cmd = self.cmd();
+        if matches!(self.tool.drag, Drag::Draw { .. } | Drag::Erase { .. }) {
+            self.pen_moved(p);
+            return;
+        }
 
         match &mut self.tool.drag {
-            Drag::None => {}
+            Drag::None | Drag::Draw { .. } | Drag::Erase { .. } => {}
             Drag::Pan { last } => {
                 let d = p - *last;
                 *last = p;
@@ -378,6 +406,8 @@ impl App {
         match delta {
             // Mouse wheel: zoom to cursor.
             // Mouse wheel: zoom to cursor, eased (the view glides to the new zoom).
+            // With the pen or eraser: its size (Ctrl: zoom).
+            MouseScrollDelta::LineDelta(_, y) if self.tool.pen.is_some() && !self.cmd() => self.pen_wheel(y),
             MouseScrollDelta::LineDelta(_, y) => {
                 let from = self.motion.zoom_target.map_or(self.camera.zoom, |(z, _)| z);
                 let to = (from * 1.2f64.powf(y as f64)).clamp(crate::camera::MIN_ZOOM, crate::camera::MAX_ZOOM);
@@ -493,8 +523,14 @@ impl App {
                 self.set_frame_tool(true);
                 self.show_tools(true);
             }
-            KeyCode::KeyV if !cmd => self.set_frame_tool(false),
+            KeyCode::KeyB if !cmd => self.set_pen(Some(Pen::Draw)),
+            KeyCode::KeyE if !cmd => self.set_pen(Some(Pen::Erase)),
+            KeyCode::KeyV if !cmd => {
+                self.set_frame_tool(false);
+                self.set_pen(None);
+            }
             KeyCode::Escape if self.tool.frame => self.set_frame_tool(false),
+            KeyCode::Escape if self.tool.pen.is_some() => self.set_pen(None),
             KeyCode::Escape if self.follow.is_some() => self.stop_following(),
             KeyCode::Escape => {
                 if self.selection.is_empty() && self.grab.busy() {

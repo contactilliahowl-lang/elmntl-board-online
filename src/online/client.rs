@@ -439,7 +439,7 @@ mod tests {
     }
 
     fn item(id: u64, key: Option<&str>) -> ItemRec {
-        ItemRec { id, media: key.map(str::to_string), x: 1.0, y: 2.0, w: 3.0, h: 4.0, color: None, note: None, crop: None }
+        ItemRec { id, media: key.map(str::to_string), x: 1.0, y: 2.0, w: 3.0, h: 4.0, color: None, note: None, crop: None, stroke: None }
     }
 
     fn ops(seq: u64, upserts: Vec<ItemRec>) -> Msg {
@@ -666,6 +666,32 @@ mod tests {
         msg(&anna, |m| matches!(m, Msg::Remote { upserts, .. } if upserts[0].x == 50.0 && upserts[0].crop == crop));
         anna.send(&ops(2, vec![item(1, Some(&key))])); // the new app takes the crop off
         msg(&old, |m| matches!(m, Msg::Remote { upserts, .. } if upserts[0].crop.is_none()));
+    }
+
+    /// Apps from before the pen never see strokes (they'd show them as frames), and a line they
+    /// move anyway stays a line.
+    #[test]
+    fn strokes_skip_older_apps() {
+        let s = Studio::new();
+        let board = s.board("Finals");
+        let (anna, _, _) = s.open("Anna", false, &board);
+        let stroke = Some(crate::draw::Stroke { w: 0.1, p: vec![0, 0, 65535, 65535] });
+        let line = ItemRec { stroke: stroke.clone(), ..item(1, None) };
+        anna.send(&ops(1, vec![line.clone()]));
+        msg(&anna, |m| matches!(m, Msg::Ack { seq: 1 }));
+        let hello = |name: &str, feats| Msg::Hello { version: proto::VERSION, code: CODE.into(), name: name.into(), local_token: None, open: Some(board.clone()), feats, look: Default::default() };
+        let target = || Target { addr: format!("127.0.0.1:{}", s.port), find: false };
+        let old = Conn::connect(target(), hello("Old", proto::FEAT_FILES | proto::FEAT_CROP), Arc::new(|| {}));
+        msg(&old, |m| matches!(m, Msg::Welcome { items, .. } if items.is_empty()));
+        let new = Conn::connect(target(), hello("Max", proto::FEATS), Arc::new(|| {}));
+        msg(&new, |m| matches!(m, Msg::Welcome { items, .. } if items.len() == 1 && items[0].stroke == stroke));
+        // A new line and a note: the old app gets only the note.
+        anna.send(&ops(2, vec![ItemRec { id: 2, ..line.clone() }, ItemRec { note: Some(proto::NoteRec { text: "hi".into(), size: 20.0, color: [255; 4] }), ..item(3, None) }]));
+        msg(&old, |m| matches!(m, Msg::Remote { upserts, .. } if upserts.len() == 1 && upserts[0].id == 3));
+        msg(&new, |m| matches!(m, Msg::Remote { upserts, .. } if upserts.len() == 2));
+        // The old app sends the line back without it (it can't know it): it stays.
+        old.send(&ops(1, vec![ItemRec { x: 50.0, color: Some([1.0; 3]), ..item(1, None) }]));
+        msg(&anna, |m| matches!(m, Msg::Remote { upserts, .. } if upserts[0].x == 50.0 && upserts[0].stroke == stroke));
     }
 
     /// Quick clean: files of deleted items go at once, with people on the board, and an undo by

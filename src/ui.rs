@@ -10,6 +10,7 @@ use crate::board::{Item, MediaId};
 use crate::notes;
 use crate::theme;
 use crate::ffmpeg;
+use crate::draw::Pen;
 use crate::tools::{Drag, HANDLE_SIZE};
 use crate::video::Tier;
 
@@ -138,6 +139,8 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     draw_file_panel(app, &ctx, &mut actions);
     draw_activity(app, &ctx, &mut actions);
     draw_tools(app, &ctx);
+    draw_pen_colors(app, &ctx);
+    draw_pen_cursor(app, &ctx, ppp);
     draw_online_bar(app, &ctx, &mut actions); // (tabs get the room it leaves)
     draw_tabs(app, &ctx, &mut actions);
     draw_notification(app, &ctx);
@@ -807,7 +810,7 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         (format!("{cmd}+drag a side or corner of a photo"), "Crop it (drag back out to undo the crop)"),
         (format!("{cmd}+V"), "Paste image, files, text (as a note), or a post link (downloads it)"),
         (format!("{cmd}+C"), "Copy the selected image in original quality (keeps transparency) / a note's text"),
-        ("Alt+click".into(), "Copy the color under the mouse as hex (without #)"),
+        ("Alt+click".into(), "Copy the color under the mouse as hex (without #); with the pen: its colour"),
         (format!("{cmd}+O"), "Open board or add media"),
         (format!("{cmd}+S"), "Save"),
         (format!("{cmd}+Shift+S"), "Save a copy (compact, for sending)"),
@@ -820,6 +823,9 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         ("T".into(), "New note (or edit the selected note)"),
         ("R".into(), "Storyboard frame: click to place it (Shift+click: several)"),
         (format!("{cmd}+drag on a frame"), "Select what's on it"),
+        ("B".into(), "Pen: scroll = size, Shift = straight line, Alt+click = pick its colour"),
+        ("E".into(), "Eraser: takes away whole lines"),
+        (format!("{cmd}+scroll (pen / eraser)"), "Zoom"),
         ("V / Esc".into(), "Back to the normal mouse"),
         ("Enter".into(), "Edit selected note (Esc or click away to finish)"),
         (format!("{cmd}+click a link in a note"), "Open it in the browser"),
@@ -849,7 +855,7 @@ fn cursor_icon(app: &App) -> CursorIcon {
         }
         Drag::Move { started: true, .. } => CursorIcon::Move,
         _ if app.space_down => CursorIcon::Grab,
-        _ if app.tool.frame => CursorIcon::Crosshair,
+        _ if app.tool.frame || app.tool.pen.is_some() => CursorIcon::Crosshair,
         _ if app.link_at(app.cursor).is_some() => CursorIcon::PointingHand,
         _ => app.handle_at(app.cursor).or_else(|| app.crop_side_at(app.cursor)).map_or(CursorIcon::Default, side_icon),
     }
@@ -1245,7 +1251,7 @@ fn draw_tools(app: &mut App, ctx: &egui::Context) {
     let open = ctx.animate_bool_with_time(egui::Id::unique("tools-open"), app.prefs.tools, 0.16);
     let at = Pos2::new(29.0, (ctx.content_rect().center().y - 1.5 * B).round().max(90.0));
     egui::Area::new(egui::Id::unique("tools")).fixed_pos(at).show(ctx, |ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(B, B + 2.0 * B * open), egui::Sense::click());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(B, B + 4.0 * B * open), egui::Sense::click());
         ui.painter().add(glass(ctx, &tex, rect, 10.0, theme::BUTTON_GLASS));
         let cell = |i: f32| Rect::from_min_size(rect.min + Vec2::new(0.0, i * B), Vec2::splat(B));
         let tip = if app.prefs.tools { "Hide the storyboard tools" } else { "Storyboard tools" };
@@ -1266,8 +1272,10 @@ fn draw_tools(app: &mut App, ctx: &egui::Context) {
             let at = |x: f32, y: f32| c + Vec2::new(x, y);
             p.add(egui::Shape::closed_line(vec![at(-4.5, -7.0), at(-4.5, 6.5), at(-0.9, 3.0), at(5.5, 3.0)], Stroke::new(1.4, col)));
         };
-        if tool_button(ui, cell(1.0), "select", !app.tool.frame, "Select and move (V)", &arrow) {
+        let normal = !app.tool.frame && app.tool.pen.is_none();
+        if tool_button(ui, cell(1.0), "select", normal, "Select and move (V)", &arrow) {
             app.set_frame_tool(false);
+            app.set_pen(None);
         }
         let sheet = |p: &egui::Painter, c: Pos2, col: Color32| {
             p.rect_stroke(Rect::from_center_size(c, Vec2::new(18.0, 11.0)), 1.0, Stroke::new(1.5, col), StrokeKind::Middle);
@@ -1275,7 +1283,125 @@ fn draw_tools(app: &mut App, ctx: &egui::Context) {
         if tool_button(ui, cell(2.0), "frame", app.tool.frame, "Frame, 1920 x 1080 (R). Shift+click places several", &sheet) {
             app.set_frame_tool(!app.tool.frame);
         }
+        let ink = rgb32(app.prefs.pen_color);
+        let pen = move |p: &egui::Painter, c: Pos2, col: Color32| {
+            let at = |x: f32, y: f32| c + Vec2::new(x, y);
+            p.add(egui::Shape::closed_line(vec![at(-6.5, 6.5), at(-6.0, 3.0), at(3.5, -6.5), at(6.5, -3.5), at(-3.0, 6.0)], Stroke::new(1.3, col)));
+            p.circle_filled(at(6.0, 6.0), 2.6, ink);
+        };
+        let on = app.tool.pen == Some(Pen::Draw);
+        if tool_button(ui, cell(3.0), "pen", on, "Pen (B). Scroll = size, Ctrl+scroll = zoom, Shift = straight line, Alt+click = pick a colour", &pen) {
+            app.set_pen(if on { None } else { Some(Pen::Draw) });
+        }
+        let eraser = |p: &egui::Painter, c: Pos2, col: Color32| {
+            let at = |x: f32, y: f32| c + Vec2::new(x, y);
+            p.add(egui::Shape::closed_line(vec![at(-7.0, 2.0), at(1.0, -6.0), at(7.0, 0.0), at(-1.0, 8.0)], Stroke::new(1.3, col)));
+            p.line_segment([at(-3.0, -2.0), at(3.0, 4.0)], Stroke::new(1.3, col));
+        };
+        let on = app.tool.pen == Some(Pen::Erase);
+        if tool_button(ui, cell(4.0), "eraser", on, "Eraser (E): takes away whole lines. Scroll = size", &eraser) {
+            app.set_pen(if on { None } else { Some(Pen::Erase) });
+        }
     });
+}
+
+fn rgb32([r, g, b]: [u8; 3]) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+/// Beside the tool strip while the pen is on: its colours, your own one, and its size.
+fn draw_pen_colors(app: &mut App, ctx: &egui::Context) {
+    const B: f32 = theme::BTN_H;
+    const STEP: f32 = 24.0;
+    if app.tool.pen != Some(Pen::Draw) || !app.prefs.tools {
+        return;
+    }
+    let strip = Pos2::new(29.0, (ctx.content_rect().center().y - 1.5 * B).round().max(90.0));
+    let n = crate::draw::COLORS.len() as f32 + 1.0;
+    let size = Vec2::new(n * STEP + 10.0 + 52.0, B);
+    let at = Pos2::new(strip.x + B + 8.0, strip.y + 3.0 * B);
+    let rect = Rect::from_min_size(at, size);
+    let tex = backdrop(app, true);
+    let now = app.prefs.pen_color;
+    egui::Area::new(egui::Id::unique("pen-colors")).fixed_pos(at).show(ctx, |ui| {
+        ui.allocate_exact_size(size, egui::Sense::click());
+        ui.painter().add(glass(ctx, &tex, rect, 10.0, theme::BUTTON_GLASS));
+        let center = |i: f32| Pos2::new(rect.left() + 5.0 + STEP * (i + 0.5), rect.center().y);
+        for (i, c) in crate::draw::COLORS.into_iter().enumerate() {
+            let at = center(i as f32);
+            let resp = ui.interact(Rect::from_center_size(at, Vec2::new(STEP, B)), egui::Id::unique(("pen-color", i)), egui::Sense::click());
+            let t = hover_t(ctx, &resp);
+            let p = ui.painter();
+            p.circle(at, 6.5 + t, rgb32(c), Stroke::new(1.0, Color32::from_white_alpha(40)));
+            if c == now {
+                p.circle_stroke(at, 9.5, Stroke::new(1.5, theme::LILAC));
+            }
+            if resp.on_hover_text(format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])).clicked() {
+                app.set_pen_color(c);
+            }
+        }
+        // Your own colour (Alt+click on anything picks one too): a colour wheel, opens a picker.
+        let at = center(n - 1.0);
+        let resp = ui.interact(Rect::from_center_size(at, Vec2::new(STEP, B)), egui::Id::unique("pen-own"), egui::Sense::click());
+        let t = hover_t(ctx, &resp);
+        let p = ui.painter();
+        let r = 6.5 + t;
+        for i in 0..12 {
+            let a = |k: f32| (i as f32 + k) / 12.0 * std::f32::consts::TAU;
+            let hue = egui::ecolor::Hsva::new(i as f32 / 12.0, 0.75, 1.0, 1.0);
+            let pts = vec![at, at + Vec2::angled(a(0.0)) * r, at + Vec2::angled(a(0.5)) * r, at + Vec2::angled(a(1.05)) * r];
+            p.add(egui::Shape::convex_polygon(pts, Color32::from(hue), Stroke::NONE));
+        }
+        if !crate::draw::COLORS.contains(&now) {
+            p.circle_filled(at, 3.5, rgb32(now));
+            p.circle_stroke(at, 9.5, Stroke::new(1.5, theme::LILAC));
+        }
+        let open_id = egui::Id::unique("pen-own-open");
+        let mut open = ctx.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+        let resp = resp.on_hover_text("Your own colour. Alt+click picks one from the screen");
+        if resp.clicked() {
+            open = !open;
+        }
+        if open {
+            let mut c = rgb32(now);
+            let area = egui::Area::new(egui::Id::unique("pen-own-picker")).fixed_pos(Pos2::new(at.x - 20.0, rect.bottom() + 8.0)).order(egui::Order::Foreground);
+            let shown = area.show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque))
+            });
+            if shown.inner.inner {
+                app.set_pen_color([c.r(), c.g(), c.b()]);
+            }
+            // A click anywhere else closes it.
+            let away = ctx.input(|i| i.pointer.any_pressed()) && !shown.response.contains_pointer() && !resp.contains_pointer();
+            if away {
+                open = false;
+            }
+        }
+        ctx.data_mut(|d| d.insert_temp(open_id, open));
+        let label = format!("{:.0} px", app.prefs.pen_size);
+        ui.painter().text(Pos2::new(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, label, theme::rubik(13.0), theme::GREY);
+    });
+}
+
+/// With the pen or eraser: a circle as big as it is, around the mouse (under the panels).
+fn draw_pen_cursor(app: &App, ctx: &egui::Context, ppp: f64) {
+    let Some(pen) = app.tool.pen else { return };
+    if !app.cursor_in_window || app.picking() || app.space_down || ctx.is_pointer_over_egui() || matches!(app.tool.drag, Drag::Pan { .. }) {
+        return;
+    }
+    let size = match pen {
+        Pen::Draw => app.prefs.pen_size,
+        Pen::Erase => app.prefs.eraser_size,
+    };
+    let r = size * 0.5 / ppp as f32;
+    if r < 3.0 {
+        return; // (the crosshair is enough)
+    }
+    let at = pt(app.cursor, ppp);
+    let p = ctx.layer_painter(egui::LayerId::background());
+    p.circle_stroke(at, r + 0.5, Stroke::new(1.0, Color32::from_black_alpha(140)));
+    let col = if pen == Pen::Draw { rgb32(app.prefs.pen_color) } else { theme::WHITE };
+    p.circle_stroke(at, r - 0.5, Stroke::new(1.0, col));
 }
 
 /// Circles above the selected note(s), or the one being typed: click = that colour.
