@@ -147,7 +147,7 @@ fn build(work: &Path, site: &Path) -> Result<(), String> {
 }
 
 fn fetch((url, hash): (&str, &str), to: &Path) -> Result<(), String> {
-    let mut c = Command::new("curl.exe");
+    let mut c = Command::new(crate::install::system_program("curl.exe"));
     c.args(["-sS", "-L", "--fail", "--retry", "2", "--connect-timeout", "20", "--speed-limit", "5000", "--speed-time", "30", "-o"])
         .arg(to)
         .arg(url);
@@ -160,7 +160,7 @@ fn fetch((url, hash): (&str, &str), to: &Path) -> Result<(), String> {
 }
 
 fn unpack(zip: &Path, to: &Path) -> Result<(), String> {
-    let mut c = Command::new("tar.exe");
+    let mut c = Command::new(crate::install::system_program("tar.exe"));
     c.arg("-xf").arg(zip).arg("-C").arg(to);
     run(c, "unpack")
 }

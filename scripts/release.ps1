@@ -27,13 +27,20 @@ $text = $re.Replace($text, "version = `"$Version`"", 1)
 [IO.File]::WriteAllText($toml, $text)
 Write-Host "Version set to $Version"
 
-# 2. Build the zip.
+$signKey = if ($env:ELMNTL_SIGNING_KEY) { $env:ELMNTL_SIGNING_KEY } else { Join-Path $env:USERPROFILE ".elmntl-release-key.hex" }
+if (-not (Test-Path $signKey)) { throw "Signing key missing at $signKey. Refusing to publish an unsigned release." }
+
+# 2. Build the zips + signatures.
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root "scripts\build-portable.ps1") -NoOpen
 if ($LASTEXITCODE -ne 0) { throw "Build failed" }
 $zip = Join-Path $root "dist\ELMNTL-Board-Online-win64.zip"
-if (-not (Test-Path $zip)) { throw "No zip was made" }
+$zipSig = "$zip.sig"
+$updateZip = Join-Path $root "dist\ELMNTL-Board-Online-update-win64.zip"
+$updateZipSig = "$updateZip.sig"
 $setup = Join-Path $root "dist\ELMNTL-Board-Online-Setup.exe"
-if (-not (Test-Path $setup)) { throw "No setup was made" }
+foreach ($f in @($zip, $zipSig, $updateZip, $updateZipSig, $setup)) {
+    if (-not (Test-Path $f)) { throw "Missing release artifact: $f" }
+}
 
 # 3. Commit + tag + push.
 git add -A
@@ -45,6 +52,6 @@ if ($LASTEXITCODE -ne 0) { throw "git push failed" }
 
 # 4. Release.
 if (-not $Notes) { $Notes = "ELMNTL Board Online $Version" }
-gh release create "v$Version" $setup $zip --repo $repo --title "ELMNTL Board Online $Version" --notes $Notes
+gh release create "v$Version" $setup $zip $zipSig $updateZip $updateZipSig --repo $repo --title "ELMNTL Board Online $Version" --notes $Notes
 if ($LASTEXITCODE -ne 0) { throw "Creating the release failed" }
 Write-Host "Released v$Version. Open apps will show the update popup within 10 minutes." -ForegroundColor Green

@@ -5,6 +5,7 @@
 
 pub mod client;
 pub mod config;
+pub mod crypto;
 pub mod net;
 pub mod proto;
 pub mod server;
@@ -29,20 +30,23 @@ pub struct OutboxRx {
     bulk: Receiver<Vec<u8>>,
 }
 
+/// Maximum queued control frames per peer before disconnecting a slow/stalled peer.
+const MAX_CTRL_QUEUE: usize = 2048;
+
 pub fn outbox() -> (Outbox, OutboxRx) {
-    let (ctrl, ctrl_rx) = crossbeam_channel::unbounded();
+    let (ctrl, ctrl_rx) = crossbeam_channel::bounded(MAX_CTRL_QUEUE);
     let (bulk, bulk_rx) = crossbeam_channel::bounded(8);
     (Outbox { ctrl, bulk }, OutboxRx { ctrl: ctrl_rx, bulk: bulk_rx })
 }
 
 impl Outbox {
     pub fn send(&self, m: &proto::Msg) {
-        let _ = self.ctrl.send(proto::encode_msg(m));
+        let _ = self.ctrl.try_send(proto::encode_msg(m));
     }
 }
 
-/// Writes queued frames to the stream until the outbox is dropped or the connection breaks.
-pub fn spawn_writer(stream: TcpStream, rx: OutboxRx) {
+/// Writes queued frames to the stream (AEAD-encrypted) until the outbox is dropped or the connection breaks.
+pub fn spawn_writer(stream: TcpStream, rx: OutboxRx, mut cipher: crypto::CipherWriter) {
     std::thread::spawn(move || {
         let shutdown = stream.try_clone().ok();
         let mut w = BufWriter::with_capacity(512 * 1024, stream);
@@ -66,7 +70,7 @@ pub fn spawn_writer(stream: TcpStream, rx: OutboxRx) {
                     }
                 },
             };
-            if w.write_all(&frame).is_err() {
+            if cipher.write_encoded(&mut w, frame).is_err() {
                 break;
             }
         }
@@ -91,24 +95,15 @@ pub fn close_gently(s: &TcpStream) {
 }
 
 pub fn random_u64() -> u64 {
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
-    h.write_u32(std::process::id());
-    h.finish()
+    u64::from_le_bytes(crypto::random_bytes::<8>())
 }
 
-/// The studio code: 10 letters and digits that can't be mixed up (no 0/O, 1/I).
+/// The studio code: 10 letters and digits that can't be mixed up (no 0/O, 1/I), generated with
+/// OS cryptographic randomness (50 bits of uniform entropy, further stretched by ELM4).
 pub fn random_code() -> String {
-    const ABC: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut n = random_u64();
-    (0..10)
-        .map(|_| {
-            let c = ABC[(n % ABC.len() as u64) as usize] as char;
-            n /= ABC.len() as u64;
-            c
-        })
-        .collect()
+    const ABC: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 32 chars = 5 bits each
+    let raw = crypto::random_bytes::<10>();
+    raw.iter().map(|b| ABC[(b & 31) as usize] as char).collect()
 }
 
 /// A file name that's safe on every OS (the original name comes from someone else's PC).
@@ -132,6 +127,22 @@ pub fn safe_name(name: &str) -> String {
     let device = matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (up.len() == 4 && (up.starts_with("COM") || up.starts_with("LPT")) && up.ends_with(|c: char| c.is_ascii_digit()));
     format!("{}{stem}{ext}", if device { "_" } else { "" })
+}
+
+/// Like `safe_name`, but guarantees the file has an allowlisted image/video extension so a
+/// remote peer can never plant `.exe`, `.bat`, `.lnk`, `.ps1`, etc. in shared/team folders.
+pub fn safe_media_name(name: &str, kind: &str) -> String {
+    let base = safe_name(name);
+    let is_video = kind == "video";
+    let p = std::path::Path::new(&base);
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let allowed = if is_video { crate::media::VIDEO_EXTENSIONS } else { crate::media::IMAGE_EXTENSIONS };
+    if allowed.contains(&ext.as_str()) {
+        return base;
+    }
+    let fallback = if is_video { "mp4" } else { "png" };
+    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "media".into());
+    format!("{stem}.{fallback}")
 }
 
 /// `dir/name`, or `dir/name (2).ext` ... if taken.
@@ -246,5 +257,11 @@ mod tests {
         let long = safe_name(&format!("{}.mov", "x".repeat(400)));
         assert!(long.len() == 104 && long.ends_with(".mov"));
         assert_eq!(random_code().len(), 10);
+        // Non-media extensions must never survive into shared/team folders.
+        assert_eq!(safe_media_name("payload.exe", "image"), "payload.png");
+        assert_eq!(safe_media_name("invoice.pdf.bat", "video"), "invoice.pdf.mp4");
+        assert_eq!(safe_media_name("..\\..\\evil.lnk", "image"), "_.._evil.png");
+        assert_eq!(safe_media_name("photo.jpg", "image"), "photo.jpg");
+        assert_eq!(safe_media_name("clip.mp4", "video"), "clip.mp4");
     }
 }

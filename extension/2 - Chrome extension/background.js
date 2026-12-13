@@ -207,6 +207,16 @@ async function startDownload(url, quality) {
 
 async function startMedia(page, title, media, quality, tabId) {
   if (!media || !media.length) return { ok: false, error: "Nothing to download" };
+  if (!/^https?:\/\//i.test(String(page || ""))) return { ok: false, error: "Invalid page URL" };
+  const safeMedia = media.filter(m => {
+    if (!m || typeof m !== "object") return false;
+    if (m.url && !/^https?:\/\//i.test(String(m.url))) return false;
+    if (m.referer && !/^https?:\/\//i.test(String(m.referer))) return false;
+    if (Array.isArray(m.candidates) && !m.candidates.every(u => /^https?:\/\//i.test(String(u)))) return false;
+    return true;
+  });
+  if (!safeMedia.length) return { ok: false, error: "Nothing valid to download" };
+  media = safeMedia;
   const s = await getSettings();
   const job = {
     id: uid(), url: page, title, quality: quality || s.quality, platform: platformOf(page),
@@ -265,6 +275,12 @@ browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 async function handleMessage(msg, sender) {
+  // Content scripts (tabs) may only submit picked page media or read quality preference;
+  // privileged native-host commands (openFolder, reveal, pickFolder, update, etc.) are popup-only.
+  const fromContentScript = Boolean(sender && sender.tab);
+  if (fromContentScript && msg.cmd !== "media" && msg.cmd !== "getQuality") {
+    return { ok: false, error: "Unauthorized sender" };
+  }
   switch (msg.cmd) {
     case "media":
       return startMedia(msg.page, msg.title, msg.media, msg.quality, sender.tab ? sender.tab.id : null);

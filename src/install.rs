@@ -20,9 +20,24 @@ pub fn install_dir() -> PathBuf {
     base.join("Programs").join(APP_NAME)
 }
 
-/// Run a program without a console window popping up.
+/// Resolve a Windows system binary from `%SystemRoot%\System32` so a malicious file sitting in
+/// the current/downloads directory can never hijack `curl.exe`, `tar.exe`, `powershell.exe`, etc.
+pub fn system_program(name: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(root) = std::env::var_os("SystemRoot").filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(root).join("System32").join(name);
+            if p.is_file() {
+                return p;
+            }
+        }
+    }
+    PathBuf::from(name)
+}
+
+/// Run a Windows system program without a console window popping up.
 fn hidden(program: &str) -> Command {
-    let mut c = Command::new(program);
+    let mut c = Command::new(system_program(program));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -175,12 +190,12 @@ pub fn run_uninstall(stop_server: impl FnOnce()) {
     c.args(["delete", REG_KEY, "/f"]);
     let _ = run(c);
     let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
-    // Only ever delete the real install folder.
+    // Only ever delete the real install folder (pass path via env var to avoid cmd metacharacters).
     if let Some(dir) = dir.filter(|d| d.to_string_lossy().eq_ignore_ascii_case(&install_dir().to_string_lossy())) {
         let mut c = hidden("cmd.exe");
         c.current_dir(std::env::temp_dir())
-            .arg("/c")
-            .arg(format!("ping 127.0.0.1 -n 3 >nul & rmdir /s /q \"{}\"", dir.display()));
+            .env("ELMNTL_UNINSTALL_DIR", &dir)
+            .args(["/c", "ping 127.0.0.1 -n 3 >nul & rmdir /s /q \"%ELMNTL_UNINSTALL_DIR%\""]);
         let _ = c.spawn();
     }
 }

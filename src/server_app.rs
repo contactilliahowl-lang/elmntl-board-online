@@ -867,7 +867,7 @@ fn modal(id: &str) -> egui::Modal {
 }
 
 fn reveal(dir: &Path) {
-    let program = if cfg!(windows) { "explorer.exe" } else { "open" };
+    let program = if cfg!(windows) { crate::install::system_program("explorer.exe") } else { PathBuf::from("open") };
     let _ = std::process::Command::new(program).arg(dir).spawn();
 }
 

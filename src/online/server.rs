@@ -39,6 +39,19 @@ const KEEP_UNUSED: Duration = Duration::from_secs(7 * 24 * 3600);
 const TIDY_EVERY: Duration = Duration::from_secs(600);
 /// Never fill the disk completely.
 const KEEP_FREE: u64 = 1 << 30;
+/// Maximum size of a single uploaded media file (10 GB).
+const MAX_MEDIA_SIZE: u64 = 10 * (1u64 << 30);
+/// Hard cap on concurrent connections (prevents OS thread / FD exhaustion).
+const MAX_CONNECTIONS: usize = 128;
+/// Hard cap on connections still in the unauthenticated handshake phase.
+const MAX_GREETINGS: usize = 64;
+/// Fixed worker pool sizes (prevents unbounded thread spawning via GetMedia / UploadDone spam).
+const DOWNLOAD_WORKERS: usize = 8;
+const CHECK_WORKERS: usize = 4;
+/// Per-board item cap & per-note text cap (prevents board.json / backup OOM abuse).
+const MAX_BOARD_ITEMS: usize = 50_000;
+const MAX_NOTE_BYTES: usize = 64 * 1024;
+const MAX_STROKE_COORDS: usize = 100_000;
 
 pub struct Options {
     /// The folder with one folder per board.
@@ -159,14 +172,45 @@ pub fn start(o: Options) -> io::Result<Server> {
             }
         })?;
     }
+    let (dl_tx, dl_rx) = crossbeam_channel::bounded::<DownloadJob>(128);
+    for i in 0..DOWNLOAD_WORKERS {
+        let rx = dl_rx.clone();
+        std::thread::Builder::new().name(format!("server-dl-{i}")).spawn(move || {
+            for j in rx {
+                send_file(&j.bulk, &j.key, &j.path, j.from);
+            }
+        })?;
+    }
+    let (check_tx, check_rx) = crossbeam_channel::bounded::<CheckJob>(64);
+    for i in 0..CHECK_WORKERS {
+        let (rx, tx) = (check_rx.clone(), tx.clone());
+        std::thread::Builder::new().name(format!("server-check-{i}")).spawn(move || {
+            for j in rx {
+                let check = || -> io::Result<()> {
+                    j.file.sync_all()?;
+                    drop(j.file);
+                    if !super::check_hash(&j.part, &j.key)? {
+                        let _ = std::fs::remove_file(&j.part);
+                        return Err(io::Error::other("the file changed while it was being sent"));
+                    }
+                    Ok(())
+                };
+                let result = check().map_err(|e| e.to_string());
+                if tx.send(Ev::Arrived { board: j.board, key: j.key, from: Some(j.from), result }).is_err() {
+                    return;
+                }
+            }
+        })?;
+    }
     let mut core = Core {
         root: o.root.clone(),
         rooms: store::load_all(&o.root).into_iter().map(|b| (b.id.clone(), Room::new(b))).collect(),
         lobby: BTreeMap::new(),
         place: HashMap::new(),
         next_peer: 1,
-        tx: tx.clone(),
         copy: copy_tx,
+        downloads: dl_tx,
+        checks: check_tx,
         status: status.clone(),
         changed: o.changed,
         boards_sent: Vec::new(),
@@ -187,13 +231,33 @@ pub fn start(o: Options) -> io::Result<Server> {
     }
     {
         let (stop, tx) = (stop.clone(), tx.clone());
-        let gate = Arc::new(Gate { code: code.clone(), token: o.token, wrong: Mutex::default(), greeting: AtomicUsize::new(0) });
+        let gate = Arc::new(Gate {
+            code: code.clone(),
+            token: o.token,
+            wrong: Mutex::default(),
+            greeting: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+        });
         threads.push(std::thread::Builder::new().name("server-accept".into()).spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // Enforce connection and handshake caps BEFORE spawning OS threads.
+                        if gate.active.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
+                            gate.active.fetch_sub(1, Ordering::Relaxed);
+                            drop(stream);
+                            continue;
+                        }
+                        if gate.greeting.fetch_add(1, Ordering::Relaxed) >= MAX_GREETINGS {
+                            gate.greeting.fetch_sub(1, Ordering::Relaxed);
+                            gate.active.fetch_sub(1, Ordering::Relaxed);
+                            drop(stream);
+                            continue;
+                        }
                         let (tx, gate) = (tx.clone(), gate.clone());
-                        std::thread::spawn(move || handle(stream, tx, &gate));
+                        if std::thread::Builder::new().name("server-peer".into()).spawn(move || handle(stream, tx, gate)).is_err() {
+                            // (If spawn itself failed, nothing else owns the increments.)
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(50)),
                     Err(e) => {
@@ -214,11 +278,34 @@ struct Gate {
     token: String,
     /// Wrong codes per address: how many in a row, and when the last one was.
     wrong: Mutex<HashMap<IpAddr, (u32, Instant)>>,
-    /// Connections that haven't shown a code yet.
+    /// Connections that haven't finished the handshake yet.
     greeting: AtomicUsize,
+    /// Total active connections.
+    active: AtomicUsize,
 }
 
 impl Gate {
+    fn is_locked(&self, ip: IpAddr) -> bool {
+        if ip.is_loopback() {
+            return false;
+        }
+        let wrong = self.wrong.lock().unwrap();
+        wrong.get(&ip).is_some_and(|(n, last)| *n >= WRONG_CODES && last.elapsed() < LOCKED_FOR)
+    }
+
+    fn record_guess(&self, ip: IpAddr, ok: bool) {
+        let mut wrong = self.wrong.lock().unwrap();
+        if ok {
+            wrong.remove(&ip);
+            return;
+        }
+        if wrong.len() > 10_000 {
+            wrong.retain(|_, (_, t)| t.elapsed() < LOCKED_FOR);
+        }
+        let e = wrong.entry(ip).or_insert((0, Instant::now()));
+        *e = (e.0 + 1, Instant::now());
+    }
+
     fn check(&self, version: u32, code: &str, ip: IpAddr) -> Result<(), (RefuseKind, String)> {
         if version < proto::VERSION {
             return Err((RefuseKind::AppOld, "This studio uses a newer version: update ELMNTL Board Online on this PC.".into()));
@@ -226,24 +313,24 @@ impl Gate {
         if version > proto::VERSION {
             return Err((RefuseKind::HostOld, "The host's ELMNTL Board Server is older than this app: it has to be updated there.".into()));
         }
-        let mut wrong = self.wrong.lock().unwrap();
-        if !ip.is_loopback()
-            && let Some((n, last)) = wrong.get(&ip)
-            && *n >= WRONG_CODES
-            && last.elapsed() < LOCKED_FOR
-        {
+        if self.is_locked(ip) {
             return Err((RefuseKind::Busy, "Too many wrong codes from this network: trying again in a moment.".into()));
         }
-        if code.eq_ignore_ascii_case(&self.code.lock().unwrap()) {
-            wrong.remove(&ip);
+        let cur = self.code.lock().unwrap().to_ascii_uppercase();
+        if super::crypto::ct_eq(code.to_ascii_uppercase().as_bytes(), cur.as_bytes()) {
+            self.record_guess(ip, true);
             return Ok(());
         }
-        if wrong.len() > 10_000 {
-            wrong.retain(|_, (_, t)| t.elapsed() < LOCKED_FOR);
-        }
-        let e = wrong.entry(ip).or_insert((0, Instant::now()));
-        *e = (e.0 + 1, Instant::now());
+        self.record_guess(ip, false);
         Err((RefuseKind::Code, "This studio link doesn't work any more: ask the host for the current one.".into()))
+    }
+}
+
+/// RAII counter decrement so active / greeting slots are always freed on any exit path.
+struct CountGuard<'a>(&'a AtomicUsize);
+impl Drop for CountGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -262,30 +349,53 @@ enum Ev {
     CodeReset,
 }
 
-/// One connection: check its Hello, join it, then pass everything it says to the core.
-fn handle(mut stream: TcpStream, tx: Sender<Ev>, gate: &Gate) {
+/// One connection: ELM4 encrypted handshake, check its Hello, join it, then pass everything to the core.
+fn handle(mut stream: TcpStream, tx: Sender<Ev>, gate: Arc<Gate>) {
+    let _active_guard = CountGuard(&gate.active);
+    let greeting_guard = CountGuard(&gate.greeting);
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let Ok(ip) = stream.peer_addr().map(|a| a.ip()) else { return };
-    if gate.greeting.fetch_add(1, Ordering::Relaxed) > 200 {
-        gate.greeting.fetch_sub(1, Ordering::Relaxed);
-        return;
-    }
-    let hello = proto::read_frame_max(&mut stream, proto::MAX_HELLO);
-    gate.greeting.fetch_sub(1, Ordering::Relaxed);
+
+    let cur_code = gate.code.lock().unwrap().clone();
+    let (mut cr, mut cw) = match super::crypto::server_handshake(
+        &mut stream,
+        &cur_code,
+        || gate.is_locked(ip),
+        |ok| gate.record_guess(ip, ok),
+    ) {
+        super::crypto::ServerAuth::Ok(cr, cw) => (cr, cw),
+        super::crypto::ServerAuth::LegacyClient => {
+            log::info!("server: {ip} refused (unencrypted legacy app)");
+            return;
+        }
+        super::crypto::ServerAuth::Refused(kind) => {
+            log::info!("server: {ip} refused during handshake ({kind:?})");
+            return;
+        }
+        super::crypto::ServerAuth::Io(e) => {
+            log::debug!("server: {ip} handshake failed: {e}");
+            return;
+        }
+    };
+
+    let hello = cr.read_frame_max(&mut stream, proto::MAX_HELLO);
+    drop(greeting_guard);
     let Ok(Frame::Msg(Msg::Hello { version, code, name, local_token, open, feats, look })) = hello else { return };
     if let Err((kind, reason)) = gate.check(version, &code, ip) {
         log::info!("server: {ip} refused ({kind:?}, app protocol {version})");
-        let _ = proto::write_msg(&mut stream, &Msg::Refused { reason, kind });
-        super::close_gently(&stream);
+        let _ = cw.write_msg(&mut stream, &Msg::Refused { reason, kind });
         return;
     }
-    let local = ip.is_loopback() && local_token.as_deref() == Some(&gate.token);
+    let local = ip.is_loopback()
+        && local_token.as_deref().is_some_and(|t| super::crypto::ct_eq(t.as_bytes(), gate.token.as_bytes()));
     let _ = stream.set_read_timeout(Some(SILENT));
+    let _ = stream.set_write_timeout(None);
     let (Ok(w), Ok(keep)) = (stream.try_clone(), stream.try_clone()) else { return };
     let (out, out_rx) = outbox();
-    spawn_writer(w, out_rx);
+    spawn_writer(w, out_rx, cw);
     let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
     let (name, look) = (clean_name(&name), look.checked());
     if tx.send(Ev::Join { name, look, local, feats, open, out, stream: keep, reply: reply_tx }).is_err() {
@@ -294,7 +404,7 @@ fn handle(mut stream: TcpStream, tx: Sender<Ev>, gate: &Gate) {
     let Ok(Some(peer)) = reply_rx.recv() else { return };
     let mut r = io::BufReader::with_capacity(512 * 1024, stream);
     let why = loop {
-        let ev = match proto::read_frame(&mut r) {
+        let ev = match cr.read_frame(&mut r) {
             Ok(Frame::Msg(m)) => Ev::Msg(peer, m),
             Ok(Frame::Chunk { key, offset, data }) => Ev::Chunk(peer, key, offset, data),
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break "closed".to_string(),
@@ -331,6 +441,10 @@ struct Upload {
     from: u32,
     file: File,
     got: u64,
+    /// Declared size from AddMedia (capped at MAX_MEDIA_SIZE); chunks beyond this are rejected.
+    max_len: u64,
+    /// Last `got` position at which free disk space was re-verified.
+    checked_at: u64,
 }
 
 struct Room {
@@ -368,7 +482,9 @@ impl Room {
     fn send_others(&self, except: u32, m: &Msg) {
         let frame = proto::encode_msg(m);
         for p in self.peers.values().filter(|p| p.info.id != except) {
-            let _ = p.out.ctrl.send(frame.clone());
+            if p.out.ctrl.try_send(frame.clone()).is_err() {
+                let _ = p.stream.shutdown(std::net::Shutdown::Both);
+            }
         }
     }
 
@@ -384,7 +500,9 @@ impl Room {
                 Some(plain) if p.feats & proto::FEAT_DRAW == 0 => plain,
                 _ => &all,
             };
-            let _ = p.out.ctrl.send(frame.clone());
+            if p.out.ctrl.try_send(frame.clone()).is_err() {
+                let _ = p.stream.shutdown(std::net::Shutdown::Both);
+            }
         }
     }
 
@@ -546,13 +664,14 @@ impl Room {
 
     /// Let `from` upload this file, continuing what's already here.
     fn begin_upload(&mut self, key: &str, from: u32) -> io::Result<()> {
+        let max_len = self.store.media(key).map_or(0, |m| m.info.size).min(MAX_MEDIA_SIZE);
         let part = self.store.part_path(key);
         if let Some(d) = part.parent() {
             std::fs::create_dir_all(d)?;
         }
         let mut file = File::options().create(true).append(true).open(&part)?;
         let got = file.seek(SeekFrom::End(0))?;
-        self.uploads.insert(key.to_string(), Upload { from, file, got });
+        self.uploads.insert(key.to_string(), Upload { from, file, got, max_len, checked_at: got });
         if let Some(p) = self.peers.get(&from) {
             p.out.send(&Msg::NeedMedia { key: key.to_string(), from: got });
         }
@@ -586,8 +705,9 @@ struct Core {
     /// Where each connection is (None = the lobby).
     place: HashMap<u32, Option<String>>,
     next_peer: u32,
-    tx: Sender<Ev>,
     copy: Sender<CopyJob>,
+    downloads: Sender<DownloadJob>,
+    checks: Sender<CheckJob>,
     status: Arc<Mutex<Status>>,
     changed: Arc<dyn Fn() + Send + Sync>,
     boards_sent: Vec<BoardInfo>,
@@ -716,9 +836,29 @@ impl Core {
             Ev::Left(id) => self.leave(id),
             Ev::Chunk(from, key, offset, data) => {
                 let Some(r) = self.room_of(from) else { return };
+                let dir = r.store.dir.clone();
                 let Some(u) = r.uploads.get_mut(&key).filter(|u| u.from == from && u.got == offset) else { return };
+                let next_got = u.got.saturating_add(data.len() as u64);
+                // Reject writes exceeding the declared media size or server cap.
+                if next_got > u.max_len || next_got > MAX_MEDIA_SIZE {
+                    log::warn!("server: upload of \"{key}\" exceeded declared size ({} > {})", next_got, u.max_len);
+                    r.uploads.remove(&key);
+                    let _ = std::fs::remove_file(r.store.part_path(&key));
+                    r.fail(&key, "The file is larger than declared", |p| p.info.id == from);
+                    return;
+                }
+                // Periodically re-check free disk space every 16 MB during streaming uploads.
+                if next_got.saturating_sub(u.checked_at) >= (16 << 20) {
+                    u.checked_at = next_got;
+                    if super::net::free_space(&dir).is_some_and(|f| f < KEEP_FREE) {
+                        log::warn!("server: disk low while receiving \"{key}\"");
+                        r.uploads.remove(&key);
+                        r.fail(&key, "The server's disk is full", |p| p.info.id == from);
+                        return;
+                    }
+                }
                 match u.file.write_all(&data) {
-                    Ok(()) => u.got += data.len() as u64,
+                    Ok(()) => u.got = next_got,
                     Err(e) => {
                         log::warn!("server: can't write an upload for \"{}\": {e}", r.store.name);
                         r.uploads.remove(&key);
@@ -920,10 +1060,30 @@ impl Core {
             self.create(from, &name, size);
             return;
         }
-        let (tx, copy) = (self.tx.clone(), self.copy.clone());
+        let (copy, downloads, checks) = (self.copy.clone(), self.downloads.clone(), self.checks.clone());
         let Some(r) = self.room_of(from) else { return };
         match msg {
             Msg::Ops { seq, mut upserts, removes, order } => {
+                // Guard against oversized notes, strokes, or board bloat.
+                for u in &mut upserts {
+                    if let Some(n) = &mut u.note
+                        && n.text.len() > MAX_NOTE_BYTES
+                    {
+                        let cut = n.text.floor_char_boundary(MAX_NOTE_BYTES);
+                        n.text.truncate(cut);
+                    }
+                    if let Some(s) = &mut u.stroke
+                        && s.p.len() > MAX_STROKE_COORDS
+                    {
+                        s.p.truncate(MAX_STROKE_COORDS & !1);
+                    }
+                }
+                let existing: HashSet<u64> = r.store.items.iter().map(|it| it.id).collect();
+                let new_items = upserts.iter().filter(|u| !existing.contains(&u.id)).count();
+                if r.store.items.len().saturating_sub(removes.len()).saturating_add(new_items) > MAX_BOARD_ITEMS {
+                    log::warn!("server: board \"{}\" hit item limit ({MAX_BOARD_ITEMS})", r.store.name);
+                    return;
+                }
                 let feats = r.peers.get(&from).map_or(0, |p| p.feats);
                 r.apply(&mut upserts, &removes, order.as_deref(), feats);
                 r.touch();
@@ -942,27 +1102,20 @@ impl Core {
                 let Some(u) = r.uploads.remove(&key) else { return };
                 r.working.insert(key.clone());
                 let (board, part) = (r.store.id.clone(), r.store.part_path(&key));
-                // Checking a big file takes a moment: not on this thread.
-                std::thread::spawn(move || {
-                    let check = || -> io::Result<()> {
-                        u.file.sync_all()?;
-                        drop(u.file);
-                        if !super::check_hash(&part, &key)? {
-                            let _ = std::fs::remove_file(&part);
-                            return Err(io::Error::other("the file changed while it was being sent"));
-                        }
-                        Ok(())
-                    };
-                    let result = check().map_err(|e| e.to_string());
-                    let _ = tx.send(Ev::Arrived { board, key, from: Some(from), result });
-                });
+                // Bounded worker pool checks finished uploads off the core thread.
+                if checks.try_send(CheckJob { board, key: key.clone(), from, file: u.file, part }).is_err() {
+                    r.working.remove(&key);
+                    r.fail(&key, "The server is busy checking other uploads, try again", |p| p.info.id == from);
+                }
             }
             Msg::GetMedia { key, from: at } => {
                 let Some(p) = r.peers.get(&from) else { return };
                 match r.store.media_path(&key) {
                     Some(path) => {
                         let bulk = p.out.bulk.clone();
-                        std::thread::spawn(move || send_file(&bulk, &key, &path, at));
+                        if downloads.try_send(DownloadJob { bulk, key: key.clone(), path, from: at }).is_err() {
+                            p.out.send(&Msg::DownloadFailed { key, reason: "server busy, try again".into() });
+                        }
                     }
                     None => p.out.send(&Msg::DownloadFailed { key, reason: "not on the server yet".into() }),
                 }
@@ -1021,6 +1174,12 @@ fn add_media(r: &mut Room, from: u32, mut media: MediaInfo, local: Option<LocalS
     if !super::valid_key(&media.key) {
         return;
     }
+    // Enforce allowlisted media types and extensions so executables can never be stored or synced.
+    if media.kind != "image" && media.kind != "video" {
+        return;
+    }
+    media.ext = crate::media::safe_media_ext(&media.ext, media.kind == "video");
+    media.name = super::safe_media_name(&media.name, &media.kind);
     let key = media.key.clone();
     if r.store.media(&key).is_some_and(|m| m.info.ready) {
         r.send_ready(&key, Some(from));
@@ -1029,6 +1188,10 @@ fn add_media(r: &mut Room, from: u32, mut media: MediaInfo, local: Option<LocalS
     let Some(peer) = r.peers.get(&from) else { return };
     let local = local.filter(|_| peer.local);
     let need = local.as_ref().map_or(media.size, |l| l.len);
+    if need > MAX_MEDIA_SIZE {
+        r.fail(&key, "The file is larger than the server allows", |p| p.info.id == from);
+        return;
+    }
     if r.store.media(&key).is_none() {
         media.ready = false;
         media.size = need;
@@ -1080,6 +1243,21 @@ struct CopyJob {
     board: String,
     key: String,
     src: LocalSrc,
+    part: PathBuf,
+}
+
+struct DownloadJob {
+    bulk: Sender<Vec<u8>>,
+    key: String,
+    path: PathBuf,
+    from: u64,
+}
+
+struct CheckJob {
+    board: String,
+    key: String,
+    from: u32,
+    file: File,
     part: PathBuf,
 }
 
@@ -1157,7 +1335,13 @@ mod tests {
 
     #[test]
     fn wrong_codes_are_slowed_down() {
-        let g = Gate { code: Arc::new(Mutex::new("K7Q2XM9P4T".into())), token: String::new(), wrong: Mutex::default(), greeting: AtomicUsize::new(0) };
+        let g = Gate {
+            code: Arc::new(Mutex::new("K7Q2XM9P4T".into())),
+            token: String::new(),
+            wrong: Mutex::default(),
+            greeting: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+        };
         let (bad, good): (IpAddr, IpAddr) = ("1.2.3.4".parse().unwrap(), "5.6.7.8".parse().unwrap());
         let kind = |v, code: &str, ip| g.check(v, code, ip).map_err(|e| e.0);
         let v = proto::VERSION;

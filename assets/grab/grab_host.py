@@ -24,9 +24,10 @@ import traceback
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 HERE = Path(__file__).resolve().parent
 LOG_FILE = HERE / "grab_host.log"
+COOKIE_DIR = HERE / ".cookies"
 
 IS_WIN = sys.platform.startswith("win")
 IS_MAC = sys.platform == "darwin"
@@ -143,21 +144,56 @@ def zen_profile():
     return str(best) if best else None
 
 
+def is_http_url(url):
+    if not isinstance(url, str):
+        return False
+    u = url.strip()
+    if not u or any(c.isspace() for c in u) or u.startswith("-"):
+        return False
+    p = urlparse(u)
+    return p.scheme in ("http", "https") and bool(p.netloc)
+
+
+def clean_stale_cookies():
+    try:
+        if COOKIE_DIR.is_dir():
+            for f in COOKIE_DIR.iterdir():
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 def write_cookie_file(cookies, job_id):
-    """Netscape cookies.txt from cookies the extension read from the browser (deleted after the job)."""
+    """Netscape cookies.txt in a private helper folder (deleted after the job and on startup)."""
     import tempfile
-    fd, path = tempfile.mkstemp(prefix=f"elmntl-grab-{job_id}-", suffix=".txt")
+    COOKIE_DIR.mkdir(parents=True, exist_ok=True)
+    if not IS_WIN:
+        try:
+            os.chmod(COOKIE_DIR, 0o700)
+        except OSError:
+            pass
+    safe_id = re.sub(r"[^\w-]", "", str(job_id))[:40] or "job"
+    fd, path = tempfile.mkstemp(prefix=f"c-{safe_id}-", suffix=".txt", dir=str(COOKIE_DIR))
+    if not IS_WIN:
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
     lines = ["# Netscape HTTP Cookie File"]
     for c in cookies:
         domain = str(c.get("domain") or "")
-        if not domain or "\t" in domain:
+        if not domain or "\t" in domain or "\n" in domain or "\r" in domain:
             continue
         host_only = c.get("hostOnly", not domain.startswith("."))
         dom = domain.lstrip(".") if host_only else ("." + domain.lstrip("."))
+        clean_field = lambda v: str(v or "").replace("\t", " ").replace("\r", "").replace("\n", "")
         lines.append("\t".join([
-            dom, "FALSE" if host_only else "TRUE", str(c.get("path") or "/"),
+            dom, "FALSE" if host_only else "TRUE", clean_field(c.get("path") or "/"),
             "TRUE" if c.get("secure") else "FALSE", str(int(c.get("expires") or 0)),
-            str(c.get("name") or "").replace("\t", " "), str(c.get("value") or "").replace("\t", " ")]))
+            clean_field(c.get("name")), clean_field(c.get("value"))]))
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
     return path
@@ -391,7 +427,9 @@ def move_out(path, folder, half):
 
 def ytdlp_max_height(url, cookie_args):
     """Probe the best available video height (used for 'half')."""
-    args = [*PY, "-m", "yt_dlp", "-J", "--no-playlist", "--no-warnings", *js_runtime_args(), *cookie_args, url]
+    if not is_http_url(url):
+        return None
+    args = [*PY, "-m", "yt_dlp", "-J", "--no-playlist", "--no-warnings", *js_runtime_args(), *cookie_args, "--", url]
     try:
         r = run_quiet(args, timeout=90)
         info = json.loads(r.stdout.decode("utf-8", "replace"))
@@ -465,8 +503,10 @@ def ytdlp_smart(job, dest, cookie_args, ffmpeg, url=None, **kw):
 
 def run_ytdlp(job, dest, cookie_args, ffmpeg, url=None, referer=None, outname=None, label="", items=None):
     job_id, half = job["id"], job["quality"] == "half"
-    url = url or job["url"]
-    extra = ["--referer", referer] if referer else []
+    url = (url or job["url"]).strip()
+    if not is_http_url(url):
+        raise JobError("Invalid URL")
+    extra = ["--referer", referer.strip()] if (referer and is_http_url(referer)) else []
     send({"type": "status", "id": job_id, "text": f"{label}Reading video info…"})
 
     fmt = "bv*+ba/b"
@@ -498,7 +538,7 @@ def run_ytdlp(job, dest, cookie_args, ffmpeg, url=None, referer=None, outname=No
         args += ["--ffmpeg-location", ffmpeg]
     if items:  # only these of a post with several
         args += ["--playlist-items", ",".join(str(i) for i in items)]
-    args.append(url)
+    args += ["--", url]
 
     files = []
 
@@ -548,11 +588,13 @@ def run_ytdlp(job, dest, cookie_args, ffmpeg, url=None, referer=None, outname=No
 
 
 def run_gallerydl(job, dest, cookie_args):
-    job_id, url = job["id"], job["url"]
+    job_id, url = job["id"], job["url"].strip()
+    if not is_http_url(url):
+        raise JobError("Invalid URL")
     send({"type": "status", "id": job_id, "text": "Fetching original files…"})
     args = [*PY, "-m", "gallery_dl",
             "-D", dest,
-            *cookie_args, url]
+            *cookie_args, "--", url]
     files = []
     errors = []
     count = [0]
@@ -593,7 +635,10 @@ def run_instagram_public(job, dest, cookie_args, ffmpeg):
     """An Instagram post without a login: yt-dlp knows all its items but only downloads videos,
     so the photos are taken from its list. None = it can't see the post."""
     job_id, half = job["id"], job["quality"] == "half"
-    args = [*PY, "-m", "yt_dlp", "-J", "--ignore-no-formats-error", "--no-warnings", *cookie_args, job["url"].strip()]
+    url = job["url"].strip()
+    if not is_http_url(url):
+        return None
+    args = [*PY, "-m", "yt_dlp", "-J", "--ignore-no-formats-error", "--no-warnings", *cookie_args, "--", url]
     try:
         info = json.loads(run_quiet(args, timeout=90).stdout.decode("utf-8", "replace"))
         entries = [e for e in (info.get("entries") or [info])]
@@ -702,7 +747,7 @@ def run_x_public(job, dest, ffmpeg):
 
 def media_height(ffmpeg, path):
     try:
-        r = run_quiet([ffmpeg, "-hide_banner", "-i", path], timeout=60)
+        r = run_quiet([ffmpeg, "-hide_banner", "-protocol_whitelist", "file", "-i", path], timeout=60)
         m = re.search(r"Video:.*?,\s*(\d{2,5})x(\d{2,5})", r.stderr.decode("utf-8", "replace"))
         return int(m.group(2)) if m else None
     except Exception:
@@ -711,7 +756,7 @@ def media_height(ffmpeg, path):
 
 def media_codecs(ffmpeg, path):
     try:
-        r = run_quiet([ffmpeg, "-hide_banner", "-i", path], timeout=60)
+        r = run_quiet([ffmpeg, "-hide_banner", "-protocol_whitelist", "file", "-i", path], timeout=60)
         txt = r.stderr.decode("utf-8", "replace")
     except Exception:
         return None, None
@@ -752,7 +797,7 @@ def ensure_mp4(path, ffmpeg, job_id):
     copy_video = vcodec == "h264"
     send({"type": "status", "id": job_id,
           "text": "Converting audio to AAC…" if copy_video else "Converting to MP4 (H.264)…"})
-    base = [ffmpeg, "-y", "-loglevel", "error", "-i", str(p), "-map", "0:v:0", "-map", "0:a:0?",
+    base = [ffmpeg, "-y", "-loglevel", "error", "-protocol_whitelist", "file", "-i", str(p), "-map", "0:v:0", "-map", "0:a:0?",
             "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", "-map_metadata", "0"]
     attempts = [["-c:v", "copy"]] if copy_video else [h264_args(ffmpeg, gpu=True) + ["-pix_fmt", "yuv420p"],
                                                        h264_args(ffmpeg, gpu=False) + ["-pix_fmt", "yuv420p"]]
@@ -783,9 +828,9 @@ def make_half(path, ffmpeg, job_id):
     out = p.with_name(p.stem + "_half" + p.suffix)
     if ext == ".gif":
         vf = "scale=trunc(iw/2):trunc(ih/2):flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse"
-        args = [ffmpeg, "-y", "-loglevel", "error", "-i", str(p), "-filter_complex", vf, str(out)]
+        args = [ffmpeg, "-y", "-loglevel", "error", "-protocol_whitelist", "file", "-i", str(p), "-filter_complex", vf, str(out)]
     elif ext in IMAGE_EXT:
-        args = [ffmpeg, "-y", "-loglevel", "error", "-i", str(p),
+        args = [ffmpeg, "-y", "-loglevel", "error", "-protocol_whitelist", "file", "-i", str(p),
                 "-vf", "scale=trunc(iw/2):trunc(ih/2):flags=lanczos", "-frames:v", "1"]
         if ext in (".jpg", ".jpeg"):
             args += ["-q:v", "2"]
@@ -796,7 +841,7 @@ def make_half(path, ffmpeg, job_id):
         out = out.with_suffix(".mp4")
 
         def vid(gpu):
-            return [ffmpeg, "-y", "-loglevel", "error", "-i", str(p), "-map", "0:v:0", "-map", "0:a:0?",
+            return [ffmpeg, "-y", "-loglevel", "error", "-protocol_whitelist", "file", "-i", str(p), "-map", "0:v:0", "-map", "0:a:0?",
                     "-vf", "scale=-2:trunc(ih/4)*2:flags=lanczos", *h264_args(ffmpeg, gpu), "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(out)]
         args = vid(True)
@@ -836,6 +881,8 @@ def download_now(job):
     work = None
     try:
         url = job["url"].strip()
+        if not is_http_url(url):
+            raise JobError("Invalid URL")
         platform, engine = classify(url)
         root = job.get("folder") or default_root()
         dest = os.path.join(root, platform)
@@ -990,7 +1037,10 @@ def safe_name(name, limit=120):
 
 def http_get(url, referer=None, timeout=60):
     import urllib.request
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": referer or url,
+    if not is_http_url(url):
+        raise ValueError("only http/https URLs are allowed")
+    ref = referer if (referer and is_http_url(referer)) else url
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": ref,
                                                "Accept": "*/*"})
     return urllib.request.urlopen(req, timeout=timeout)
 
@@ -998,9 +1048,12 @@ def http_get(url, referer=None, timeout=60):
 def fetch_image(candidates, referer, dest, base, job_id):
     """Try candidate URLs best-first; save the first real image."""
     last = "no candidates"
+    allowed_img_ext = IMAGE_EXT | {".gif", ".svg"}
     for url in candidates:
         if job_id in CANCELLED:
             raise JobError("Cancelled")
+        if not is_http_url(url):
+            continue
         try:
             with http_get(url, referer) as r:
                 ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -1010,7 +1063,8 @@ def fetch_image(candidates, referer, dest, base, job_id):
                 data = r.read()
             if len(data) < 512:
                 continue
-            ext = CT_EXT.get(ctype) or (os.path.splitext(url.split("?")[0])[1] or ".jpg")
+            url_ext = os.path.splitext(url.split("?")[0])[1].lower()
+            ext = CT_EXT.get(ctype) or (url_ext if url_ext in allowed_img_ext else ".jpg")
             path = Path(dest) / (base + ext)
             n = 2
             while path.exists():
@@ -1045,8 +1099,9 @@ def do_media(job):
     items = job.get("media") or []
     half = job["quality"] == "half"
     root = job.get("folder") or default_root()
+    platform_dir = safe_name(job.get("platform") or "Behance", 40)
     project = safe_name(job.get("title") or "Project", 90)
-    final_dest = os.path.join(root, job.get("platform") or "Behance", project)
+    final_dest = os.path.join(root, platform_dir, project)
     os.makedirs(final_dest, exist_ok=True)
     dest = work_folder(root, job_id)
     ffmpeg = find_ffmpeg()
@@ -1179,6 +1234,9 @@ def to_board(job):
 
 def open_folder(path):
     path = path or default_root()
+    # Refuse to launch arbitrary files (e.g., .exe/.bat) via os.startfile.
+    if os.path.exists(path) and not os.path.isdir(path):
+        return
     os.makedirs(path, exist_ok=True)
     if IS_WIN:
         os.startfile(path)  # noqa
@@ -1267,6 +1325,7 @@ def handle(msg):
 
 
 def main():
+    clean_stale_cookies()
     log("host start", VERSION, sys.executable)
     while True:
         try:
@@ -1280,12 +1339,13 @@ def main():
             handle(msg)
         except Exception:
             log("handle error", traceback.format_exc())
-    # browser closed the port: stop running downloads
+    # browser closed the port: stop running downloads and remove any temporary cookie files
     for proc in list(JOBS.values()):
         try:
             proc.kill()
         except Exception:
             pass
+    clean_stale_cookies()
 
 
 if __name__ == "__main__":

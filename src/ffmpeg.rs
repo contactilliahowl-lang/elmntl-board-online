@@ -137,14 +137,14 @@ fn download() -> Result<PathBuf, String> {
         for url in sources {
             let _ = std::fs::remove_dir_all(&unpack);
             let _ = std::fs::create_dir_all(&unpack);
-            let fetched = quiet(Command::new("curl.exe"))
+            let fetched = quiet(Command::new(crate::install::system_program("curl.exe")))
                 .args(["-L", "--fail", "--retry", "2", "--connect-timeout", "20", "--speed-limit", "50000", "--speed-time", "30", "-o"])
                 .arg(&archive)
                 .arg(url)
                 .status()
                 .is_ok_and(|s| s.success());
             let extracted = fetched
-                && quiet(Command::new("tar.exe")).arg("-xf").arg(&archive).arg("-C").arg(&unpack).status().is_ok_and(|s| s.success());
+                && quiet(Command::new(crate::install::system_program("tar.exe"))).arg("-xf").arg(&archive).arg("-C").arg(&unpack).status().is_ok_and(|s| s.success());
             let copied = extracted && find_file(&unpack, exe_name()).is_some_and(|f| std::fs::copy(f, &target).is_ok());
             let _ = std::fs::remove_file(&archive);
             let _ = std::fs::remove_dir_all(&unpack);
@@ -170,13 +170,12 @@ fn download() -> Result<PathBuf, String> {
     } else {
         let url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz";
         let ok = Command::new("curl").args(["-fsSL", "-o"]).arg(&archive).arg(url).status().is_ok_and(|s| s.success())
-            && Command::new("sh")
-                .arg("-c")
-                .arg(format!(
-                    "tar -xJf '{}' -C '{}' --wildcards '*/bin/ffmpeg' --strip-components=2",
-                    archive.display(),
-                    dest.display()
-                ))
+            && Command::new("tar")
+                .args(["-xJf"])
+                .arg(&archive)
+                .arg("-C")
+                .arg(&dest)
+                .args(["--wildcards", "*/bin/ffmpeg", "--strip-components=2"])
                 .status()
                 .is_ok_and(|s| s.success());
         let _ = std::fs::remove_file(&archive);
@@ -241,9 +240,13 @@ pub struct VideoInfo {
     pub fps: f64,
 }
 
+/// Only allow local files (and stdout pipe for rawvideo output), preventing FFmpeg SSRF /
+/// playlist-driven network requests (HLS/HTTP/etc.) on untrusted remote board media.
+const SAFE_PROTOCOLS: &str = "file,pipe";
+
 /// Read video info from `ffmpeg -i` output (works with ffmpeg alone, no ffprobe needed).
 pub fn probe(ff: &Path, path: &Path) -> Result<VideoInfo, String> {
-    let out = command(ff).args(["-hide_banner", "-i"]).arg(path).output().map_err(|e| e.to_string())?;
+    let out = command(ff).args(["-hide_banner", "-protocol_whitelist", "file", "-i"]).arg(path).output().map_err(|e| e.to_string())?;
     parse_probe(&String::from_utf8_lossy(&out.stderr)).ok_or_else(|| format!("no video stream in {}", path.display()))
 }
 
@@ -336,7 +339,7 @@ pub fn fit_even(info: &VideoInfo, max_h: u32) -> (u32, u32) {
 pub fn extract_frame(ff: &Path, path: &Path, at: f64, w: u32, h: u32) -> Result<Vec<u8>, String> {
     let run = |t: f64| -> Result<Vec<u8>, String> {
         let out = command(ff)
-            .args(["-hide_banner", "-loglevel", "error", "-ss", &format!("{t:.3}"), "-i"])
+            .args(["-hide_banner", "-loglevel", "error", "-protocol_whitelist", SAFE_PROTOCOLS, "-ss", &format!("{t:.3}"), "-i"])
             .arg(path)
             .args(["-frames:v", "1", "-an", "-sn", "-vf", &format!("scale={w}:{h}:flags=bilinear")])
             .args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
@@ -356,7 +359,7 @@ pub fn extract_frame(ff: &Path, path: &Path, at: f64, w: u32, h: u32) -> Result<
 /// returns the first frame at or after the seek point) lands on the nearest frame.
 pub fn extract_frame_exact(ff: &Path, path: &Path, t: f64, w: u32, h: u32) -> Result<Vec<u8>, String> {
     let out = command(ff)
-        .args(["-hide_banner", "-loglevel", "error", "-ss", &format!("{:.4}", t.max(0.0)), "-i"])
+        .args(["-hide_banner", "-loglevel", "error", "-protocol_whitelist", SAFE_PROTOCOLS, "-ss", &format!("{:.4}", t.max(0.0)), "-i"])
         .arg(path)
         .args(["-frames:v", "1", "-an", "-sn", "-vf", &format!("scale={w}:{h}:flags=bilinear")])
         .args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
@@ -389,7 +392,7 @@ pub fn make_proxies(ff: &Path, src: &Path, out: &[PathBuf; 2]) -> Result<(), Str
     );
     let try_codec = |codec_args: &[&str]| -> Result<(), String> {
         let mut c = command(ff);
-        c.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(src).args(["-filter_complex", &filter]);
+        c.args(["-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file", "-y", "-i"]).arg(src).args(["-filter_complex", &filter]);
         for (i, t) in tmp.iter().enumerate() {
             c.args(["-map", &format!("[o{}]", i + 1), "-an", "-sn", "-dn"]);
             c.args(codec_args);
@@ -431,7 +434,7 @@ pub fn cut_clip(
     let tmp = out.with_extension("tmp.mp4");
     let try_codec = |codec_args: &[&str]| -> Result<(), String> {
         let mut c = command(ff);
-        c.args(["-hide_banner", "-loglevel", "error", "-nostats", "-y"]);
+        c.args(["-hide_banner", "-loglevel", "error", "-nostats", "-protocol_whitelist", SAFE_PROTOCOLS, "-y"]);
         c.args(["-ss", &format!("{start:.4}"), "-i"]).arg(src);
         c.args(["-t", &format!("{len:.4}"), "-map", "0:v:0", "-sn", "-dn"]);
         if audio {
@@ -471,7 +474,7 @@ pub fn cut_clip(
 /// raw RGBA frames of exactly `w`x`h` at a constant `fps` to stdout.
 pub fn spawn_decoder(ff: &Path, path: &Path, start: f64, w: u32, h: u32, fps: f64, hw: bool) -> Result<Child, String> {
     let mut c = command(ff);
-    c.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    c.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", SAFE_PROTOCOLS]);
     if hw {
         c.args(["-hwaccel", "auto"]);
     } else {

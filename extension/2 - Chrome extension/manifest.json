@@ -46,7 +46,7 @@
   "content_scripts": [
     {
       "matches": [
-        "*://*.behance.net/*"
+        "https://*.behance.net/*"
       ],
       "js": [
         "content/behance.js"

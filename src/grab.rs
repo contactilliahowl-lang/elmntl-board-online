@@ -98,6 +98,24 @@ impl Grabber {
         if !is_link(&url) {
             return Err("That doesn't look like a link".into());
         }
+        // Validate every picked media item URL/referer so nothing non-HTTP(S) reaches the helper.
+        for item in media {
+            if let Some(u) = item["url"].as_str()
+                && !is_link(u)
+            {
+                return Err("Invalid media link".into());
+            }
+            if let Some(r) = item["referer"].as_str()
+                && !is_link(r)
+            {
+                return Err("Invalid referer link".into());
+            }
+            if let Some(cands) = item["candidates"].as_array()
+                && !cands.iter().all(|c| c.as_str().is_some_and(is_link))
+            {
+                return Err("Invalid image link".into());
+            }
+        }
         let msg = json!({
             "action": "media",
             "media": media,
@@ -449,8 +467,9 @@ fn helper_command() -> Option<Command> {
 fn manifest_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if cfg!(windows) {
-        // (ELMNTL_GRAB_DIR: another helper, for testing. Test copies never touch the real one.)
-        let dir = match std::env::var_os("ELMNTL_GRAB_DIR") {
+        // (ELMNTL_GRAB_DIR: another helper, for testing. Ignored in normal production runs.)
+        let allow_override = cfg!(any(debug_assertions, test)) || crate::ffmpeg::test_copy();
+        let dir = match allow_override.then(|| std::env::var_os("ELMNTL_GRAB_DIR")).flatten() {
             Some(d) => Some(PathBuf::from(d)),
             None => std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("ELMNTL Grab")),
         };

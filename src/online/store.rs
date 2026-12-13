@@ -213,7 +213,8 @@ impl BoardStore {
         let dir = self.dir.join("media");
         std::fs::create_dir_all(&dir)?;
         let Some(m) = self.media_mut(key) else { return Err(io::Error::other("unknown file")) };
-        let dest = unique_path(&dir, &m.info.name);
+        let safe = super::safe_media_name(&m.info.name, &m.info.kind);
+        let dest = unique_path(&dir, &safe);
         std::fs::rename(&part, &dest)?;
         m.info.size = std::fs::metadata(&dest)?.len();
         m.info.ready = true;

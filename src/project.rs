@@ -372,6 +372,8 @@ fn write_board(job: &SaveJob) -> Result<SaveOutcome, String> {
 // Loading
 // ---------------------------------------------------------------------------
 
+const MAX_BOARD_JSON: u64 = 64 * 1024 * 1024;
+
 pub fn load(path: &Path) -> Result<BoardFile, String> {
     let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let len = f.metadata().map_err(|e| e.to_string())?.len();
@@ -381,12 +383,25 @@ pub fn load(path: &Path) -> Result<BoardFile, String> {
         return Err("not an ELMNTL board file".into());
     }
     let (json_offset, json_len) = find_footer(&mut f, len)?;
+    if json_len > MAX_BOARD_JSON {
+        return Err("board metadata is too large".into());
+    }
     f.seek(SeekFrom::Start(json_offset)).map_err(|e| e.to_string())?;
     let mut json = vec![0u8; json_len as usize];
     f.read_exact(&mut json).map_err(|e| e.to_string())?;
-    let board: BoardFile = serde_json::from_slice(&json).map_err(|e| format!("corrupt board data: {e}"))?;
+    let mut board: BoardFile = serde_json::from_slice(&json).map_err(|e| format!("corrupt board data: {e}"))?;
     if board.version > VERSION {
         return Err("this board was saved by a newer version of ELMNTL Board".into());
+    }
+    // Validate media entries from untrusted .elmb files against bounds and path traversal.
+    for m in &mut board.media {
+        if !crate::online::valid_key(&m.hash) {
+            return Err("corrupt board data: invalid media hash".into());
+        }
+        if m.offset < HEADER_LEN || m.offset.checked_add(m.len).is_none_or(|end| end > len) {
+            return Err("corrupt board data: media range out of bounds".into());
+        }
+        m.ext = crate::media::safe_media_ext(&m.ext, m.kind == "video");
     }
     Ok(board)
 }
@@ -397,7 +412,7 @@ fn parse_footer(buf: &[u8], footer_pos: u64) -> Option<(u64, u64)> {
     }
     let off = u64::from_le_bytes(buf[0..8].try_into().ok()?);
     let len = u64::from_le_bytes(buf[8..16].try_into().ok()?);
-    (off >= HEADER_LEN && off + len == footer_pos).then_some((off, len))
+    (off >= HEADER_LEN && off.checked_add(len) == Some(footer_pos)).then_some((off, len))
 }
 
 /// The footer at the end of the file; if the tail is damaged (crash mid-save),

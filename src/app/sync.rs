@@ -953,7 +953,10 @@ impl App {
                 }
                 let Some(&mid) = on.media_of.get(&key) else { return };
                 let pending = self.media.get(mid).is_some_and(|m| matches!(m.origin, Origin::Pending));
-                match path {
+                // Only trust a local filesystem path when connected to THIS PC's own board server,
+                // AND verify the path is actually inside the server's boards root folder.
+                let trusted_path = path.filter(|p| on.local && is_inside_local_server_root(p));
+                match trusted_path {
                     // On the server's PC its files are used as they are, no second copy.
                     Some(p) if pending => self.attach_file(mid, p),
                     Some(p) => {
@@ -1095,8 +1098,11 @@ impl App {
         if let Some(&mid) = on.media_of.get(&info.key) {
             return mid;
         }
-        let kind = if info.kind == "video" { MediaKind::Video } else { MediaKind::Image };
-        let mid = self.media.create(info.name.clone(), kind, Origin::Pending, info.ext.clone());
+        let is_video = info.kind == "video";
+        let kind = if is_video { MediaKind::Video } else { MediaKind::Image };
+        let ext = crate::media::safe_media_ext(&info.ext, is_video);
+        let name = crate::online::safe_media_name(&info.name, &info.kind);
+        let mid = self.media.create(name, kind, Origin::Pending, ext);
         if let Some(m) = self.media.map.get_mut(&mid) {
             m.hash = project::parse_hash(&info.key);
         }
@@ -1187,7 +1193,7 @@ impl App {
                 .expect("not empty");
             let key = on.want.swap_remove(best);
             let Some(info) = on.infos.get(&key) else { continue };
-            conn.download(&key, &on.folder, &info.name);
+            conn.download(&key, &on.folder, &info.name, &info.kind);
             on.in_flight.insert(key);
         }
     }
@@ -1375,6 +1381,15 @@ impl App {
     pub fn save_local_copy(&mut self) {
         self.save_as();
     }
+}
+
+/// Verify that a server-supplied local path actually lives under this PC's board server root.
+fn is_inside_local_server_root(path: &Path) -> bool {
+    let Some(cfg) = crate::online::config::ServerConfig::load() else { return false };
+    let (Ok(root), Ok(target)) = (std::fs::canonicalize(&cfg.root), std::fs::canonicalize(path)) else {
+        return false;
+    };
+    target.is_file() && target.starts_with(&root)
 }
 
 /// An item's place and size, without what it shows.

@@ -16,9 +16,14 @@ path = "src/main.rs"
 name = "elmntl-online-setup"
 path = "src/bin/setup.rs"
 
+# Release-signing CLI (host-only tool, never bundled in the app zip).
+[[bin]]
+name = "elmntl-sign"
+path = "src/bin/sign_release.rs"
+
 [dependencies]
 winit = "0.30.13"
-wgpu = "30"
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "vulkan", "wgsl"] }
 egui = { version = "0.38", features = ["default_fonts"] }
 egui-wgpu = "0.38"
 egui-winit = "0.38"
@@ -34,6 +39,10 @@ log = "0.4"
 dirs = "6"
 # "pure": no C/asm build step, so the app builds with the Rust GNU toolchain alone.
 blake3 = { version = "1", features = ["pure"] }
+getrandom = "0.3"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+chacha20poly1305 = "0.10"
+ed25519-dalek = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ab_glyph = "0.2"
@@ -52,8 +61,11 @@ opt-level = 1
 opt-level = 3
 
 [profile.release]
-lto = "thin"
-codegen-units = 4
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = { version = "0.28.0", default-features = false }

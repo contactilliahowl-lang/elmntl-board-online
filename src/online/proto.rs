@@ -7,7 +7,9 @@
 //! Board items travel as whole records (`ItemRec`); the last write to an item wins. The host's
 //! server keeps the master copy and relays every change to everyone else.
 
-use std::io::{self, Read, Write};
+#[cfg(test)]
+use std::io::Read;
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -37,7 +39,8 @@ pub fn port() -> u16 {
 }
 /// Media files travel in pieces this big (keeps memory flat however big the clip is).
 pub const CHUNK: usize = 256 * 1024;
-const MAX_FRAME: usize = 256 * 1024 * 1024;
+/// Upper bound for any single control/data frame (chunks are 256 KB; 16 MB handles huge boards).
+pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// Before someone has shown the code they can't make us read more than this.
 pub const MAX_HELLO: usize = 64 * 1024;
 
@@ -315,10 +318,12 @@ fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
+#[cfg(test)]
 pub fn read_frame(r: &mut impl Read) -> io::Result<Frame> {
     read_frame_max(r, MAX_FRAME)
 }
 
+#[cfg(test)]
 pub fn read_frame_max(r: &mut impl Read, max: usize) -> io::Result<Frame> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
@@ -328,6 +333,14 @@ pub fn read_frame_max(r: &mut impl Read, max: usize) -> io::Result<Frame> {
     }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
+    decode_body(buf)
+}
+
+/// Parse an already-extracted (or decrypted) frame body `[kind][payload]`.
+pub fn decode_body(mut buf: Vec<u8>) -> io::Result<Frame> {
+    if buf.is_empty() {
+        return Err(bad("empty frame"));
+    }
     match buf[0] {
         0 => serde_json::from_slice(&buf[1..]).map(Frame::Msg).map_err(|e| bad(&format!("bad message: {e}"))),
         1 => {

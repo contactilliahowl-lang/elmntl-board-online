@@ -192,21 +192,39 @@ fn prepare(id: MediaId, source: VideoSource) -> JobResult {
 }
 
 /// Copy a file out of a board file into the cache (`dir` in it).
+/// Strictly validates `hash_hex` and `ext` so a crafted `.elmb` can never write outside the cache.
 pub fn extract_range(path: &Path, offset: u64, len: u64, hash_hex: &str, ext: &str, dir: &str) -> Result<PathBuf, String> {
     use std::io::{Seek, SeekFrom};
+    if !crate::online::valid_key(hash_hex) {
+        return Err("invalid media hash in board file".into());
+    }
+    let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if !crate::media::is_allowed_ext(&clean_ext) {
+        return Err(format!("unsupported media extension: {ext}"));
+    }
     let dir = ffmpeg::cache_dir().join(dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let out = dir.join(format!("{hash_hex}.{ext}"));
+    let out = dir.join(format!("{hash_hex}.{clean_ext}"));
+    if out.parent() != Some(dir.as_path()) {
+        return Err("invalid cache path".into());
+    }
     if out.metadata().is_ok_and(|m| m.len() == len) {
         return Ok(out);
     }
-    let tmp = out.with_extension("part");
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file_len = f.metadata().map_err(|e| e.to_string())?.len();
+    if offset.checked_add(len).is_none_or(|end| end > file_len) {
+        return Err("media range outside board file".into());
+    }
+    let tmp = dir.join(format!("{hash_hex}.{}.part", std::process::id()));
     f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
     let mut w = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
     std::io::copy(&mut f.take(len), &mut w).map_err(|e| e.to_string())?;
     drop(w);
-    std::fs::rename(&tmp, &out).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &out).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })?;
     Ok(out)
 }
 
@@ -529,5 +547,25 @@ impl VideoState {
 
     pub fn active_tier(&self) -> Option<Tier> {
         self.session.as_ref().map(|s| s.tier)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_range_rejects_traversal_and_bad_extensions() {
+        let dir = std::env::temp_dir().join(format!("elmntl-vid-sec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("board.elmb");
+        std::fs::write(&src, b"0123456789").unwrap();
+        let good_hash = "a".repeat(64);
+        assert!(extract_range(&src, 0, 5, "../evil", "mp4", "media").is_err());
+        assert!(extract_range(&src, 0, 5, "C:\\evil", "mp4", "media").is_err());
+        assert!(extract_range(&src, 0, 5, &good_hash, "exe", "media").is_err());
+        assert!(extract_range(&src, 0, 5, &good_hash, "mp4/../../evil.bat", "media").is_err());
+        assert!(extract_range(&src, 0, 999, &good_hash, "mp4", "media").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

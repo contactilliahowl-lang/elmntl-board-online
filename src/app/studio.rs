@@ -737,5 +737,8 @@ impl App {
 }
 
 fn testing() -> bool {
-    ["ELMNTL_TEST_JOIN", "ELMNTL_TEST_SHARE", "ELMNTL_TEST_OPEN", "ELMNTL_TEST_NOTES", "ELMNTL_TEST_ADD", "ELMNTL_TEST_GRAB", "ELMNTL_TEST_MENU", "ELMNTL_TEST_DO"].iter().any(|v| std::env::var_os(v).is_some())
+    (cfg!(any(debug_assertions, test)) || crate::ffmpeg::test_copy())
+        && ["ELMNTL_TEST_JOIN", "ELMNTL_TEST_SHARE", "ELMNTL_TEST_OPEN", "ELMNTL_TEST_NOTES", "ELMNTL_TEST_ADD", "ELMNTL_TEST_GRAB", "ELMNTL_TEST_MENU", "ELMNTL_TEST_DO"]
+            .iter()
+            .any(|v| std::env::var_os(v).is_some())
 }

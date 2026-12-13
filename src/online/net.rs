@@ -13,13 +13,21 @@ use std::time::{Duration, Instant};
 // with its own proof, so the code itself is never shouted around.
 // ---------------------------------------------------------------------------
 
-const ASK: &[u8; 8] = b"ELMNTLq3";
-const ANSWER: &[u8; 8] = b"ELMNTLa3";
+const ASK: &[u8; 8] = b"ELMNTLq4";
+const ANSWER: &[u8; 8] = b"ELMNTLa4";
 
-fn proof(tag: &[u8; 8], code: &str, nonce: &[u8]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(tag).update(nonce).update(code.to_ascii_uppercase().as_bytes());
+fn proof(tag: &[u8; 8], psk: &[u8; 32], nonce: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_keyed(psk);
+    h.update(tag).update(nonce);
     *h.finalize().as_bytes()
+}
+
+/// Only answer LAN discovery packets originating from local/private network addresses (never WAN).
+fn is_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
 }
 
 /// Answer searches on our port until `stop`. `code` is asked each time (it can be reset).
@@ -35,17 +43,29 @@ pub fn serve_lan(port: u16, code: Arc<dyn Fn() -> String + Send + Sync>, stop: A
     let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
     std::thread::spawn(move || {
         let mut buf = [0u8; 256];
+        let mut cached: Option<(String, [u8; 32])> = None;
         while !stop.load(Ordering::Relaxed) {
             let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+            if !is_lan_ip(from.ip()) {
+                continue;
+            }
             let m = &buf[..n];
             if m.len() != 48 || &m[..8] != ASK {
                 continue;
             }
             let (nonce, theirs) = (&m[8..16], &m[16..48]);
-            let code = code();
-            if proof(ASK, &code, nonce) == *theirs {
+            let cur = code();
+            let psk = match &cached {
+                Some((c, p)) if *c == cur => *p,
+                _ => {
+                    let p = super::crypto::stretch_code(&cur);
+                    cached = Some((cur, p));
+                    p
+                }
+            };
+            if super::crypto::ct_eq(&proof(ASK, &psk, nonce), theirs) {
                 let mut out = ANSWER.to_vec();
-                out.extend(proof(ANSWER, &code, nonce));
+                out.extend(proof(ANSWER, &psk, nonce));
                 let _ = sock.send_to(&out, from);
             }
         }
@@ -58,11 +78,12 @@ pub fn find_on_lan(code: &str, port: u16, wait: Duration) -> Option<SocketAddr> 
 }
 
 fn find(code: &str, to: SocketAddr, wait: Duration) -> Option<SocketAddr> {
+    let psk = super::crypto::stretch_code(code);
     let nonce = super::random_u64().to_le_bytes();
     let mut ask = ASK.to_vec();
     ask.extend(nonce);
-    ask.extend(proof(ASK, code, &nonce));
-    let want = proof(ANSWER, code, &nonce);
+    ask.extend(proof(ASK, &psk, &nonce));
+    let want = proof(ANSWER, &psk, &nonce);
 
     // Ask out of every network card (Windows sends a plain broadcast out of one only).
     let mut socks = Vec::new();
@@ -87,7 +108,7 @@ fn find(code: &str, to: SocketAddr, wait: Duration) -> Option<SocketAddr> {
             if let Ok((n, from)) = s.recv_from(&mut buf)
                 && n == 40
                 && &buf[..8] == ANSWER
-                && buf[8..40] == want
+                && super::crypto::ct_eq(&buf[8..40], &want)
             {
                 return Some(SocketAddr::new(from.ip(), to.port()));
             }
@@ -117,7 +138,7 @@ fn local_ips() -> Vec<Ipv4Addr> {
 
 fn quiet(cmd: &str) -> std::process::Command {
     #[allow(unused_mut)]
-    let mut c = std::process::Command::new(cmd);
+    let mut c = std::process::Command::new(crate::install::system_program(cmd));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

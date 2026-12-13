@@ -19,6 +19,8 @@ use super::{Outbox, outbox, spawn_writer};
 
 /// Files sent at the same time.
 const UPLOADS: usize = 3;
+/// Maximum size a client will write for a single downloaded media file (10 GB).
+const MAX_DOWNLOAD_SIZE: u64 = 10 * (1u64 << 30);
 
 #[cfg_attr(test, derive(Debug))]
 pub enum Event {
@@ -50,8 +52,10 @@ pub struct Target {
 struct Download {
     folder: PathBuf,
     name: String,
+    kind: String,
     part: PathBuf,
     file: Option<File>,
+    written: u64,
 }
 
 type Downloads = Arc<Mutex<HashMap<String, Download>>>;
@@ -106,19 +110,20 @@ impl Conn {
         std::thread::Builder::new()
             .name("online-client".into())
             .spawn(move || {
-                let mut stream = match open(&target, &hello) {
-                    Ok(s) => s,
-                    Err(e) => return tell.send(Event::Closed(e)),
+                let (mut stream, cr, cw) = match open(&target, &hello) {
+                    Ok(ok) => ok,
+                    Err(OpenErr::Refused { reason, kind }) => return tell.send(Event::Refused { reason, kind }),
+                    Err(OpenErr::Closed(e)) => return tell.send(Event::Closed(e)),
                 };
                 match (stream.try_clone(), stream.try_clone()) {
                     (Ok(w), Ok(keep)) => {
-                        spawn_writer(w, out_rx);
+                        spawn_writer(w, out_rx, cw);
                         *slot.lock().unwrap() = Some(keep);
                     }
                     _ => return tell.send(Event::Closed("Connection failed".into())),
                 }
                 let _ = stream.set_read_timeout(Some(super::server::SILENT));
-                let end = read_loop(&mut stream, &downloads, &received, &tell);
+                let end = read_loop(&mut stream, cr, &downloads, &received, &tell);
                 // What's unfinished stays in its .parts file: the next connection goes on.
                 downloads.lock().unwrap().clear();
                 tell.send(end);
@@ -132,11 +137,14 @@ impl Conn {
     }
 
     /// Ask for a media file. It collects in `<folder>\.parts`, and ends up in `folder` under
-    /// `name` (or "name (2)" ... if that's taken).
-    pub fn download(&self, key: &str, folder: &Path, name: &str) {
+    /// `name` (sanitized to an allowlisted media extension, or "name (2)" ... if taken).
+    pub fn download(&self, key: &str, folder: &Path, name: &str, kind: &str) {
+        if !super::valid_key(key) {
+            return;
+        }
         let part = super::store::part_path(folder, key);
         let from = std::fs::metadata(&part).map_or(0, |m| m.len());
-        let d = Download { folder: folder.to_path_buf(), name: name.to_string(), part, file: None };
+        let d = Download { folder: folder.to_path_buf(), name: name.to_string(), kind: kind.to_string(), part, file: None, written: from };
         self.downloads.lock().unwrap().insert(key.to_string(), d);
         self.send(&Msg::GetMedia { key: key.to_string(), from });
     }
@@ -147,8 +155,17 @@ impl Conn {
     }
 }
 
+enum OpenErr {
+    Refused { reason: String, kind: RefuseKind },
+    Closed(String),
+}
+
 /// Try the link's address and the local network at once; the first that answers wins.
-fn open(target: &Target, hello: &Msg) -> Result<TcpStream, String> {
+fn open(target: &Target, hello: &Msg) -> Result<(TcpStream, super::crypto::CipherReader, super::crypto::CipherWriter), OpenErr> {
+    let code = match hello {
+        Msg::Hello { code, .. } => code.as_str(),
+        _ => "",
+    };
     let (tx, rx) = crossbeam_channel::unbounded::<Result<TcpStream, (io::ErrorKind, String)>>();
     {
         let (tx, a) = (tx.clone(), target.addr.clone());
@@ -156,9 +173,9 @@ fn open(target: &Target, hello: &Msg) -> Result<TcpStream, String> {
             let _ = tx.send(dial(&a));
         });
     }
-    if let (true, Msg::Hello { code, .. }) = (target.find, hello) {
+    if target.find && !code.is_empty() {
         let port = target.addr.rsplit_once(':').and_then(|(_, p)| p.parse().ok()).unwrap_or(proto::DEFAULT_PORT);
-        let (tx, code) = (tx.clone(), code.clone());
+        let (tx, code) = (tx.clone(), code.to_string());
         std::thread::spawn(move || {
             // (Says nothing when there's no server here: the other try explains why.)
             if let Some(a) = super::net::find_on_lan(&code, port, Duration::from_secs(4))
@@ -174,18 +191,26 @@ fn open(target: &Target, hello: &Msg) -> Result<TcpStream, String> {
         match r {
             Ok(mut s) => {
                 let _ = s.set_nodelay(true);
-                proto::write_msg(&mut s, hello).map_err(|e| e.to_string())?;
-                return Ok(s);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+                let (cr, mut cw) = match super::crypto::client_handshake(&mut s, code) {
+                    Ok(c) => c,
+                    Err(super::crypto::HandshakeError::Refused(kind, reason)) => return Err(OpenErr::Refused { reason, kind }),
+                    Err(super::crypto::HandshakeError::Io(e)) => return Err(OpenErr::Closed(format!("Connection failed ({e})"))),
+                };
+                let _ = s.set_write_timeout(None);
+                cw.write_msg(&mut s, hello).map_err(|e| OpenErr::Closed(e.to_string()))?;
+                return Ok((s, cr, cw));
             }
             Err(e) => why = Some(e),
         }
     }
-    Err(match why {
+    Err(OpenErr::Closed(match why {
         Some((io::ErrorKind::ConnectionRefused, _)) => "The studio's server isn't running".into(),
         Some((io::ErrorKind::TimedOut, _)) => "No answer from the studio's server".into(),
         Some((_, e)) => format!("Can't connect: {e}"),
         None => "Can't connect".into(),
-    })
+    }))
 }
 
 fn dial(addr: &str) -> Result<TcpStream, (io::ErrorKind, String)> {
@@ -200,10 +225,10 @@ fn dial(addr: &str) -> Result<TcpStream, (io::ErrorKind, String)> {
     Err(err)
 }
 
-fn read_loop(stream: &mut TcpStream, downloads: &Downloads, received: &AtomicU64, tell: &Teller) -> Event {
+fn read_loop(stream: &mut TcpStream, mut cr: super::crypto::CipherReader, downloads: &Downloads, received: &AtomicU64, tell: &Teller) -> Event {
     let mut r = BufReader::with_capacity(512 * 1024, stream);
     loop {
-        match proto::read_frame(&mut r) {
+        match cr.read_frame(&mut r) {
             Ok(Frame::Chunk { key, offset, data }) => {
                 received.fetch_add(data.len() as u64, Ordering::Relaxed);
                 let mut dl = downloads.lock().unwrap();
@@ -241,6 +266,11 @@ fn read_loop(stream: &mut TcpStream, downloads: &Downloads, received: &AtomicU64
 }
 
 fn write_piece(d: &mut Download, offset: u64, data: &[u8]) -> io::Result<()> {
+    // Reject non-contiguous jumps (prevents sparse-file bombs) and oversized downloads.
+    let end = offset.checked_add(data.len() as u64).ok_or_else(|| io::Error::other("download offset overflow"))?;
+    if offset > d.written || end > MAX_DOWNLOAD_SIZE {
+        return Err(io::Error::other("bad download offset or size"));
+    }
     if d.file.is_none() {
         if let Some(dir) = d.part.parent() {
             std::fs::create_dir_all(dir)?;
@@ -249,10 +279,12 @@ fn write_piece(d: &mut Download, offset: u64, data: &[u8]) -> io::Result<()> {
     }
     let f = d.file.as_mut().expect("just opened");
     f.seek(SeekFrom::Start(offset))?;
-    f.write_all(data)
+    f.write_all(data)?;
+    d.written = d.written.max(end);
+    Ok(())
 }
 
-/// Check a finished download and give it its name.
+/// Check a finished download and give it its name (allowlisted media extension only).
 fn finish(d: Download, key: &str) -> io::Result<PathBuf> {
     static NAMING: Mutex<()> = Mutex::new(());
     match d.file {
@@ -268,7 +300,8 @@ fn finish(d: Download, key: &str) -> io::Result<PathBuf> {
         return Err(io::Error::other("it arrived damaged"));
     }
     let _one_at_a_time = NAMING.lock().unwrap();
-    let dest = super::unique_path(&d.folder, &d.name);
+    let safe = super::safe_media_name(&d.name, &d.kind);
+    let dest = super::unique_path(&d.folder, &safe);
     std::fs::rename(&d.part, &dest)?;
     Ok(dest)
 }
@@ -471,7 +504,7 @@ mod tests {
         assert_eq!(items, vec![item(5, Some(&key))]);
         assert!(media[0].ready && media[0].size == bytes.len() as u64);
         msg(&lobby, |m| matches!(m, Msg::Boards { boards } if boards[0].people == ["Illia", "Max"]));
-        max.download(&key, &s.dir.join("max"), &media[0].name);
+        max.download(&key, &s.dir.join("max"), &media[0].name, &media[0].kind);
         let Event::Downloaded { path, .. } = event(&max, |e| matches!(e, Event::Downloaded { .. } | Event::DownloadFailed { .. })) else { panic!() };
         assert!(std::fs::read(&path).unwrap() == bytes && path.ends_with("clip.mp4"));
 
@@ -566,16 +599,16 @@ mod tests {
         std::fs::create_dir_all(part.parent().unwrap()).unwrap();
         std::fs::write(&part, &bytes[..CHUNK + 1000]).unwrap(); // an earlier connection got this far
         let (max, _, _) = s.open("Max", false, &board);
-        max.download(&key, &folder, "a.mp4");
+        max.download(&key, &folder, "a.mp4", "video");
         let Event::Downloaded { path, .. } = event(&max, |e| matches!(e, Event::Downloaded { .. } | Event::DownloadFailed { .. })) else { panic!() };
         assert!(std::fs::read(path).unwrap() == bytes);
         assert_eq!(max.received.load(Ordering::Relaxed), (bytes.len() - CHUNK - 1000) as u64, "only the rest was sent");
 
         // A damaged start is noticed, thrown away, and the next try works.
         std::fs::write(&part, b"rubbish").unwrap();
-        max.download(&key, &folder, "a.mp4");
+        max.download(&key, &folder, "a.mp4", "video");
         assert!(matches!(event(&max, |e| matches!(e, Event::Downloaded { .. } | Event::DownloadFailed { .. })), Event::DownloadFailed { .. }));
-        max.download(&key, &folder, "a.mp4");
+        max.download(&key, &folder, "a.mp4", "video");
         let Event::Downloaded { path, .. } = event(&max, |e| matches!(e, Event::Downloaded { .. } | Event::DownloadFailed { .. })) else { panic!() };
         assert!(path.ends_with("a (2).mp4"), "doesn't replace the first one");
     }

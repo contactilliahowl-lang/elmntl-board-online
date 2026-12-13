@@ -81,7 +81,7 @@ fn unpack_into(work: &Path, dir: &Path) -> Result<(), String> {
         return Err("this setup file is incomplete (download it again)".into());
     }
     let zip_len = u64::from_le_bytes(tail[..8].try_into().expect("8 bytes"));
-    if zip_len + 16 > len {
+    if zip_len.checked_add(16).is_none_or(|n| n > len) {
         return Err("this setup file is damaged (download it again)".into());
     }
     f.seek(SeekFrom::Start(len - 16 - zip_len)).map_err(|e| e.to_string())?;
@@ -92,7 +92,7 @@ fn unpack_into(work: &Path, dir: &Path) -> Result<(), String> {
 
     let unpacked = work.join("app");
     std::fs::create_dir_all(&unpacked).map_err(|e| e.to_string())?;
-    let mut tar = std::process::Command::new("tar.exe");
+    let mut tar = std::process::Command::new(install::system_program("tar.exe"));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

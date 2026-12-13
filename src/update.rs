@@ -18,7 +18,12 @@ use crossbeam_channel::Receiver;
 
 pub const REPO: &str = "contactilliahowl-lang/elmntl-board-online";
 pub const ASSET: &str = "ELMNTL-Board-Online-win64.zip";
+/// Lightweight update zip (exe + icon + README only, no 105 MB ffmpeg): ~5-6 MB instead of 48 MB.
+pub const UPDATE_ASSET: &str = "ELMNTL-Board-Online-update-win64.zip";
 const EXE_NAME: &str = "ELMNTL Board Online.exe";
+/// Ed25519 public key that every release update zip must be signed with (`src/bin/sign_release.rs`).
+const UPDATE_PUBKEY_HEX: &str = "87b3f6d4f65a5aa12604fbdffe669690e0c47307e8120124a48f04693b1569e3";
+const SIGN_DOMAIN: &[u8] = b"elmntl-board-update-v1:";
 /// Often enough that a release reaches everyone within minutes (GitHub allows 60 checks an
 /// hour per internet address without a token: 6 apps in one office use 36).
 const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
@@ -68,7 +73,8 @@ enum Asked {
 }
 
 pub fn enabled() -> bool {
-    cfg!(windows) && ((!is_dev_build() && !crate::ffmpeg::test_copy()) || std::env::var("ELMNTL_UPDATE_TEST").is_ok())
+    let test_override = (cfg!(any(debug_assertions, test)) || crate::ffmpeg::test_copy()) && std::env::var("ELMNTL_UPDATE_TEST").is_ok();
+    cfg!(windows) && ((!is_dev_build() && !crate::ffmpeg::test_copy()) || test_override)
 }
 
 /// (ELMNTL_UPDATE_EVERY=30: seconds, for testing.)
@@ -250,15 +256,34 @@ fn newest(now: Result<Option<(String, String, u64)>, String>, version: String, u
 }
 
 fn curl() -> Command {
-    let mut c = Command::new("curl.exe");
+    let mut c = Command::new(crate::install::system_program("curl.exe"));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    c.args(["-sS", "-f", "-L", "--connect-timeout", "15"])
+    // Enforce HTTPS only (including across redirects) so updates can never downgrade to HTTP/file.
+    c.args(["-sS", "-f", "-L", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15"])
         .args(["-H", "X-GitHub-Api-Version: 2022-11-28", "-A", "elmntl-board-online"]);
     c
+}
+
+/// Strict release tag check (prevents path traversal or query injection into GitHub release URLs).
+pub fn is_valid_tag(tag: &str) -> bool {
+    let body = tag.strip_prefix('v').or_else(|| tag.strip_prefix('V')).unwrap_or(tag);
+    let parts: Vec<&str> = body.split('.').collect();
+    (2..=3).contains(&parts.len()) && parts.iter().all(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// True when we don't need ffmpeg bundled in the update zip (server copy, or ffmpeg is already there).
+fn prefer_light_asset() -> bool {
+    if crate::server_app::wanted() {
+        return true;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("ffmpeg").join("ffmpeg.exe").is_file() || d.join("ffmpeg.exe").is_file()))
+        .unwrap_or(false)
 }
 
 fn run(mut c: Command) -> Result<Vec<u8>, String> {
@@ -285,15 +310,33 @@ fn check() -> Result<Option<(String, String, u64)>, String> {
 
 /// Same answer from the website's "latest" download link (no limit per address).
 fn check_web() -> Result<Option<(String, String, u64)>, String> {
-    let mut c = curl();
-    c.args(["-I", "--max-time", "30"]).arg(format!("https://github.com/{REPO}/releases/latest/download/{ASSET}"));
-    let heads = String::from_utf8_lossy(&run(c)?).into_owned();
-    let (version, size) = read_redirects(&heads).ok_or("no version in the answer")?;
-    if parse_version(&version) <= parse_version(&current_version()) {
-        return Ok(None);
+    let assets: &[&str] = if prefer_light_asset() { &[UPDATE_ASSET, ASSET] } else { &[ASSET] };
+    let mut last_err = String::from("no release asset");
+    for asset in assets {
+        let mut c = curl();
+        c.args(["-I", "--max-time", "30"]).arg(format!("https://github.com/{REPO}/releases/latest/download/{asset}"));
+        let heads = match run(c) {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        let Some((version, size)) = read_redirects(&heads) else {
+            last_err = "no version in the answer".into();
+            continue;
+        };
+        if !is_valid_tag(&version) {
+            last_err = format!("odd version {version}");
+            continue;
+        }
+        if parse_version(&version) <= parse_version(&current_version()) {
+            return Ok(None);
+        }
+        let url = format!("https://github.com/{REPO}/releases/download/v{version}/{asset}");
+        return Ok(Some((version, url, size)));
     }
-    let url = format!("https://github.com/{REPO}/releases/download/v{version}/{ASSET}");
-    Ok(Some((version, url, size)))
+    Err(last_err)
 }
 
 /// Version and size from the headers of the redirects to the file.
@@ -317,18 +360,28 @@ fn check_api() -> Result<Option<(String, String, u64)>, String> {
     let body = run(c)?;
     let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     let tag = v["tag_name"].as_str().ok_or("no releases yet")?;
+    if !is_valid_tag(tag) {
+        return Err(format!("odd version {tag}"));
+    }
     let (Some(latest), Some(mine)) = (parse_version(tag), parse_version(&current_version())) else {
         return Err(format!("odd version {tag}"));
     };
     if latest <= mine {
         return Ok(None);
     }
-    let asset = v["assets"]
-        .as_array()
-        .and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(ASSET)))
-        .ok_or_else(|| format!("release {tag} has no {ASSET}"))?;
+    let assets = v["assets"].as_array().ok_or_else(|| format!("release {tag} has no assets"))?;
+    let find_asset = |name: &str| assets.iter().find(|x| x["name"].as_str() == Some(name));
+    let (chosen_name, asset) = if prefer_light_asset()
+        && let Some(a) = find_asset(UPDATE_ASSET)
+    {
+        (UPDATE_ASSET, a)
+    } else if let Some(a) = find_asset(ASSET) {
+        (ASSET, a)
+    } else {
+        return Err(format!("release {tag} has no {ASSET}"));
+    };
     // (The website's link: the API's own one counts against the 60 calls an hour.)
-    let url = format!("https://github.com/{REPO}/releases/download/{tag}/{ASSET}");
+    let url = format!("https://github.com/{REPO}/releases/download/{tag}/{chosen_name}");
     let size = asset["size"].as_u64().unwrap_or(0);
     Ok(Some((tag.trim_start_matches(['v', 'V']).to_string(), url, size)))
 }
@@ -354,16 +407,62 @@ fn find_file(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
     None
 }
 
+fn from_hex<const N: usize>(s: &str) -> Result<[u8; N], String> {
+    let s = s.trim();
+    if s.len() != N * 2 {
+        return Err("invalid signature format".into());
+    }
+    let mut out = [0u8; N];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|_| "invalid signature hex".to_string())?;
+    }
+    Ok(out)
+}
+
+/// Verify Ed25519 signature over `SIGN_DOMAIN || blake3(zip)` before unpacking or executing anything.
+fn verify_signature(zip: &Path, sig_hex: &str, pubkey_hex: &str) -> Result<(), String> {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    let pk = VerifyingKey::from_bytes(&from_hex::<32>(pubkey_hex)?).map_err(|_| "bad public key".to_string())?;
+    let sig = Signature::from_bytes(&from_hex::<64>(sig_hex)?);
+    let mut h = blake3::Hasher::new();
+    let f = std::fs::File::open(zip).map_err(|e| format!("couldn't read update: {e}"))?;
+    h.update_reader(f).map_err(|e| format!("couldn't hash update: {e}"))?;
+    let mut msg = [0u8; 55];
+    msg[..23].copy_from_slice(SIGN_DOMAIN);
+    msg[23..55].copy_from_slice(h.finalize().as_bytes());
+    pk.verify(&msg, &sig).map_err(|_| "update signature check failed (refusing to install)".to_string())
+}
+
 fn install(url: &str, dir: &Path, zip: &Path) -> Result<(), String> {
+    let expected_prefix = format!("https://github.com/{REPO}/releases/download/");
+    if !url.starts_with(&expected_prefix) {
+        return Err("refusing update from unexpected address".into());
+    }
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut c = curl();
     c.arg("-o").arg(zip).arg(url);
     run(c).map_err(|e| format!("download failed: {e}"))?;
 
+    // Download and cryptographically verify the release signature BEFORE unpacking.
+    let mut sig_cmd = curl();
+    sig_cmd.args(["--max-time", "30"]).arg(format!("{url}.sig"));
+    let sig_bytes = match run(sig_cmd) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = std::fs::remove_file(zip);
+            return Err("update signature is missing (refusing to install)".into());
+        }
+    };
+    let sig_text = String::from_utf8_lossy(&sig_bytes);
+    if let Err(e) = verify_signature(zip, &sig_text, UPDATE_PUBKEY_HEX) {
+        let _ = std::fs::remove_file(zip);
+        return Err(e);
+    }
+
     let unpacked = dir.join("new");
     std::fs::create_dir_all(&unpacked).map_err(|e| e.to_string())?;
-    let mut tar = Command::new("tar.exe");
+    let mut tar = Command::new(crate::install::system_program("tar.exe"));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -474,6 +573,30 @@ mod tests {
         assert_eq!(read_redirects("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n"), None);
     }
 
+    #[test]
+    fn signature_verification_rejects_tampering() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let dir = std::env::temp_dir().join(format!("elmntl-sig-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("u.zip");
+        std::fs::write(&zip, b"authentic release archive").unwrap();
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pk_hex: String = sk.verifying_key().as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        let mut msg = [0u8; 55];
+        msg[..23].copy_from_slice(SIGN_DOMAIN);
+        msg[23..55].copy_from_slice(blake3::hash(b"authentic release archive").as_bytes());
+        let sig_hex: String = sk.sign(&msg).to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        verify_signature(&zip, &sig_hex, &pk_hex).unwrap();
+        // Tampered zip must fail.
+        std::fs::write(&zip, b"tampered release archive!").unwrap();
+        assert!(verify_signature(&zip, &sig_hex, &pk_hex).is_err());
+        // Invalid tags must be rejected.
+        assert!(is_valid_tag("v0.6.21"));
+        assert!(!is_valid_tag("v0.6.21/../../evil"));
+        assert!(!is_valid_tag("v0.6.21?foo=bar"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Asks GitHub both ways (needs internet, and ELMNTL_FAKE_VERSION=0.1.0).
     #[test]
     #[ignore]
@@ -490,8 +613,12 @@ mod tests {
     }
 }
 
-/// This app's version. ELMNTL_FAKE_VERSION=0.1.0 pretends to be older (to see the update
-/// popup in a test copy).
+/// This app's version. ELMNTL_FAKE_VERSION=0.1.0 pretends to be older (test copies / debug builds only).
 fn current_version() -> String {
-    std::env::var("ELMNTL_FAKE_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string())
+    if (cfg!(any(debug_assertions, test)) || crate::ffmpeg::test_copy())
+        && let Ok(v) = std::env::var("ELMNTL_FAKE_VERSION")
+    {
+        return v;
+    }
+    env!("CARGO_PKG_VERSION").to_string()
 }

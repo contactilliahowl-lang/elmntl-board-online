@@ -19,8 +19,32 @@ use crate::video::VideoState;
 /// GIF frames are kept in RAM; scale a GIF down if all its frames would exceed this.
 const GIF_MEMORY_BUDGET: u64 = 256 * 1024 * 1024;
 
+/// Hard upper bound for reading a single image blob into RAM.
+const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
+/// Hard cap on GIF frame count / decoded dimension to stop decompression bombs.
+const MAX_GIF_FRAMES: usize = 2000;
+const MAX_GIF_SIDE: u32 = 8192;
+
 pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp"];
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "webm", "mkv", "m4v", "avi"];
+
+pub fn is_allowed_ext(ext: &str) -> bool {
+    let e = ext.to_ascii_lowercase();
+    IMAGE_EXTENSIONS.contains(&e.as_str()) || VIDEO_EXTENSIONS.contains(&e.as_str())
+}
+
+/// Normalize an extension from untrusted metadata (.elmb / network) to an allowlisted media extension.
+pub fn safe_media_ext(ext: &str, is_video: bool) -> String {
+    let clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let list = if is_video { VIDEO_EXTENSIONS } else { IMAGE_EXTENSIONS };
+    if list.contains(&clean.as_str()) {
+        clean
+    } else if is_video {
+        "mp4".to_string()
+    } else {
+        "png".to_string()
+    }
+}
 
 pub fn extension_of(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
@@ -164,7 +188,14 @@ fn decode(source: Source, max_side: u32) -> DecodeOutput {
 
 pub fn read_range(path: &Path, offset: u64, len: u64) -> Result<Vec<u8>, String> {
     use std::io::{Read, Seek, SeekFrom};
+    if len > MAX_IMAGE_BYTES {
+        return Err(format!("media blob too large ({len} bytes)"));
+    }
     let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file_len = f.metadata().map_err(|e| e.to_string())?.len();
+    if offset.checked_add(len).is_none_or(|end| end > file_len) {
+        return Err("media range outside file bounds".into());
+    }
     f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; len as usize];
     f.read_exact(&mut buf).map_err(|e| e.to_string())?;
@@ -198,29 +229,55 @@ fn decode_bytes(bytes: &[u8], max_side: u32) -> Result<Decoded, String> {
 /// Returns None for single-frame GIFs (they're treated as stills).
 fn decode_gif(bytes: &[u8], max_side: u32) -> Result<Option<Decoded>, String> {
     let decoder = GifDecoder::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
-    let frames = decoder.into_frames().collect_frames().map_err(|e| e.to_string())?;
-    if frames.len() < 2 {
-        return Ok(None);
+    let (w0, h0) = decoder.dimensions();
+    if w0 == 0 || h0 == 0 || w0 > MAX_GIF_SIDE || h0 > MAX_GIF_SIDE {
+        return Err(format!("GIF dimensions out of range ({w0}x{h0})"));
     }
-    let (w0, h0) = frames[0].buffer().dimensions();
-
-    // Scale down so all frames fit in the memory budget and under max_side.
-    let total = w0 as u64 * h0 as u64 * 4 * frames.len() as u64;
-    let mem_scale = if total > GIF_MEMORY_BUDGET { (GIF_MEMORY_BUDGET as f64 / total as f64).sqrt() } else { 1.0 };
+    // Downscale frames immediately while streaming so a decompression bomb never exhausts RAM.
     let side_scale = (max_side as f64 / w0.max(h0) as f64).min(1.0);
-    let scale = mem_scale.min(side_scale);
-    let (w, h) = (((w0 as f64 * scale).round() as u32).max(1), ((h0 as f64 * scale).round() as u32).max(1));
+    let mut w = ((w0 as f64 * side_scale).round() as u32).max(1);
+    let mut h = ((h0 as f64 * side_scale).round() as u32).max(1);
 
-    let mut out_frames = Vec::with_capacity(frames.len());
-    let mut delays = Vec::with_capacity(frames.len());
-    for frame in frames {
+    let mut out_frames: Vec<Vec<u8>> = Vec::new();
+    let mut delays: Vec<u32> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for frame in decoder.into_frames() {
+        let frame = frame.map_err(|e| e.to_string())?;
+        if out_frames.len() >= MAX_GIF_FRAMES {
+            break;
+        }
         let (num, den) = frame.delay().numer_denom_ms();
         let ms = if den == 0 { 100 } else { num / den };
         // Browsers treat near-zero delays as 100ms; match that so GIFs play at the expected speed.
         delays.push(if ms <= 10 { 100 } else { ms });
-        let buf = frame.into_buffer();
-        let buf = if (w, h) != (w0, h0) { image::imageops::resize(&buf, w, h, FilterType::Triangle) } else { buf };
+
+        let mut buf = frame.into_buffer();
+        if (w, h) != (w0, h0) {
+            buf = image::imageops::resize(&buf, w, h, FilterType::Triangle);
+        }
+        let frame_bytes = (w as u64) * (h as u64) * 4;
+        if total_bytes.saturating_add(frame_bytes) > GIF_MEMORY_BUDGET && (w > 64 || h > 64) {
+            // Shrink existing + future frames by half (1/4 memory) whenever budget is hit.
+            let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+            for prev in &mut out_frames {
+                if let Some(img) = RgbaImage::from_raw(w, h, std::mem::take(prev)) {
+                    *prev = image::imageops::resize(&img, nw, nh, FilterType::Triangle).into_raw();
+                }
+            }
+            buf = image::imageops::resize(&buf, nw, nh, FilterType::Triangle);
+            (w, h) = (nw, nh);
+            total_bytes = out_frames.len() as u64 * (w as u64) * (h as u64) * 4;
+        }
+        let next_bytes = (w as u64) * (h as u64) * 4;
+        if total_bytes.saturating_add(next_bytes) > GIF_MEMORY_BUDGET {
+            break;
+        }
+        total_bytes += next_bytes;
         out_frames.push(buf.into_raw());
+    }
+    if out_frames.len() < 2 {
+        return Ok(None);
     }
     Ok(Some(Decoded::Animated { width: w, height: h, frames: out_frames, delays_ms: delays }))
 }

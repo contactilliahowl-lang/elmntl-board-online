@@ -1,6 +1,9 @@
 /target
 /dist
 /vendor/ffmpeg/ffmpeg*
+/handoff-tools
 *.zip
 /test
 *.elmb
+*signing-key*
+*.elmntl-release-key*

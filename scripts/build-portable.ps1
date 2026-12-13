@@ -177,10 +177,34 @@ If Windows SmartScreen says "Windows protected your PC": click "More info" -> "R
 (the app isn't code-signed).
 "@ | Set-Content -Encoding UTF8 (Join-Path $stage "README.txt")
 
-# Portable zip for sending.
+# Portable zip for sending (includes ffmpeg).
 $zipOut = Join-Path $root "dist\ELMNTL-Board-Online-win64.zip"
 if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
 Compress-Archive -Path $stage -DestinationPath $zipOut
+
+# Lightweight update zip (exe + icon + README only — ~8x smaller for in-app auto-updates).
+$updateStage = Join-Path $root "dist\_update_stage\ELMNTL Board Online"
+if (Test-Path (Split-Path $updateStage)) { Remove-Item (Split-Path $updateStage) -Recurse -Force }
+New-Item -ItemType Directory -Force $updateStage | Out-Null
+Copy-Item $builtExe (Join-Path $updateStage "ELMNTL Board Online.exe")
+Copy-Item (Join-Path $root "assets\icon.ico") (Join-Path $updateStage "icon.ico")
+Copy-Item (Join-Path $stage "README.txt") (Join-Path $updateStage "README.txt")
+$updateZipOut = Join-Path $root "dist\ELMNTL-Board-Online-update-win64.zip"
+if (Test-Path $updateZipOut) { Remove-Item $updateZipOut -Force }
+Compress-Archive -Path $updateStage -DestinationPath $updateZipOut
+Remove-Item (Split-Path $updateStage) -Recurse -Force
+
+# Sign update archives with Ed25519 if the signing key is present on this machine.
+$signKey = if ($env:ELMNTL_SIGNING_KEY) { $env:ELMNTL_SIGNING_KEY } else { Join-Path $env:USERPROFILE ".elmntl-release-key.hex" }
+$signExe = Join-Path $root "target\release\elmntl-sign.exe"
+if ((Test-Path $signKey) -and (Test-Path $signExe)) {
+    & $signExe sign $signKey $zipOut
+    if ($LASTEXITCODE -ne 0) { throw "Failed to sign $zipOut" }
+    & $signExe sign $signKey $updateZipOut
+    if ($LASTEXITCODE -ne 0) { throw "Failed to sign $updateZipOut" }
+} elseif (-not (Test-Path $signKey)) {
+    Write-Host "Note: signing key not found at $signKey (zips left unsigned; release.ps1 requires a signed build)." -ForegroundColor Yellow
+}
 
 # Installer: the setup program with the zip appended ([zip][length u64 LE]["ELMSETUP"]).
 $setupExe = Join-Path $root "target\release\elmntl-online-setup.exe"
@@ -200,14 +224,19 @@ try {
 }
 
 # --- 5. Keep the dev build runnable --------------------------------------
-# The shortcuts run target\release\elmntl-board.exe, which finds ffmpeg next to itself.
+# Hardlink ffmpeg.exe so we don't duplicate 105 MB on disk (falls back to copy across volumes).
 $devFfmpeg = Join-Path $root "target\release\ffmpeg\ffmpeg.exe"
 if (-not (Test-Path $devFfmpeg)) {
     New-Item -ItemType Directory -Force (Split-Path $devFfmpeg) | Out-Null
-    Copy-Item $ffmpeg $devFfmpeg
+    try {
+        New-Item -ItemType HardLink -Path $devFfmpeg -Target $ffmpeg | Out-Null
+    } catch {
+        Copy-Item $ffmpeg $devFfmpeg
+    }
 }
 
 Step "Done!"
 Write-Host "For your mates: $setupOut  (installs it, shows in Settings > Apps)"
-Write-Host "Portable zip (also used by in-app updates): $zipOut"
+Write-Host "Portable zip:   $zipOut"
+Write-Host "Update zip:     $updateZipOut  (lightweight, used by in-app updates)"
 if (-not $NoOpen) { Start-Process explorer.exe -ArgumentList "/select,`"$setupOut`"" }
