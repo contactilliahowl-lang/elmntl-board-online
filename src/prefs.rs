@@ -29,6 +29,8 @@ pub struct Prefs {
     pub smooth: bool,
     /// The storyboard tools on the left are open.
     pub tools: bool,
+    /// Moving and resizing snap to the edges of other things (`snap.rs`).
+    pub snap: bool,
     /// The pen's colour (sRGB) and size, and the eraser's size (pixels on screen).
     pub pen_color: [u8; 3],
     pub pen_size: f32,
@@ -37,7 +39,7 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { splash: true, smooth: true, tools: false, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0 }
+        Prefs { splash: true, smooth: true, tools: false, snap: true, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0 }
     }
 }
 
@@ -238,6 +240,7 @@ fn general(app: &mut App, ui: &mut egui::Ui) {
     let p = &mut app.prefs;
     toggle(ui, "Show splash screen", "The greeting when the app starts", &mut p.splash);
     toggle(ui, "Smooth movement", "Zoom and panning glide to a stop. Off = reduced motion", &mut p.smooth);
+    toggle(ui, "Snap to edges", "Moving and resizing pull onto the edges and centres of other things", &mut p.snap);
 }
 
 /// A setting with a switch; the whole row can be clicked.

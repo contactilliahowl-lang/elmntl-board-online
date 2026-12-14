@@ -134,6 +134,7 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     draw_bottom(app, &ctx, &mut actions); // its darkening strip goes under the overlays
     draw_frames(app, &ctx, ppp);
     draw_selection_overlay(app, &ctx, ppp);
+    draw_guides(app, &ctx, ppp);
     draw_video_badges(app, &ctx, ppp, visible);
 
     draw_file_panel(app, &ctx, &mut actions);
@@ -1242,6 +1243,19 @@ fn draw_notification(app: &App, ctx: &egui::Context) {
 fn short_folder(folder: &str) -> String {
     let parts: Vec<&str> = folder.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
     if parts.len() <= 2 { folder.to_string() } else { format!("...\\{}", parts[parts.len() - 2..].join("\\")) }
+}
+
+/// The snapping guides of the drag going on (`snap.rs`): thin lines across what lines up.
+fn draw_guides(app: &App, ctx: &egui::Context, ppp: f64) {
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    for g in &app.tool.guides {
+        let (a, b) = match g.axis {
+            0 => (DVec2::new(g.line.at, g.line.from), DVec2::new(g.line.at, g.line.to)),
+            _ => (DVec2::new(g.line.from, g.line.at), DVec2::new(g.line.to, g.line.at)),
+        };
+        let (a, b) = (pt(app.camera.world_to_screen(a), ppp), pt(app.camera.world_to_screen(b), ppp));
+        painter.line_segment([a, b], Stroke::new(1.0, theme::LILAC));
+    }
 }
 
 fn draw_selection_overlay(app: &mut App, ctx: &egui::Context, ppp: f64) {

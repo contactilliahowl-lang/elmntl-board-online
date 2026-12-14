@@ -11,6 +11,7 @@ use crate::app::App;
 use crate::board::{Item, ItemId};
 use crate::draw::Pen;
 use crate::frames::with_contents;
+use crate::snap::{self, Guide, SnapDrag};
 
 /// Handle size in logical pixels (multiplied by the display scale factor).
 pub const HANDLE_SIZE: f64 = 10.0;
@@ -59,11 +60,14 @@ pub struct ToolState {
     pub frame: bool,
     /// The pen or the eraser instead of the normal mouse (see `draw`).
     pub pen: Option<Pen>,
+    /// The drag going on snaps (`snap.rs`), and the guide lines it shows now.
+    pub snap: Option<SnapDrag>,
+    pub guides: Vec<Guide>,
 }
 
 impl ToolState {
     pub fn new() -> Self {
-        Self { drag: Drag::None, click_item: None, last_press: None, edit_on_release: None, frame: false, pen: None }
+        Self { drag: Drag::None, click_item: None, last_press: None, edit_on_release: None, frame: false, pen: None, snap: None, guides: Vec::new() }
     }
 }
 
@@ -181,6 +185,8 @@ impl App {
                 }
                 self.tool.drag = Drag::None;
                 self.tool.click_item = None;
+                self.tool.snap = None;
+                self.tool.guides.clear();
                 // Double-clicked a note (and didn't drag it): edit it now that the button is up.
                 if let Some(id) = self.tool.edit_on_release.take()
                     && button == MouseButton::Left
@@ -228,6 +234,7 @@ impl App {
             && let Some(start) = self.selected_photo().cloned()
         {
             self.board.checkpoint();
+            self.tool.snap = snap::begin(self.prefs.snap, &mut self.board, self.camera.visible_world(), &HashSet::from([start.id]));
             let crop = Some(self.crop_drag(&start, side, true));
             self.tool.drag = Drag::Scale { anchor: start.pos, corner: start.max(), start: Vec::new(), crop };
             return;
@@ -251,6 +258,7 @@ impl App {
                     .filter(|it| ids.contains(&it.id))
                     .map(|it| (it.id, it.pos, it.size))
                     .collect();
+                self.tool.snap = snap::begin(self.prefs.snap, &mut self.board, self.camera.visible_world(), &ids);
                 // (Ctrl can also be pressed, or let go, while dragging.)
                 let can = self.online.as_ref().is_none_or(|on| on.can_crop());
                 let photo = self.selected_photo().filter(|_| can).cloned();
@@ -329,6 +337,7 @@ impl App {
         self.cursor_in_window = true;
         self.window.request_redraw();
         let cmd = self.cmd();
+        let tol = self.snap_tol();
         if matches!(self.tool.drag, Drag::Draw { .. } | Drag::Erase { .. }) {
             self.pen_moved(p);
             return;
@@ -352,10 +361,19 @@ impl App {
                     self.board.checkpoint();
                     *ids = with_contents(self.board.items(), &self.selection);
                     self.board.bring_to_front(ids); // what's moved is on top
+                    self.tool.snap = snap::begin(self.prefs.snap, &mut self.board, self.camera.visible_world(), ids);
                 }
                 let w = self.camera.screen_to_world(p);
-                let d = w - *last_world;
+                let mut d = w - *last_world;
                 *last_world = w;
+                if let Some(sn) = &mut self.tool.snap {
+                    // Where the mouse would put it, pulled onto an edge nearby.
+                    sn.raw += d;
+                    let (fix, guides) = sn.targets.snap_move(sn.start.0 + sn.raw, sn.start.1 + sn.raw, tol);
+                    d = sn.raw + fix - sn.done;
+                    sn.done = sn.raw + fix;
+                    self.tool.guides = guides;
+                }
                 for id in ids.iter() {
                     if let Some(it) = self.board.get_mut(*id) {
                         it.pos += d;
@@ -370,8 +388,16 @@ impl App {
                         && let Some(it) = self.board.get_mut(c.start.id)
                     {
                         let mut new = c.start.clone();
+                        self.tool.guides.clear();
                         if c.on {
-                            new.crop_to(c.side, w - c.off);
+                            let at = match &self.tool.snap {
+                                Some(sn) => sn.targets.snap_point(w - c.off, c.side, tol),
+                                None => w - c.off,
+                            };
+                            new.crop_to(c.side, at);
+                            if let Some(sn) = &self.tool.snap {
+                                self.tool.guides = sn.targets.scale_guides(new.pos, new.max(), c.side);
+                            }
                         }
                         (it.pos, it.size, it.crop) = (new.pos, new.size, new.crop);
                     }
@@ -380,7 +406,13 @@ impl App {
                     }
                 }
                 let diag = *corner - *anchor;
-                let s = ((w - *anchor).dot(diag) / diag.length_squared().max(1e-9)).max(0.01);
+                let mut s = ((w - *anchor).dot(diag) / diag.length_squared().max(1e-9)).max(0.01);
+                if let Some(sn) = &self.tool.snap {
+                    s = sn.targets.snap_scale(*anchor, diag, s, tol);
+                    let side = |d: f64| if d.abs() < 1e-9 { 0 } else { d.signum() as i8 };
+                    let (a, b) = (*anchor + (sn.start.0 - *anchor) * s, *anchor + (sn.start.1 - *anchor) * s);
+                    self.tool.guides = sn.targets.scale_guides(a, b, (side(diag.x), side(diag.y)));
+                }
                 for (id, pos, size) in start.iter() {
                     if let Some(it) = self.board.get_mut(*id) {
                         it.pos = *anchor + (*pos - *anchor) * s;

@@ -42,6 +42,7 @@ mod render;
 mod server_app;
 mod tools;
 mod prefs;
+mod snap;
 mod splash;
 mod ui;
 mod install;
