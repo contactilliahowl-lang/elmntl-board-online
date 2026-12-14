@@ -36,10 +36,11 @@ pub const LINK_COLOR: [u8; 3] = [0xb4, 0x5c, 0xff];
 /// 0.6.16 show letters in that colour.
 const SOLID: u8 = 254;
 /// What the circles above a note offer: the usual see-through one, then solid ones.
-pub const COLORS: [[u8; 4]; 7] = [
+pub const COLORS: [[u8; 4]; 8] = [
     DEFAULT_COLOR,
     [0xf5, 0xf5, 0xf5, SOLID],
     [0xff, 0xd8, 0x4d, SOLID],
+    [0xff, 0x8a, 0x3d, SOLID],
     [0xe8, 0x48, 0x3f, SOLID],
     [0x4f, 0xc2, 0x7a, SOLID],
     [0x5b, 0x9d, 0xff, SOLID],

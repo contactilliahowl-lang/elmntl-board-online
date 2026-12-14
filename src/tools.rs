@@ -100,7 +100,7 @@ fn box_handle(min: DVec2, max: DVec2, p: DVec2, scale: f64) -> Option<(i8, i8)> 
 }
 
 impl App {
-    fn cmd(&self) -> bool {
+    pub(crate) fn cmd(&self) -> bool {
         if cfg!(target_os = "macos") { self.mods.super_key() } else { self.mods.control_key() }
     }
 

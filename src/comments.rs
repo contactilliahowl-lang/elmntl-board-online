@@ -234,6 +234,25 @@ const CARD_W: f32 = 240.0;
 const CARD_GAP: f32 = 8.0;
 const CARD_FILL: Color32 = Color32::from_rgba_premultiplied(0x1c, 0x1c, 0x21, 0xf0);
 const DELETE_RED: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
+/// Zoomed out so far that what a comment is on is smaller than this (points): it fades away.
+const SHOW_PT: f64 = 120.0;
+const FADE_SECS: f32 = 0.25;
+const TEXT_PT: f32 = 14.0;
+
+/// The text with its links (as in notes), wrapped to the card.
+fn text_job(text: &str, ppp: f32) -> egui::text::LayoutJob {
+    let [r, g, b] = crate::notes::LINK_COLOR;
+    let mut job = crate::ui::note_job(text, egui::FontId::proportional(TEXT_PT), Color32::WHITE, Color32::from_rgb(r, g, b), ppp);
+    job.wrap.max_width = CARD_W - 24.0;
+    job
+}
+
+/// The link at a byte of the text (www. ones open as https).
+fn link_at(text: &str, at: usize) -> Option<String> {
+    let r = crate::notes::links(text).into_iter().find(|r| r.contains(&at))?;
+    let link = &text[r];
+    Some(if link.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("www.")) { format!("https://{link}") } else { link.to_string() })
+}
 
 /// The comments: each area as a dashed box and its card beside it; the one being written with
 /// its text box and the delete button. Cards are under the rest of the HUD.
@@ -248,7 +267,7 @@ pub fn draw(app: &mut App, ctx: &egui::Context, ppp: f64) {
     // The box being drawn with the tool.
     if let Drag::Comment { start, current } = &app.tool.drag {
         let r = Rect::from_two_pos(Pos2::new((start.x / ppp) as f32, (start.y / ppp) as f32), Pos2::new((current.x / ppp) as f32, (current.y / ppp) as f32));
-        dashed_box(&painter, r);
+        dashed_box(&painter, r, 1.0);
     }
 
     let editing = app.comment_edit.as_ref().map(|e| e.id);
@@ -260,21 +279,31 @@ pub fn draw(app: &mut App, ctx: &egui::Context, ppp: f64) {
         list.push((None, Arc::new(c), ed.area.0, ed.area.1));
     }
     let mut open: Option<ItemId> = None;
+    let mut follow: Option<String> = None;
+    let cmd = app.cmd();
     let mut done = false;
     let mut delete = false;
     for (id, c, min, max) in list {
         let area = Rect::from_two_pos(to_screen(app, min), to_screen(app, max));
         let at = Pos2::new(area.right() + CARD_GAP, area.top());
         let mine = editing == Some(id);
+        let area_id = egui::Id::unique(("comment", id));
+        // Zoomed far out (what it's on is small): it fades away, and back in closer.
+        let on = c.owner.and_then(|o| app.board.get(o)).map_or(max - min, |o| o.size).max_element() * app.camera.zoom / ppp;
+        let t = ctx.animate_bool_with_time(area_id.with("shown"), mine || on >= SHOW_PT, FADE_SECS);
+        if t <= 0.0 {
+            continue;
+        }
         // (Off screen: a card reaches CARD_W to the right, and some way down.)
         if !mine && !screen.intersects(Rect::from_min_max(area.min, Pos2::new(at.x + CARD_W, area.max.y.max(at.y + 200.0)))) {
             continue;
         }
-        dashed_box(&painter, area);
-        let area_id = egui::Id::unique(("comment", id));
+        dashed_box(&painter, area, t);
         // (A card takes its clicks: they don't reach the board. Double-click: edit.)
-        let sense = if mine { egui::Sense::hover() } else { egui::Sense::click() };
+        let sense = if mine || t < 1.0 { egui::Sense::hover() } else { egui::Sense::click() };
+        let mut text_at: Option<(Pos2, Arc<egui::Galley>)> = None;
         let shown = egui::Area::new(area_id).fixed_pos(at).constrain(false).order(egui::Order::Background).sense(sense).show(ctx, |ui| {
+            ui.multiply_opacity(t);
             egui::Frame::new().fill(CARD_FILL).corner_radius(10.0).inner_margin(egui::Margin::symmetric(12, 9)).show(ui, |ui| {
                 ui.set_max_width(CARD_W - 24.0);
                 ui.horizontal(|ui| {
@@ -291,9 +320,13 @@ pub fn draw(app: &mut App, ctx: &egui::Context, ppp: f64) {
                     if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
                         done = true;
                     }
+                    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+                        ui.ctx().fonts_mut(|f| f.layout_job(text_job(buf.as_str(), ppp as f32)))
+                    };
                     let resp = ui.add(
                         egui::TextEdit::multiline(&mut ed.text)
-                            .font(egui::FontId::proportional(14.0))
+                            .layouter(&mut layouter)
+                            .font(egui::FontId::proportional(TEXT_PT))
                             .text_color(Color32::WHITE)
                             .frame(egui::Frame::NONE)
                             .desired_width(CARD_W - 24.0)
@@ -309,7 +342,9 @@ pub fn draw(app: &mut App, ctx: &egui::Context, ppp: f64) {
                         done = true;
                     }
                 } else {
-                    ui.add(egui::Label::new(egui::RichText::new(c.text.as_str()).size(14.0).color(Color32::WHITE)).wrap());
+                    let (pos, galley, _) = egui::Label::new(text_job(&c.text, ppp as f32)).selectable(false).layout_in_ui(ui);
+                    ui.painter().galley(pos, galley.clone(), Color32::WHITE);
+                    text_at = Some((pos, galley));
                 }
             })
         });
@@ -317,6 +352,15 @@ pub fn draw(app: &mut App, ctx: &egui::Context, ppp: f64) {
         if !mine {
             if shown.response.double_clicked() {
                 open = id;
+            }
+            // Ctrl+click on a link opens it (as on notes).
+            if cmd
+                && shown.response.clicked()
+                && let (Some(p), Some((pos, galley))) = (shown.response.interact_pointer_pos(), &text_at)
+            {
+                let ch = galley.cursor_from_pos(p - *pos).index.0;
+                let byte = c.text.char_indices().nth(ch).map_or(c.text.len(), |(i, _)| i);
+                follow = link_at(&c.text, byte).or(follow);
             }
             continue;
         }
@@ -344,11 +388,14 @@ pub fn draw(app: &mut App, ctx: &egui::Context, ppp: f64) {
     if let Some(id) = open {
         app.edit_comment(id);
     }
+    if let Some(url) = follow {
+        app.open_link(&url);
+    }
 }
 
 /// The commented area: a white dashed box with rounded corners (on a dark one, so it shows on
 /// light pictures too).
-fn dashed_box(painter: &egui::Painter, r: Rect) {
+fn dashed_box(painter: &egui::Painter, r: Rect, t: f32) {
     let rad = 6.0f32.min(r.width() / 2.0).min(r.height() / 2.0);
     let mut pts = Vec::with_capacity(24);
     let corners = [(r.right_top() + Vec2::new(-rad, rad), -90.0f32), (r.right_bottom() + Vec2::new(-rad, -rad), 0.0), (r.left_bottom() + Vec2::new(rad, -rad), 90.0), (r.left_top() + Vec2::new(rad, rad), 180.0)];
@@ -359,8 +406,8 @@ fn dashed_box(painter: &egui::Painter, r: Rect) {
         }
     }
     pts.push(pts[0]);
-    painter.extend(egui::Shape::dashed_line(&pts, Stroke::new(3.0, Color32::from_black_alpha(70)), 6.0, 4.0));
-    painter.extend(egui::Shape::dashed_line(&pts, Stroke::new(1.5, Color32::WHITE), 6.0, 4.0));
+    painter.extend(egui::Shape::dashed_line(&pts, Stroke::new(3.0, Color32::from_black_alpha(70).gamma_multiply(t)), 6.0, 4.0));
+    painter.extend(egui::Shape::dashed_line(&pts, Stroke::new(1.5, Color32::WHITE.gamma_multiply(t)), 6.0, 4.0));
 }
 
 /// A bin (as on the other delete buttons).

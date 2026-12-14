@@ -1255,7 +1255,7 @@ fn draw_guides(app: &App, ctx: &egui::Context, ppp: f64) {
             _ => (DVec2::new(g.line.from, g.line.at), DVec2::new(g.line.to, g.line.at)),
         };
         let (a, b) = (pt(app.camera.world_to_screen(a), ppp), pt(app.camera.world_to_screen(b), ppp));
-        painter.line_segment([a, b], Stroke::new(1.0, theme::LILAC));
+        painter.line_segment([a, b], Stroke::new(1.0, theme::LILAC.gamma_multiply(0.4)));
     }
 }
 
@@ -2054,7 +2054,7 @@ fn draw_crop(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
 // ---------------------------------------------------------------------------
 
 /// A note's text, never wrapped, with its links as the finished note shows them.
-fn note_job(text: &str, font: egui::FontId, color: Color32, link: Color32, ppp: f32) -> egui::text::LayoutJob {
+pub(crate) fn note_job(text: &str, font: egui::FontId, color: Color32, link: Color32, ppp: f32) -> egui::text::LayoutJob {
     let line = Stroke::new(notes::link_line(font.size * ppp) / ppp, link);
     let plain = egui::TextFormat::simple(font.clone(), color);
     let linked = egui::TextFormat { underline: line, ..egui::TextFormat::simple(font, link) };
@@ -2119,7 +2119,12 @@ fn draw_note_editor(app: &mut App, ctx: &egui::Context, ppp: f64, actions: &mut 
     area.show(ctx, |ui| {
         ui.painter().rect_filled(rect, 0.0, back);
         if look.fill.is_some() {
-            ui.visuals_mut().text_cursor.stroke.color = color;
+            // On a coloured note the lilac selection can't be read: a darker or lighter shade
+            // of the note, the letters stay as they are.
+            let v = ui.visuals_mut();
+            v.text_cursor.stroke.color = color;
+            v.selection.bg_fill = if look.ink[0] > 128 { Color32::from_white_alpha(80) } else { Color32::from_black_alpha(50) };
+            v.selection.stroke.color = color;
         }
         ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.5, ACCENT), StrokeKind::Outside);
         // (The text goes on to the right edge: room for the text cursor.)
