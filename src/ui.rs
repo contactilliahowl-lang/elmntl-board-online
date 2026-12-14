@@ -902,7 +902,7 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         ("Delete".into(), "Delete selection"),
         ("T".into(), "New note (or edit the selected note)"),
         ("R".into(), "Storyboard frame: click to place it (Shift+click: several)"),
-        (format!("{cmd}+drag on a frame"), "Select what's on it"),
+        (format!("{cmd}+drag a box"), "Select frames only"),
         ("B".into(), "Pen: Shift = straight line, Alt+click = pick its colour"),
         ("E".into(), "Eraser: takes away whole lines"),
         (format!("{cmd}+scroll (pen / eraser)"), "Its size"),

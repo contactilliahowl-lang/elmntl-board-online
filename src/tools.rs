@@ -262,7 +262,7 @@ impl App {
         let world = self.camera.screen_to_world(self.cursor);
         let shift = self.mods.shift_key();
         let mut hit = self.board.hit_test(world, 4.0 * self.window.scale_factor() / self.camera.zoom);
-        // Ctrl+drag on a frame: a box to select what's on it.
+        // Ctrl+drag on a frame: a box that picks frames first (`frames::box_pick`).
         if self.cmd() && hit.is_some_and(|id| self.board.get(id).is_some_and(|it| it.is_frame())) {
             hit = None;
         }
@@ -393,11 +393,12 @@ impl App {
                 let a = self.camera.screen_to_world(*start);
                 let b = self.camera.screen_to_world(p);
                 let (a, b) = (a.min(b), a.max(b));
-                let mut hits = self.board.query_rect(a, b);
-                // A frame only when all of it is in the box, or what's on it couldn't be selected.
-                hits.retain(|id| self.board.get(*id).is_none_or(|it| !it.is_frame() || (it.pos.cmpge(a).all() && it.max().cmple(b).all())));
+                let hits: HashSet<ItemId> = self.board.query_rect(a, b).into_iter().collect();
+                let touched: Vec<&Item> = self.board.items().iter().filter(|it| hits.contains(&it.id)).collect();
+                // Ctrl (pressed or let go during the drag): frames first.
+                let picked = crate::frames::box_pick(&touched, a, b, cmd);
                 self.selection = base.clone();
-                self.selection.extend(hits);
+                self.selection.extend(picked);
             }
         }
     }

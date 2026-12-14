@@ -96,6 +96,22 @@ pub fn with_contents(items: &[Item], ids: &HashSet<ItemId>) -> HashSet<ItemId> {
     out
 }
 
+/// What a selection box from `a` to `b` picks of the items it touches. Plainly: all of them,
+/// a frame only when all of it is inside (or what's on it couldn't be selected). Ctrl
+/// (`frames_first`): only frames as soon as it touches one, even just its edge.
+pub fn box_pick(touched: &[&Item], a: DVec2, b: DVec2, frames_first: bool) -> Vec<ItemId> {
+    let frames_only = frames_first && touched.iter().any(|it| it.is_frame());
+    touched
+        .iter()
+        .filter(|it| match (it.is_frame(), frames_only) {
+            (true, true) => true,
+            (true, false) => it.pos.cmpge(a).all() && it.max().cmple(b).all(),
+            (false, only) => !only,
+        })
+        .map(|it| it.id)
+        .collect()
+}
+
 /// The frame `it` lies on (its middle is on the frame, and it isn't much bigger than it).
 /// `frames` in draw order.
 pub fn frame_of(frames: &[&Item], it: &Item) -> Option<ItemId> {
@@ -177,6 +193,22 @@ mod tests {
             item(5, SOLID_MEDIA, 2040.0, 1190.0, SIZE),
         ];
         assert_eq!(in_order(&items).iter().map(|it| it.id).collect::<Vec<_>>(), [3, 1, 2, 5]);
+    }
+
+    #[test]
+    fn ctrl_box_prefers_frames() {
+        let small = DVec2::new(200.0, 100.0);
+        let items = [item(1, SOLID_MEDIA, 0.0, 0.0, SIZE), item(2, 7, 100.0, 100.0, small), item(3, 7, -500.0, 0.0, small)];
+        let all: Vec<&Item> = items.iter().collect();
+        // A box over the photo beside it and the frame's left edge.
+        let (a, b) = (DVec2::new(-600.0, -50.0), DVec2::new(400.0, 400.0));
+        assert_eq!(box_pick(&all, a, b, false), [2, 3]); // (the frame isn't all inside)
+        assert_eq!(box_pick(&all, a, b, true), [1]);
+        // No frame touched: as usual.
+        assert_eq!(box_pick(&all[2..], a, b, true), [3]);
+        // All of the frame inside: plain boxes take it too.
+        let (a, b) = (DVec2::new(-600.0, -50.0), DVec2::new(2000.0, 1200.0));
+        assert_eq!(box_pick(&all, a, b, false), [1, 2, 3]);
     }
 
     #[test]
