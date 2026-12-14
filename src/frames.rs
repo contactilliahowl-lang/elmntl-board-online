@@ -129,6 +129,9 @@ pub fn frame_of(frames: &[&Item], it: &Item) -> Option<ItemId> {
     frames.iter().rev().find(|f| inside(mid, (f.pos, f.size)) && it.size.cmple(f.size * 1.5).all()).map(|f| f.id)
 }
 
+/// Frames narrower than this on screen (points) show no name.
+pub const NAME_FROM_PT: f64 = 70.0;
+
 impl App {
     pub fn set_frame_tool(&mut self, on: bool) {
         self.tool.frame = on;
@@ -139,6 +142,20 @@ impl App {
             self.selection.clear();
         }
         self.window.request_redraw();
+    }
+
+    /// The frame whose name ("01" above its top left corner, see `ui::draw_frames`) is at a
+    /// screen point: pressing it picks the frame, as in Figma.
+    pub fn frame_name_at(&self, p: DVec2) -> Option<ItemId> {
+        let ppp = self.egui_ctx.pixels_per_point() as f64;
+        let at = p / ppp;
+        in_order(self.board.items()).iter().rev().find_map(|f| {
+            let min = self.camera.world_to_screen(f.pos) / ppp;
+            let w = f.size.x * self.camera.zoom / ppp;
+            // (The name shows from 70 points wide; it's about 20 wide, 13 high, 8 above.)
+            let on = w >= NAME_FROM_PT && (min.x - 3.0..=min.x + 30.0).contains(&at.x) && (min.y - 26.0..=min.y - 3.0).contains(&at.y);
+            on.then_some(f.id)
+        })
     }
 
     /// Where the frame tool would put a frame now.

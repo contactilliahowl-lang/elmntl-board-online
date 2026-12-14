@@ -1318,7 +1318,7 @@ fn draw_frames(app: &App, ctx: &egui::Context, ppp: f64) {
     let screen = ctx.content_rect().expand(30.0);
     for (i, f) in crate::frames::in_order(app.board.items()).iter().enumerate() {
         let r = on_screen(f.pos, f.size);
-        if r.width() < 70.0 || !screen.intersects(r) {
+        if (r.width() as f64) < crate::frames::NAME_FROM_PT || !screen.intersects(r) {
             continue;
         }
         painter.text(r.min - Vec2::new(0.0, 8.0), Align2::LEFT_BOTTOM, format!("{:02}", i + 1), theme::rubik(13.0), theme::WHITE);

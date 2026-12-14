@@ -292,6 +292,10 @@ impl App {
         if self.cmd() && hit.is_some_and(|id| self.board.get(id).is_some_and(|it| it.is_frame())) {
             hit = None;
         }
+        // A frame's name picks the frame (as in Figma), also over what's above it.
+        if let Some(id) = self.frame_name_at(self.cursor) {
+            hit = Some(id);
+        }
 
         // A thin line is hard to hit: when lines are selected, their whole box drags them.
         if hit.is_none() && !shift && !self.cmd() && self.board.items().iter().any(|it| it.stroke.is_some() && self.selection.contains(&it.id))
