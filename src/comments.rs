@@ -57,8 +57,14 @@ impl Comment {
 }
 
 /// Of `items` (the things a new comment's box `min`..`max` touches, in draw order): the one it
-/// overlaps most (share of the box; ties: the one on top). None when it overlaps nothing.
+/// overlaps most (share of the box; ties: the one on top). None when it overlaps nothing. Pen
+/// lines only when there's nothing else (their box is often much bigger than the line).
 pub fn owner_of(items: &[&Item], min: DVec2, max: DVec2) -> Option<ItemId> {
+    let solid: Vec<&Item> = items.iter().copied().filter(|it| it.stroke.is_none()).collect();
+    best_overlap(if solid.is_empty() { items } else { &solid }, min, max)
+}
+
+fn best_overlap(items: &[&Item], min: DVec2, max: DVec2) -> Option<ItemId> {
     let area = ((max - min).x * (max - min).y).max(1e-9);
     let mut best: Option<(f64, ItemId)> = None;
     for it in items.iter().filter(|it| !it.is_comment()) {
@@ -228,6 +234,17 @@ impl App {
     }
 }
 
+impl App {
+    /// The comment card (or its delete button) at a screen point: whether it's the one being
+    /// typed in. Clicks there don't reach the board (cards are under the rest of the HUD, where
+    /// egui doesn't keep the mouse to itself).
+    pub fn comment_card_at(&self, p: DVec2) -> Option<bool> {
+        let ppp = self.egui_ctx.pixels_per_point() as f64;
+        let at = Pos2::new((p.x / ppp) as f32, (p.y / ppp) as f32);
+        self.comment_cards.iter().rev().find(|(r, _)| r.contains(at)).map(|(_, typing)| *typing)
+    }
+}
+
 /// Shown for someone who didn't pick a colour (the preferences' lilac).
 const DEFAULT_COLOR: [u8; 3] = [0xc2, 0xbc, 0xff];
 const CARD_W: f32 = 240.0;
@@ -236,6 +253,7 @@ const CARD_FILL: Color32 = Color32::from_rgba_premultiplied(0x1c, 0x1c, 0x21, 0x
 const DELETE_RED: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
 /// Zoomed out so far that what a comment is on is smaller than this (points): it fades away.
 const SHOW_PT: f64 = 120.0;
+const SHOW_FREE_PT: f64 = 24.0;
 const FADE_SECS: f32 = 0.25;
 const TEXT_PT: f32 = 14.0;
 
@@ -281,6 +299,9 @@ pub fn draw(app: &mut App, ctx: &egui::Context, ppp: f64) {
     let mut open: Option<ItemId> = None;
     let mut follow: Option<String> = None;
     let cmd = app.cmd();
+    app.comment_cards.clear();
+    app.comment_link = false;
+    let hover = ctx.pointer_hover_pos();
     let mut done = false;
     let mut delete = false;
     for (id, c, min, max) in list {
@@ -289,8 +310,10 @@ pub fn draw(app: &mut App, ctx: &egui::Context, ppp: f64) {
         let mine = editing == Some(id);
         let area_id = egui::Id::unique(("comment", id));
         // Zoomed far out (what it's on is small): it fades away, and back in closer.
-        let on = c.owner.and_then(|o| app.board.get(o)).map_or(max - min, |o| o.size).max_element() * app.camera.zoom / ppp;
-        let t = ctx.animate_bool_with_time(area_id.with("shown"), mine || on >= SHOW_PT, FADE_SECS);
+        // (One on nothing: its own box, which may be small.)
+        let owner = c.owner.and_then(|o| app.board.get(o)).map(|o| o.size);
+        let big = owner.unwrap_or(max - min).max_element() * app.camera.zoom / ppp >= if owner.is_some() { SHOW_PT } else { SHOW_FREE_PT };
+        let t = ctx.animate_bool_with_time(area_id.with("shown"), mine || big, FADE_SECS);
         if t <= 0.0 {
             continue;
         }
@@ -349,24 +372,31 @@ pub fn draw(app: &mut App, ctx: &egui::Context, ppp: f64) {
             })
         });
         let card = shown.response.rect;
+        app.comment_cards.push((card, mine));
         if !mine {
             if shown.response.double_clicked() {
                 open = id;
             }
             // Ctrl+click on a link opens it (as on notes).
             if cmd
-                && shown.response.clicked()
-                && let (Some(p), Some((pos, galley))) = (shown.response.interact_pointer_pos(), &text_at)
+                && let (Some(p), Some((pos, galley))) = (hover.filter(|p| card.contains(*p)), &text_at)
+                && galley.rect.translate(pos.to_vec2()).contains(p)
             {
                 let ch = galley.cursor_from_pos(p - *pos).index.0;
                 let byte = c.text.char_indices().nth(ch).map_or(c.text.len(), |(i, _)| i);
-                follow = link_at(&c.text, byte).or(follow);
+                if let Some(link) = link_at(&c.text, byte) {
+                    app.comment_link = true;
+                    if shown.response.clicked() {
+                        follow = Some(link);
+                    }
+                }
             }
             continue;
         }
         // The delete button, left of the card.
         let size = 30.0;
         let at = Pos2::new(card.left() - CARD_GAP - size, card.top());
+        app.comment_cards.push((Rect::from_min_size(at, Vec2::splat(size)), false));
         egui::Area::new(area_id.with("delete")).fixed_pos(at).constrain(false).order(egui::Order::Background).show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
             let fill = if resp.hovered() { DELETE_RED.gamma_multiply(1.15) } else { DELETE_RED };

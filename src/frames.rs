@@ -112,9 +112,19 @@ pub fn box_pick(touched: &[&Item], a: DVec2, b: DVec2, frames_first: bool) -> Ve
         .collect()
 }
 
-/// The frame `it` lies on (its middle is on the frame, and it isn't much bigger than it).
-/// `frames` in draw order.
+/// The frame `it` lies on (its middle is on the frame, and it isn't much bigger than it; a pen
+/// line: most of its length is on it). `frames` in draw order.
 pub fn frame_of(frames: &[&Item], it: &Item) -> Option<ItemId> {
+    if let Some(s) = &it.stroke {
+        let pts = s.world(it.pos, it.size);
+        let parts: Vec<(DVec2, f64)> = pts.windows(2).map(|w| ((w[0] + w[1]) * 0.5, w[0].distance(w[1]))).collect();
+        let all: f64 = parts.iter().map(|p| p.1).sum();
+        if all <= 0.0 {
+            return pts.first().and_then(|p| frames.iter().rev().find(|f| inside(*p, (f.pos, f.size)))).map(|f| f.id);
+        }
+        let on = |f: &Item| parts.iter().filter(|p| inside(p.0, (f.pos, f.size))).map(|p| p.1).sum::<f64>();
+        return frames.iter().rev().find(|f| on(f) > 0.5 * all).map(|f| f.id);
+    }
     let mid = it.pos + it.size * 0.5;
     frames.iter().rev().find(|f| inside(mid, (f.pos, f.size)) && it.size.cmple(f.size * 1.5).all()).map(|f| f.id)
 }
@@ -194,6 +204,22 @@ mod tests {
             item(5, SOLID_MEDIA, 2040.0, 1190.0, SIZE),
         ];
         assert_eq!(in_order(&items).iter().map(|it| it.id).collect::<Vec<_>>(), [3, 1, 2, 5]);
+    }
+
+    #[test]
+    fn a_big_line_is_on_the_frame_most_of_it_is_on() {
+        let frame = item(1, SOLID_MEDIA, 0.0, 0.0, SIZE);
+        let line = |pts: &[(f64, f64)]| {
+            let pts: Vec<DVec2> = pts.iter().map(|&(x, y)| DVec2::new(x, y)).collect();
+            let (pos, size, s) = crate::draw::make(&pts, 4.0, 0.5);
+            Item { id: 2, media: SOLID_MEDIA, pos, size, color: [1.0; 3], note: None, crop: None, stroke: Some(std::sync::Arc::new(s)), comment: None }
+        };
+        // Much bigger than the frame, but mostly on it.
+        let big = line(&[(-2500.0, 500.0), (-2000.0, 500.0), (100.0, 500.0), (1800.0, 300.0), (1800.0, 900.0), (100.0, 900.0), (100.0, 1500.0)]);
+        assert_eq!(frame_of(&[&frame], &big), Some(1));
+        // Mostly beside it.
+        let off = line(&[(-3000.0, 500.0), (-100.0, 500.0), (300.0, 500.0)]);
+        assert_eq!(frame_of(&[&frame], &off), None);
     }
 
     #[test]

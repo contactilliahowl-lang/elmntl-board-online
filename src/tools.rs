@@ -210,6 +210,9 @@ impl App {
 
     fn on_left_press(&mut self) {
         self.motion.stop_glide();
+        if self.comment_card_at(self.cursor).is_some() {
+            return; // (a comment's card: egui has the click)
+        }
         if self.space_down {
             self.tool.drag = Drag::Pan { last: self.cursor };
             return;

@@ -525,7 +525,8 @@ impl App {
                 "sel" => {
                     let mut ids: Vec<ItemId> = self.board.items().iter().map(|it| it.id).collect();
                     ids.sort();
-                    self.selection = arg.parse::<usize>().ok().and_then(|n| ids.get(n)).into_iter().copied().collect();
+                    // ("0,2": several)
+                    self.selection = arg.split(',').filter_map(|n| ids.get(n.parse::<usize>().ok()?)).copied().collect();
                 }
                 "delete" => self.delete_selection(),
                 "undo" => {

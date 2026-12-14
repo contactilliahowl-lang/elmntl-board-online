@@ -166,7 +166,7 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
 }
 
 /// "Make it pretty": the rows as they are, each box (but `fixed` ones) scaled to its row's
-/// middle height (ratio kept), and one gap everywhere, across and down: the average one they
+/// tallest one (ratio kept), and one gap everywhere, across and down: the average one they
 /// had (at least 0; when everything overlaps, 5 % of the boxes' height). Starts at the
 /// selection's top left. Pressing it again changes nothing.
 fn tidy(rects: &[Rect], fixed: &[bool]) -> Vec<Rect> {
@@ -193,7 +193,7 @@ fn tidy(rects: &[Rect], fixed: &[bool]) -> Vec<Rect> {
     let mut out = rects.to_vec();
     let mut y = start.y;
     for (row, hs) in rows.iter().zip(heights) {
-        let target = median(hs);
+        let target = hs.into_iter().reduce(f64::max);
         let mut x = start.x;
         let mut row_h: f64 = 0.0;
         for &i in row {
@@ -334,13 +334,13 @@ mod tests {
         ];
         let m = tidied(&rs);
         let g = (20.0 + 40.0 + 25.0 + 0.0) / 4.0;
-        // Row 1: middle height 100 -> the 150 one shrinks to 200 x 100. Starts at (0, -5).
-        assert!(near(m[0], r(0.0, -5.0, 100.0, 100.0)), "{:?}", m[0]);
-        assert!(near(m[1], r(100.0 + g, -5.0, 200.0, 100.0)), "{:?}", m[1]);
-        assert!(near(m[2], r(300.0 + 2.0 * g, -5.0, 100.0, 100.0)), "{:?}", m[2]);
-        // Row 2: middle of 80 and 120 = 100, one gap below row 1.
-        assert!(near(m[3], r(0.0, 95.0 + g, 125.0, 100.0)), "{:?}", m[3]);
-        assert!(near(m[4], r(125.0 + g, 95.0 + g, 100.0 / 1.2, 100.0)), "{:?}", m[4]);
+        // Row 1: tallest 150 -> the 100 ones grow to 150 x 150. Starts at (0, -5).
+        assert!(near(m[0], r(0.0, -5.0, 150.0, 150.0)), "{:?}", m[0]);
+        assert!(near(m[1], r(150.0 + g, -5.0, 300.0, 150.0)), "{:?}", m[1]);
+        assert!(near(m[2], r(450.0 + 2.0 * g, -5.0, 150.0, 150.0)), "{:?}", m[2]);
+        // Row 2: tallest 120, one gap below row 1.
+        assert!(near(m[3], r(0.0, 145.0 + g, 150.0, 120.0)), "{:?}", m[3]);
+        assert!(near(m[4], r(150.0 + g, 145.0 + g, 100.0, 120.0)), "{:?}", m[4]);
     }
 
     #[test]

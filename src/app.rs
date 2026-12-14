@@ -205,7 +205,7 @@ pub struct App {
     pub window: Arc<Window>,
     pub gpu: Gpu,
     pub renderer: Renderer,
-    egui_ctx: egui::Context,
+    pub(crate) egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
     /// Frosted glass behind HUD panels (None if the GPU surface can't be sampled).
@@ -291,6 +291,10 @@ pub struct App {
     pub editing: Option<NoteEdit>,
     /// A comment being written (`comments`).
     pub comment_edit: Option<crate::comments::CommentEdit>,
+    /// Where comment cards are on screen (points), and whether it's the one being typed in;
+    /// the mouse is on a link in one with Ctrl held.
+    pub comment_cards: Vec<(egui::Rect, bool)>,
+    pub comment_link: bool,
     pub fps: f32,
     /// Slowest frame in the last second (ms) — shows stutters the fps average hides.
     pub worst_ms: f32,
@@ -308,6 +312,9 @@ pub struct App {
     tab_fade: Option<TabFade>,
     /// Ctrl+C of an image running in the background (message when done).
     copy_rx: Option<Receiver<Result<String, String>>>,
+    /// Copied board things (pen lines, frames, several at once), and the text put on the
+    /// clipboard for them: pasted while that text is still there.
+    clip: Option<(String, Vec<Item>)>,
     crop_hook_done: bool,
     /// Downloaded grids still waiting for videos' real shapes.
     grids: Vec<GridBatch>,
@@ -480,6 +487,8 @@ impl App {
             note_view: ((DVec2::ZERO, 0.0), Instant::now()),
             editing: None,
             comment_edit: None,
+            comment_cards: Vec::new(),
+            comment_link: false,
             fps: 60.0,
             worst_ms: 0.0,
             worst_window: (Instant::now(), 0.0),
@@ -493,6 +502,7 @@ impl App {
             tab_fade: None,
             motion: crate::tools::Motion::new(),
             copy_rx: None,
+            clip: None,
             fade_start: HashMap::new(),
             last_fade: Instant::now(),
             last_frame: Instant::now(),
@@ -2216,6 +2226,18 @@ impl App {
     /// (transparency kept: Windows gets PNG + DIBv5). A selected note copies its text.
     /// With several selected, the one on top is copied.
     pub fn copy_selection(&mut self) {
+        // Pen lines, frames and several things at once: kept here, to paste on any board.
+        let ids = crate::frames::with_contents(self.board.items(), &self.selection);
+        let items: Vec<Item> = self.board.items().iter().filter(|it| ids.contains(&it.id) && !it.is_comment()).cloned().collect();
+        let one_picture = items.len() == 1 && items[0].stroke.is_none() && !items[0].is_frame();
+        if !items.is_empty() && !one_picture {
+            let tag = format!("ELMNTL Board items {:016x}", crate::online::random_u64());
+            let ok = arboard::Clipboard::new().and_then(|mut cb| cb.set_text(tag.clone())).is_ok();
+            let n = items.len();
+            self.clip = Some((tag, items));
+            self.set_status(if !ok { "Couldn't reach the clipboard".to_string() } else if n == 1 { "Copied".to_string() } else { format!("Copied {n} things") });
+            return;
+        }
         let top = self.board.items().iter().rev().find(|it| self.selection.contains(&it.id)).cloned();
         let Some(it) = top else { return };
         if let Some(note) = &it.note {
@@ -2259,6 +2281,27 @@ impl App {
         self.set_status(status);
     }
 
+    /// Copied board things, around the mouse (in their order, selected).
+    fn paste_items(&mut self, items: Vec<Item>) {
+        let items: Vec<Item> = items.into_iter().filter(|it| it.media == SOLID_MEDIA || it.note.is_some() || self.media.get(it.media).is_some()).collect();
+        let (min, max) = items.iter().fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(a, b), it| (a.min(it.pos), b.max(it.max())));
+        if items.is_empty() || !min.is_finite() {
+            return;
+        }
+        let offset = self.drop_anchor(None) - (min + max) * 0.5;
+        self.board.checkpoint();
+        self.selection.clear();
+        for mut it in items {
+            it.pos += offset;
+            let id = self.board.push_item(it);
+            self.selection.insert(id);
+        }
+        if self.board.items().iter().any(Item::is_frame) {
+            self.board.bring_to_front(&HashSet::new()); // (frames go below the rest)
+        }
+        self.window.request_redraw();
+    }
+
     pub fn paste(&mut self) {
         let Ok(mut cb) = arboard::Clipboard::new() else {
             self.set_status("Clipboard not available");
@@ -2274,6 +2317,11 @@ impl App {
             return;
         }
         if let Ok(text) = cb.get_text() {
+            if let Some((_, items)) = self.clip.as_ref().filter(|(tag, _)| *tag == text) {
+                let items = items.clone();
+                self.paste_items(items);
+                return;
+            }
             let paths: Vec<PathBuf> = text
                 .lines()
                 .map(|l| l.trim().trim_matches('"').trim_start_matches("file://"))

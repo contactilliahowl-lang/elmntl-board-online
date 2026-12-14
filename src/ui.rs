@@ -941,7 +941,8 @@ fn cursor_icon(app: &App, over_hud: bool) -> CursorIcon {
         _ if app.tool.pen.is_some() && !over_hud => CursorIcon::None,
         _ if app.tool.pen.is_some() => CursorIcon::Default,
         _ if app.tool.frame || app.tool.comment => CursorIcon::Crosshair,
-        _ if app.link_at(app.cursor).is_some() => CursorIcon::PointingHand,
+        _ if app.link_at(app.cursor).is_some() || app.comment_link => CursorIcon::PointingHand,
+        _ if let Some(typing) = app.comment_card_at(app.cursor) => if typing { CursorIcon::Text } else { CursorIcon::Default },
         _ => app.handle_at(app.cursor).or_else(|| app.crop_side_at(app.cursor)).map_or(CursorIcon::Default, side_icon),
     }
 }
@@ -1255,7 +1256,9 @@ fn draw_guides(app: &App, ctx: &egui::Context, ppp: f64) {
             _ => (DVec2::new(g.line.from, g.line.at), DVec2::new(g.line.to, g.line.at)),
         };
         let (a, b) = (pt(app.camera.world_to_screen(a), ppp), pt(app.camera.world_to_screen(b), ppp));
-        painter.line_segment([a, b], Stroke::new(1.0, theme::LILAC.gamma_multiply(0.4)));
+        // Half see-through, on a soft dark edge so it shows on pictures too.
+        painter.line_segment([a, b], Stroke::new(3.0, Color32::from_black_alpha(60)));
+        painter.line_segment([a, b], Stroke::new(1.0, theme::LILAC.gamma_multiply(0.5)));
     }
 }
 
