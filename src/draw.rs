@@ -139,6 +139,78 @@ pub fn screen_points(pts: impl Iterator<Item = DVec2>, to_screen: impl Fn(DVec2)
 pub enum Pen {
     Draw,
     Erase,
+    /// Shapes: drawn as pen lines (so they save, travel and erase like them).
+    Rect,
+    Ellipse,
+    Arrow,
+}
+
+impl Pen {
+    /// It makes lines (in the pen's colour and size).
+    pub fn draws(self) -> bool {
+        self != Pen::Erase
+    }
+
+    pub fn shape(self) -> bool {
+        matches!(self, Pen::Rect | Pen::Ellipse | Pen::Arrow)
+    }
+}
+
+/// The line of a shape dragged from `a` to `b` (world units): a rectangle with corners
+/// rounded by `round`, an ellipse, or an arrow with a head for a line `width` wide. `even`
+/// (Shift): a square, a circle, an arrow at a multiple of 45 degrees.
+pub fn shape_points(pen: Pen, a: DVec2, b: DVec2, round: f64, width: f64, even: bool) -> Vec<DVec2> {
+    use std::f64::consts::{FRAC_PI_4, PI};
+    let mut d = b - a;
+    if even && pen != Pen::Arrow {
+        let s = d.x.abs().max(d.y.abs());
+        d = DVec2::new(s.copysign(d.x), s.copysign(d.y));
+    }
+    let (min, max) = (a.min(a + d), a.max(a + d));
+    let arc = |out: &mut Vec<DVec2>, c: DVec2, r: DVec2, from: f64, n: usize| {
+        for k in 0..=n {
+            let t = from + 0.5 * PI * k as f64 / n as f64;
+            out.push(c + DVec2::new(t.cos(), t.sin()) * r);
+        }
+    };
+    match pen {
+        Pen::Arrow => {
+            if even {
+                let t = (d.y.atan2(d.x) / FRAC_PI_4).round() * FRAC_PI_4;
+                d = DVec2::new(t.cos(), t.sin()) * d.length();
+            }
+            let (b, len) = (a + d, d.length());
+            if len < 1e-9 {
+                return vec![a, b];
+            }
+            let back = -d / len * (width * 5.0).min(len * 0.45);
+            let turn = |v: DVec2, t: f64| DVec2::new(v.x * t.cos() - v.y * t.sin(), v.x * t.sin() + v.y * t.cos());
+            vec![a, b, b + turn(back, 0.5), b, b + turn(back, -0.5)]
+        }
+        Pen::Ellipse => {
+            let mut out = Vec::with_capacity(73);
+            for q in 0..4 {
+                arc(&mut out, (min + max) * 0.5, (max - min) * 0.5, q as f64 * 0.5 * PI, 18);
+                out.pop();
+            }
+            out.push(out[0]);
+            out
+        }
+        _ => {
+            let r = round.min((max - min).min_element() * 0.5).max(0.0);
+            if r <= 1e-9 {
+                return vec![min, DVec2::new(max.x, min.y), max, DVec2::new(min.x, max.y), min];
+            }
+            let mut out = Vec::with_capacity(41);
+            let rr = DVec2::splat(r);
+            arc(&mut out, DVec2::new(max.x - r, min.y + r), rr, -0.5 * PI, 8);
+            arc(&mut out, DVec2::new(max.x - r, max.y - r), rr, 0.0, 8);
+            arc(&mut out, DVec2::new(min.x + r, max.y - r), rr, 0.5 * PI, 8);
+            arc(&mut out, DVec2::new(min.x + r, min.y + r), rr, PI, 8);
+            out.push(out[0]);
+            out
+        }
+    }
 }
 
 /// The pen's colours, sRGB.
@@ -192,8 +264,18 @@ impl App {
     /// Pen size or eraser size, by the mouse wheel.
     pub fn pen_wheel(&mut self, steps: f32) {
         let size = match self.tool.pen {
-            Some(Pen::Draw) => &mut self.prefs.pen_size,
+            Some(Pen::Rect) => {
+                // (Ctrl+scroll on the rectangle: rounder or sharper corners.)
+                let r = &mut self.prefs.shape_round;
+                *r = (*r + steps * 4.0).clamp(0.0, 400.0).round();
+                let r = *r;
+                self.prefs.save();
+                self.set_status(if r > 0.0 { format!("Rounded corners: {r:.0}") } else { "Sharp corners".to_string() });
+                self.window.request_redraw();
+                return;
+            }
             Some(Pen::Erase) => &mut self.prefs.eraser_size,
+            Some(_) => &mut self.prefs.pen_size,
             None => return,
         };
         *size = (*size * 1.15f32.powf(steps)).clamp(MIN_SIZE, MAX_SIZE);
@@ -208,7 +290,7 @@ impl App {
     pub fn pen_press(&mut self, pen: Pen) {
         let world = self.camera.screen_to_world(self.cursor);
         match pen {
-            Pen::Draw => {
+            Pen::Draw | Pen::Rect | Pen::Ellipse | Pen::Arrow => {
                 if !self.can_draw() {
                     self.set_status("The board server needs the newest version for drawing");
                     return;
@@ -227,7 +309,9 @@ impl App {
     pub fn pen_moved(&mut self, p: DVec2) {
         let w = self.camera.screen_to_world(p);
         let zoom = self.camera.zoom;
+        let shape = self.tool.pen.is_some_and(Pen::shape);
         match &mut self.tool.drag {
+            Drag::Draw { .. } if shape => {} // (from where it started)
             Drag::Draw { points, .. } => {
                 let last = *points.last().expect("a point");
                 if (w - last).length() * zoom >= STEP_PX {
@@ -245,7 +329,11 @@ impl App {
     /// The line being drawn right now as it looks (Shift: straight from where it started).
     pub fn live_stroke(&self) -> Option<(Vec<DVec2>, f64, [f32; 3])> {
         let Drag::Draw { points, width } = &self.tool.drag else { return None };
-        let pts = if self.mods.shift_key() {
+        let here = self.camera.screen_to_world(self.cursor);
+        let pts = if let Some(pen) = self.tool.pen.filter(|p| p.shape()) {
+            let round = self.prefs.shape_round as f64 / self.camera.zoom;
+            shape_points(pen, points[0], here, round, *width, self.mods.shift_key())
+        } else if self.mods.shift_key() {
             vec![points[0], self.camera.screen_to_world(self.cursor)]
         } else {
             points.clone()
@@ -257,6 +345,11 @@ impl App {
     pub fn finish_stroke(&mut self) {
         let Some((pts, width, color)) = self.live_stroke() else { return };
         self.tool.drag = Drag::None;
+        // (A shape from a click, not a drag: nothing.)
+        let (lo, hi) = pts.iter().fold((pts[0], pts[0]), |(a, b), p| (a.min(*p), b.max(*p)));
+        if self.tool.pen.is_some_and(Pen::shape) && (hi - lo).max_element() * self.camera.zoom < 3.0 {
+            return;
+        }
         let (pos, size, stroke) = make(&pts, width, SIMPLIFY_PX / self.camera.zoom);
         self.board.checkpoint();
         self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color, note: None, crop: None, comment: None, stroke: Some(Arc::new(stroke)) });
@@ -298,6 +391,26 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shapes_have_their_lines() {
+        let (a, b) = (DVec2::new(0.0, 0.0), DVec2::new(200.0, 100.0));
+        let sharp = shape_points(Pen::Rect, a, b, 0.0, 4.0, false);
+        assert_eq!(sharp, vec![a, DVec2::new(200.0, 0.0), b, DVec2::new(0.0, 100.0), a]);
+        // Rounded: no corner point, everything inside the box, closed.
+        let round = shape_points(Pen::Rect, a, b, 20.0, 4.0, false);
+        assert!(round.iter().all(|p| p.cmpge(a - 1e-9).all() && p.cmple(b + 1e-9).all()) && !round.contains(&a));
+        assert!(round[0].distance(*round.last().unwrap()) < 1e-9);
+        // Shift: a square, a circle.
+        let sq = shape_points(Pen::Rect, a, b, 0.0, 4.0, true);
+        assert_eq!(sq[2], DVec2::new(200.0, 200.0));
+        let c = shape_points(Pen::Ellipse, a, b, 0.0, 4.0, true);
+        assert!(c.iter().all(|p| (p.distance(DVec2::splat(100.0)) - 100.0).abs() < 1e-6));
+        // An arrow: the line and a head at its end.
+        let ar = shape_points(Pen::Arrow, a, DVec2::new(100.0, 0.0), 0.0, 4.0, false);
+        assert_eq!((ar[0], ar[1], ar[3]), (a, DVec2::new(100.0, 0.0), DVec2::new(100.0, 0.0)));
+        assert!(ar[2].x < 100.0 && ar[4].x < 100.0 && ar[2].y * ar[4].y < 0.0);
+    }
 
     fn p(x: f64, y: f64) -> DVec2 {
         DVec2::new(x, y)

@@ -576,6 +576,9 @@ impl App {
                 self.board.checkpoint();
                 self.board.send_to_back(&self.selection);
             }
+            KeyCode::KeyR if !cmd && shift => self.set_pen(Some(Pen::Rect)),
+            KeyCode::KeyO if !cmd => self.set_pen(Some(Pen::Ellipse)),
+            KeyCode::KeyL if !cmd => self.set_pen(Some(Pen::Arrow)),
             KeyCode::KeyR if !cmd => {
                 self.set_frame_tool(true);
                 self.show_tools(true);

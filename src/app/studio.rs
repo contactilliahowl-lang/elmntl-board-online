@@ -552,9 +552,13 @@ impl App {
                 "pen" => self.set_pen(match arg {
                     "draw" => Some(crate::draw::Pen::Draw),
                     "erase" => Some(crate::draw::Pen::Erase),
+                    "rect" => Some(crate::draw::Pen::Rect),
+                    "ellipse" => Some(crate::draw::Pen::Ellipse),
+                    "arrow" => Some(crate::draw::Pen::Arrow),
                     _ => None,
                 }),
                 "size" => self.prefs.pen_size = arg.parse().unwrap_or(4.0),
+                "round" => self.prefs.shape_round = arg.parse().unwrap_or(0.0),
                 "ink" => {
                     if let Ok(c) = u32::from_str_radix(arg, 16) {
                         self.prefs.pen_color = [(c >> 16) as u8, (c >> 8) as u8, c as u8];

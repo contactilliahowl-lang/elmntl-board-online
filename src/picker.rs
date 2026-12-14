@@ -135,7 +135,7 @@ impl App {
             return;
         }
         let hex = hex(color);
-        if self.tool.pen == Some(crate::draw::Pen::Draw) {
+        if self.tool.pen.is_some_and(crate::draw::Pen::draws) {
             self.set_pen_color(color); // with the pen: its colour
             self.set_status(format!("Pen colour {hex}"));
             return;

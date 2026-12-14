@@ -907,6 +907,7 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         ("R".into(), "Storyboard frame: click to place it (Shift+click: several)"),
         (format!("{cmd}+drag a box"), "Select frames only"),
         ("B".into(), "Pen: Shift = straight line, Alt+click = pick its colour"),
+        ("Shift+R / O / L".into(), "Rectangle / circle / arrow (Ctrl+scroll on the rectangle: rounder corners)"),
         ("E".into(), "Eraser: takes away whole lines"),
         (format!("{cmd}+scroll (pen / eraser)"), "Its size"),
         ("V / Esc".into(), "Back to the normal mouse"),
@@ -939,6 +940,7 @@ fn cursor_icon(app: &App, over_hud: bool) -> CursorIcon {
         Drag::Move { started: true, .. } => CursorIcon::Move,
         _ if app.space_down => CursorIcon::Grab,
         // The pen and eraser: only their circle (`draw_pen_cursor`).
+        _ if app.tool.pen.is_some_and(Pen::shape) && !over_hud => CursorIcon::Crosshair,
         _ if app.tool.pen.is_some() && !over_hud => CursorIcon::None,
         _ if app.tool.pen.is_some() => CursorIcon::Default,
         _ if app.tool.frame || app.tool.comment => CursorIcon::Crosshair,
@@ -1353,7 +1355,7 @@ fn draw_tools(app: &mut App, ctx: &egui::Context) {
     let open = ctx.animate_bool_with_time(egui::Id::unique("tools-open"), app.prefs.tools, 0.16);
     let at = Pos2::new(29.0, (ctx.content_rect().center().y - 1.5 * B).round().max(90.0));
     egui::Area::new(egui::Id::unique("tools")).fixed_pos(at).show(ctx, |ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(B, B + 5.0 * B * open), egui::Sense::click());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(B, B + 8.0 * B * open), egui::Sense::click());
         ui.painter().add(glass(ctx, &tex, rect, 10.0, theme::BUTTON_GLASS));
         let cell = |i: f32| Rect::from_min_size(rect.min + Vec2::new(0.0, i * B), Vec2::splat(B));
         let tip = if app.prefs.tools { "Hide the storyboard tools" } else { "Storyboard tools" };
@@ -1405,13 +1407,38 @@ fn draw_tools(app: &mut App, ctx: &egui::Context) {
         if tool_button(ui, cell(4.0), "eraser", on, "Eraser (E): takes away whole lines. Ctrl+scroll = size", &eraser) {
             app.set_pen(if on { None } else { Some(Pen::Erase) });
         }
+        let square = |p: &egui::Painter, c: Pos2, col: Color32| {
+            p.rect_stroke(Rect::from_center_size(c, Vec2::splat(13.0)), 3.0, Stroke::new(1.4, col), StrokeKind::Middle);
+        };
+        let circle = |p: &egui::Painter, c: Pos2, col: Color32| {
+            p.circle_stroke(c, 7.0, Stroke::new(1.4, col));
+        };
+        let arrow_icon = |p: &egui::Painter, c: Pos2, col: Color32| {
+            let at = |x: f32, y: f32| c + Vec2::new(x, y);
+            let s = Stroke::new(1.4, col);
+            p.line_segment([at(-6.0, 6.0), at(6.0, -6.0)], s);
+            p.add(egui::Shape::line(vec![at(-0.5, -6.0), at(6.0, -6.0), at(6.0, 0.5)], s));
+        };
+        for (i, (pen, name, tip, icon)) in [
+            (Pen::Rect, "rect", "Rectangle (Shift+R). Ctrl+scroll = rounder corners, Shift = square", &square as ToolIcon),
+            (Pen::Ellipse, "ellipse", "Circle (O). Shift = round, Ctrl+scroll = line size", &circle),
+            (Pen::Arrow, "arrow", "Arrow (L). Shift = straight, Ctrl+scroll = line size", &arrow_icon),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let on = app.tool.pen == Some(pen);
+            if tool_button(ui, cell(5.0 + i as f32), name, on, tip, icon) {
+                app.set_pen(if on { None } else { Some(pen) });
+            }
+        }
         let bubble = |p: &egui::Painter, c: Pos2, col: Color32| {
             let at = |x: f32, y: f32| c + Vec2::new(x, y);
             let s = Stroke::new(1.3, col);
             p.add(egui::Shape::closed_line(vec![at(-7.0, -6.0), at(7.0, -6.0), at(7.0, 3.5), at(-1.0, 3.5), at(-5.0, 7.0), at(-5.0, 3.5), at(-7.0, 3.5)], s));
         };
         let on = app.tool.comment;
-        if tool_button(ui, cell(5.0), "comment", on, "Comment (C): drag a box over what it's about", &bubble) {
+        if tool_button(ui, cell(8.0), "comment", on, "Comment (C): drag a box over what it's about", &bubble) {
             app.set_comment_tool(!on);
         }
     });
@@ -1425,7 +1452,7 @@ fn rgb32([r, g, b]: [u8; 3]) -> Color32 {
 fn draw_pen_colors(app: &mut App, ctx: &egui::Context) {
     const B: f32 = theme::BTN_H;
     const STEP: f32 = 24.0;
-    if app.tool.pen != Some(Pen::Draw) || !app.prefs.tools {
+    if !app.tool.pen.is_some_and(Pen::draws) || !app.prefs.tools {
         return;
     }
     let strip = Pos2::new(29.0, (ctx.content_rect().center().y - 1.5 * B).round().max(90.0));
@@ -1502,8 +1529,9 @@ fn draw_pen_cursor(app: &App, ctx: &egui::Context, ppp: f64) {
         return;
     }
     let size = match pen {
-        Pen::Draw => app.prefs.pen_size,
         Pen::Erase => app.prefs.eraser_size,
+        _ if pen.shape() => return, // (a crosshair)
+        _ => app.prefs.pen_size,
     };
     let r = (size * 0.5 / ppp as f32).max(2.5); // (a tiny pen still shows)
     let at = pt(app.cursor, ppp);
