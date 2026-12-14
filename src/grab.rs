@@ -4,8 +4,9 @@
 //! posts). The app has its own copy of all that (`grab_setup.rs`), so the extension isn't
 //! needed; if that can't be set up, the helper installed with the extension is used. The
 //! helper's protocol: each message is a 4-byte little-endian length + UTF-8 JSON, on
-//! the helper's stdin (to it) and stdout (from it). Downloaded files land in the helper's
-//! usual folder (Downloads\ELMNTL Grabs\<site>) and are then imported onto the board.
+//! the helper's stdin (to it) and stdout (from it). Downloaded files land in the app's own
+//! `grabs` folder (not Downloads: Illia wants one copy, the board's) and are then imported
+//! onto the board; once a board file holds them they're removed (`App::free_grabs`).
 //!
 //! Logins (Instagram, X...) come from the Zen/Firefox profile, like the helper does for
 //! Firefox builds of the extension; without one, public posts still work.
@@ -132,7 +133,7 @@ impl Grabber {
             "id": id,
             "url": url,
             "quality": "full",
-            "folder": "",
+            "folder": grabs_dir().to_string_lossy(),
             "useCookies": true,
             "browser": "zen",
             "cookies": null,
@@ -520,6 +521,61 @@ pub fn is_link(s: &str) -> bool {
     (s.starts_with("https://") || s.starts_with("http://")) && !s.contains(char::is_whitespace) && s.len() > 10
 }
 
+/// Where downloads for a board go until the board file has them (the extension's helper puts
+/// its "send to board" downloads there too: `<app dir>\grabs`).
+pub fn grabs_dir() -> PathBuf {
+    crate::ffmpeg::app_dir().join("grabs")
+}
+
+pub fn is_grab(path: &Path) -> bool {
+    path.starts_with(grabs_dir())
+}
+
+/// Videos saved into a board file go at the next start (they may be playing from there now).
+const SAVED_LIST: &str = "saved.txt";
+/// Downloads no board file took (a board never saved, a deleted item) go after this long.
+const KEEP_GRABS_DAYS: u64 = 1;
+
+/// A video the board file now holds: its download goes at the next start.
+pub fn forget_later(path: &Path) {
+    let list = grabs_dir().join(SAVED_LIST);
+    let mut text = std::fs::read_to_string(&list).unwrap_or_default();
+    let line = path.to_string_lossy();
+    if text.len() < 2_000_000 && !text.lines().any(|l| l == line) {
+        text.push_str(&line);
+        text.push('\n');
+        let _ = std::fs::write(&list, text);
+    }
+}
+
+/// At the start: downloads that are in board files now, and old ones nothing took.
+pub fn tidy_grabs() {
+    tidy_grabs_in(&grabs_dir(), std::time::SystemTime::now());
+}
+
+fn tidy_grabs_in(dir: &Path, now: std::time::SystemTime) {
+    let list = dir.join(SAVED_LIST);
+    for line in std::fs::read_to_string(&list).unwrap_or_default().lines() {
+        let p = PathBuf::from(line);
+        if p.starts_with(dir) && p.is_file() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    let _ = std::fs::remove_file(&list);
+    let old = |p: &Path| {
+        p.metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| now.duration_since(t).is_ok_and(|d| d.as_secs() > KEEP_GRABS_DAYS * 24 * 3600))
+    };
+    for site in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+        for f in std::fs::read_dir(&site).into_iter().flatten().flatten().map(|e| e.path()) {
+            if f.is_file() && old(&f) {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+    }
+}
+
 /// "Instagram", "X", ... for messages (the helper sends the real one when it's done).
 pub fn platform_of(url: &str) -> String {
     let host = url.split("://").nth(1).unwrap_or(url).split(['/', '?', '#']).next().unwrap_or("");
@@ -550,6 +606,25 @@ pub fn platform_of(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downloads_go_when_a_board_file_has_them_or_nothing_took_them() {
+        let dir = std::env::temp_dir().join(format!("elmntl-grabs-{}", std::process::id()));
+        let site = dir.join("Instagram");
+        std::fs::create_dir_all(&site).unwrap();
+        let (saved, fresh, outside) = (site.join("a.mp4"), site.join("b.jpg"), std::env::temp_dir().join(format!("elmntl-keep-{}.jpg", std::process::id())));
+        for f in [&saved, &fresh, &outside] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let list = format!("{}\n{}\n", saved.display(), outside.display());
+        std::fs::write(dir.join(SAVED_LIST), list).unwrap();
+        tidy_grabs_in(&dir, std::time::SystemTime::now());
+        assert!(!saved.exists() && fresh.exists() && outside.exists(), "only listed ones inside the folder");
+        tidy_grabs_in(&dir, std::time::SystemTime::now() + std::time::Duration::from_secs(2 * 24 * 3600));
+        assert!(!fresh.exists(), "an old one nothing took");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&outside);
+    }
 
     #[test]
     fn links_and_platforms() {

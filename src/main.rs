@@ -98,6 +98,7 @@ impl ApplicationHandler for Handler {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.app.is_none() {
             project::clear_aside();
+            grab::tidy_grabs();
             self.app = Some(app::App::new(event_loop));
         }
     }

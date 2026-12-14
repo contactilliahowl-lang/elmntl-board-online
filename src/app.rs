@@ -2862,7 +2862,7 @@ impl App {
                 self.set_status(format!("Saved a local copy: {name}"));
             }
             Ok(out) => {
-                apply_located(&mut self.media, &out);
+                apply_located(&mut self.media, &out, true);
                 if self.current_file.as_deref() != Some(out.path.as_path()) {
                     crate::recent::add(&mut self.recent, &out.path); // autosaves don't reorder the list
                 }
@@ -3482,7 +3482,7 @@ impl App {
             doc.save_rx = None;
             match result {
                 Ok(out) => {
-                    apply_located(&mut self.media, &out);
+                    apply_located(&mut self.media, &out, !doc.team);
                     if doc.current_file.as_deref() != Some(out.path.as_path()) {
                         crate::recent::add(&mut self.recent, &out.path);
                     }
@@ -3587,17 +3587,37 @@ fn save_media(id: MediaId, m: &media::Media) -> SaveMedia {
     }
 }
 
-fn apply_located(media: &mut MediaStore, out: &SaveOutcome) {
+/// After a save: the media are in the board file now. `free_grabs` (a board file of its own, not
+/// a team copy): downloads it holds now leave the grabs folder, so there's one copy only.
+fn apply_located(media: &mut MediaStore, out: &SaveOutcome, free_grabs: bool) {
     for (id, path) in &out.aside {
         if let Some(m) = media.map.get_mut(id) {
             m.origin = Origin::File(path.clone());
         }
     }
+    let mut grabs = Vec::new();
     for (id, hash, offset, len) in &out.located {
         if let Some(m) = media.map.get_mut(id) {
             m.hash = Some(*hash);
-            m.origin = Origin::Elmb { path: out.path.clone(), offset: *offset, len: *len };
+            let old = std::mem::replace(&mut m.origin, Origin::Elmb { path: out.path.clone(), offset: *offset, len: *len });
+            if let Origin::File(p) = old
+                && free_grabs
+                && crate::grab::is_grab(&p)
+            {
+                grabs.push((p, m.kind));
+            }
         }
+    }
+    for (p, kind) in grabs {
+        // (Not while another board still has it only there.)
+        if media.map.values().any(|m| matches!(&m.origin, Origin::File(o) if *o == p)) {
+            continue;
+        }
+        // A picture is in memory; a clip may be playing from the file: it goes next time.
+        if kind == MediaKind::Image && std::fs::remove_file(&p).is_ok() {
+            continue;
+        }
+        crate::grab::forget_later(&p);
     }
 }
 

@@ -24,7 +24,7 @@ import traceback
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 HERE = Path(__file__).resolve().parent
 LOG_FILE = HERE / "grab_host.log"
 COOKIE_DIR = HERE / ".cookies"
@@ -891,6 +891,8 @@ def download_now(job):
             raise JobError("Invalid URL")
         platform, engine = classify(url)
         root = job.get("folder") or default_root()
+        if job.get("board"):  # only the board keeps it (in its file): the board app's own folder
+            root = str(board_inbox().parent / "grabs")
         dest = os.path.join(root, platform)
         os.makedirs(dest, exist_ok=True)
 
