@@ -183,19 +183,25 @@ function platformOf(url) {
   return host || "Link";
 }
 
-async function startDownload(url, quality) {
+// (Instagram, X, Pinterest buttons: only their own posts.)
+const POST_LINK = /^https:\/\/(www\.)?(instagram\.com\/(p|reel|tv)\/[\w-]+\/?|(x|twitter)\.com\/\w+\/status\/\d+|([a-z]{2,3}\.)?pinterest\.[a-z.]{2,6}\/pin\/[\w-]+\/?)$/i;
+
+async function startDownload(url, quality, tabId = null) {
   url = (url || "").trim();
   if (!/^https?:\/\//i.test(url)) return { ok: false, error: "That doesn't look like a link" };
   const s = await getSettings();
+  // "board": downloaded here (with the browser's logins), then handed to ELMNTL Board
+  const board = quality === "board";
+  if (board) quality = "full";
   const job = {
     id: uid(), url, quality: quality || s.quality, platform: platformOf(url),
-    state: "running", percent: 0, text: "Starting…", files: [], folder: "", createdAt: Date.now()
+    state: "running", percent: 0, text: "Starting…", files: [], folder: "", createdAt: Date.now(), tabId, board
   };
   jobs.unshift(job);
   try {
     const cookies = await cookiesFor([url]);
     post({ action: "download", id: job.id, url, quality: job.quality, folder: s.folder, useCookies: s.useCookies,
-           browser: "chrome", cookies });
+           browser: "chrome", cookies, board, title: "" });
   } catch (e) {
     job.state = "error"; job.text = e.message;
   }
@@ -278,12 +284,18 @@ async function handleMessage(msg, sender) {
   // Content scripts (tabs) may only submit picked page media or read quality preference;
   // privileged native-host commands (openFolder, reveal, pickFolder, update, etc.) are popup-only.
   const fromContentScript = Boolean(sender && sender.tab);
-  if (fromContentScript && msg.cmd !== "media" && msg.cmd !== "getQuality") {
+  if (fromContentScript && msg.cmd !== "media" && msg.cmd !== "post" && msg.cmd !== "getQuality") {
     return { ok: false, error: "Unauthorized sender" };
   }
   switch (msg.cmd) {
     case "media":
       return startMedia(msg.page, msg.title, msg.media, msg.quality, sender.tab ? sender.tab.id : null);
+    case "post": {
+      const url = String(msg.url || "");
+      if (!POST_LINK.test(url)) return { ok: false, error: "Not a post link" };
+      const q = ["full", "half", "board"].includes(msg.quality) ? msg.quality : "full";
+      return startDownload(url, q, sender.tab ? sender.tab.id : null);
+    }
     case "getQuality":
       return (await getSettings()).quality;
     case "getState":
@@ -310,7 +322,7 @@ async function handleMessage(msg, sender) {
       if (job) {
         jobs = jobs.filter(j => j !== job);
         if (job.media) return startMedia(job.url, job.title, job.media, job.quality, job.tabId);
-        return startDownload(job.url, job.quality);
+        return startDownload(job.url, job.board ? "board" : job.quality, job.tabId);
       }
       return false;
     }

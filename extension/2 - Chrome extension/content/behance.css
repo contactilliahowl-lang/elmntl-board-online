@@ -85,5 +85,9 @@
 .elmntl-dl.elmntl-all .elmntl-pct { color: #0a0c10; }
 .elmntl-label { white-space: nowrap; }
 
+/* Instagram, X, Pinterest (socials.js): floating over the media, shown while the mouse is on it */
+.elmntl-dl.elmntl-float { position: fixed; right: auto; z-index: 2147483000; display: none; }
+.elmntl-dl.elmntl-float.elmntl-on { display: flex; }
+
 /* players keep their own icons top-right (Vimeo like/share), so video buttons sit top-left */
 .elmntl-dl.elmntl-left { right: auto; left: 12px; }

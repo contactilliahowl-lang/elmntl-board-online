@@ -24,7 +24,7 @@ import traceback
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "1.6.1"
+VERSION = "1.7.0"
 HERE = Path(__file__).resolve().parent
 LOG_FILE = HERE / "grab_host.log"
 COOKIE_DIR = HERE / ".cookies"
@@ -379,6 +379,12 @@ def finished(job, files, folder, platform):
     msg = {"type": "done", "id": job["id"], "files": files, "folder": folder, "platform": platform}
     if job.get("_warnings"):
         msg["warning"] = "; ".join(job["_warnings"])[:240]
+    if job.get("board") and files:
+        # "Send to board" on Instagram, X, Pinterest: downloaded here with the browser's logins,
+        # then the board adds the files (it may not be able to get them itself)
+        hand_to_board(job["id"], {"url": job.get("url"), "title": str(job.get("title") or "")[:200],
+                                  "files": [str(Path(f).resolve()) for f in files][:200]})
+        msg["board"] = True
     send(msg)
 
 
@@ -1198,6 +1204,20 @@ def start_board(inbox):
 def to_board(job):
     """Hand media picked on a page to the board app: it downloads them itself."""
     job_id = job["id"]
+    try:
+        hand_to_board(job_id, {k: job.get(k) for k in ("url", "title", "media")})
+        send({"type": "done", "id": job_id, "files": [], "folder": "", "platform": job.get("platform") or "Behance",
+              "board": True})
+    except JobError as e:
+        send({"type": "error", "id": job_id, "message": str(e)})
+    except Exception as e:
+        log("board crash", traceback.format_exc())
+        send({"type": "error", "id": job_id, "message": f"{type(e).__name__}: {e}"})
+
+
+def hand_to_board(job_id, payload):
+    """Leave `payload` in the board app's inbox and wait until it takes it (starting the app if
+    nobody does). JobError if it doesn't."""
     inbox = board_inbox()
     name = "job-" + re.sub(r"[^\w-]", "", str(job_id))
     note = inbox / (name + ".json")
@@ -1205,7 +1225,7 @@ def to_board(job):
         if not (inbox / "app.json").is_file():
             raise JobError("Install ELMNTL Board Online (0.6 or newer) and open it once")
         tmp = inbox / (name + ".tmp")
-        tmp.write_text(json.dumps({k: job.get(k) for k in ("url", "title", "media")}, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, note)
 
         def taken(secs):
@@ -1218,13 +1238,6 @@ def to_board(job):
             send({"type": "status", "id": job_id, "text": "Opening the board\u2026"})
             if not start_board(inbox) or not taken(25):
                 raise JobError("ELMNTL Board didn't answer: open it and try again")
-        send({"type": "done", "id": job_id, "files": [], "folder": "", "platform": job.get("platform") or "Behance",
-              "board": True})
-    except JobError as e:
-        send({"type": "error", "id": job_id, "message": str(e)})
-    except Exception as e:
-        log("board crash", traceback.format_exc())
-        send({"type": "error", "id": job_id, "message": f"{type(e).__name__}: {e}"})
     finally:
         try:
             note.unlink()

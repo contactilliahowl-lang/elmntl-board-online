@@ -2443,6 +2443,21 @@ impl App {
     fn pump_inbox(&mut self) {
         while let Ok(picked) = self.inbox.try_recv() {
             let platform = crate::grab::platform_of(picked["url"].as_str().unwrap_or_default());
+            // Instagram, X, Pinterest: the helper downloaded the post already (with the browser's
+            // logins) and says where the files are.
+            if let Some(files) = picked["files"].as_array() {
+                let files = crate::inbox::media_files(files);
+                if files.is_empty() {
+                    self.set_status(format!("Nothing downloadable found on {platform}"));
+                    continue;
+                }
+                let n = files.len();
+                let ids = self.import_files_beside(files, Some(self.camera.center));
+                self.selection.clear();
+                self.fade_queue.extend(ids.into_iter().map(|id| (id, Instant::now())));
+                self.set_status(format!("Added {n} file{} from {platform}", if n == 1 { "" } else { "s" }));
+                continue;
+            }
             match self.grab.start_picked(&picked, self.media.owner, self.camera.center) {
                 Ok(n) => self.set_status(format!("Getting {n} file{} from {platform}…", if n == 1 { "" } else { "s" })),
                 Err(e) => self.set_status(format!("Couldn't download from {platform}: {e}")),

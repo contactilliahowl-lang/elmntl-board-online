@@ -64,9 +64,34 @@ fn take(dir: &Path, tx: &Sender<Value>) -> Result<bool, ()> {
     Ok(any)
 }
 
+/// Most files one post may hand over.
+const MAX_FILES: usize = 200;
+
+/// The downloaded files named in a job: whole paths of existing photos and videos only.
+pub fn media_files(list: &[Value]) -> Vec<std::path::PathBuf> {
+    list.iter()
+        .take(MAX_FILES)
+        .filter_map(|v| v.as_str())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_file() && crate::media::is_allowed_ext(&crate::media::extension_of(p)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_real_media_files_are_taken() {
+        let dir = std::env::temp_dir().join(format!("elmntl-inbox-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (jpg, exe) = (dir.join("a.jpg"), dir.join("b.exe"));
+        std::fs::write(&jpg, b"x").unwrap();
+        std::fs::write(&exe, b"x").unwrap();
+        let list = [json!(jpg), json!(exe), json!("a.jpg"), json!(dir.join("gone.png")), json!(5)];
+        assert_eq!(media_files(&list), [jpg]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn jobs_are_taken_once() {
