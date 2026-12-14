@@ -496,6 +496,9 @@ fn draw_file_panel(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
                         app.file_menu_open = false;
                     }
                 }
+                if !recent.is_empty() && row(ui, "Clear recents", "", true).on_hover_text("Only the list: no board is deleted").clicked() {
+                    actions.clear_recent = true;
+                }
             });
             ui.painter().set(bg, glass(ctx, &tex, frame.response.rect, 10.0, theme::FILE_PANEL));
         });
