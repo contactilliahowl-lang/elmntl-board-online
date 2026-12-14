@@ -26,13 +26,39 @@ pub fn system_program(name: &str) -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(root) = std::env::var_os("SystemRoot").filter(|s| !s.is_empty()) {
-            let p = PathBuf::from(root).join("System32").join(name);
-            if p.is_file() {
-                return p;
+            // (explorer.exe is in the Windows folder itself)
+            for p in [PathBuf::from(&root).join("System32").join(name), PathBuf::from(&root).join(name)] {
+                if p.is_file() {
+                    return p;
+                }
             }
         }
     }
     PathBuf::from(name)
+}
+
+/// Open the folder a file is in, with the file picked (Explorer; Finder on a Mac).
+pub fn show_in_folder(file: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let text = file.display().to_string();
+        let mut cmd = Command::new(system_program("explorer.exe"));
+        if text.contains('"') {
+            cmd.arg(file.parent().unwrap_or(file)); // (can't be quoted; never happens on Windows)
+        } else {
+            cmd.raw_arg(format!("/select,\"{text}\""));
+        }
+        let _ = cmd.spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg("-R").arg(file).spawn();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open").arg(file.parent().unwrap_or(file)).spawn();
+    }
 }
 
 /// Run a Windows system program without a console window popping up.

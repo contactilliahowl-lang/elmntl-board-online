@@ -486,9 +486,13 @@ fn draw_file_panel(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
                     ui.painter().text(r.left_center(), Align2::LEFT_CENTER, "No recent boards yet", font.clone(), theme::GREY);
                 }
                 for (name, folder, path, exists) in &recent {
-                    let tip = if *exists { path.display().to_string() } else { format!("{} - not found", path.display()) };
-                    if row(ui, name, folder, !exists).on_hover_text(tip).clicked() {
+                    let tip = if *exists { format!("{}\nRight-click: show in its folder", path.display()) } else { format!("{} - not found", path.display()) };
+                    let resp = row(ui, name, folder, !exists).on_hover_text(tip);
+                    if resp.clicked() {
                         actions.open_recent = Some(path.clone());
+                        app.file_menu_open = false;
+                    } else if resp.secondary_clicked() && *exists {
+                        crate::install::show_in_folder(path);
                         app.file_menu_open = false;
                     }
                 }
