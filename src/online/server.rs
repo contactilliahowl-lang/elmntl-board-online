@@ -80,6 +80,8 @@ pub struct BoardStatus {
     /// Files still being copied or uploaded.
     pub arriving: usize,
     pub people: Vec<String>,
+    /// Its folder on this PC (the folder button in the server window).
+    pub dir: PathBuf,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -791,6 +793,7 @@ impl Core {
                 files: used.len(),
                 arriving: r.store.media.iter().filter(|m| !m.info.ready && used.contains(&m.info.key)).count(),
                 people: r.people(),
+                dir: r.store.dir.clone(),
             })
             .collect();
         boards.sort_by_key(|b| b.name.to_lowercase());

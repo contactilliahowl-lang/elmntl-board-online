@@ -692,6 +692,9 @@ impl ServerApp {
                     self.confirm = Some(Confirm::Delete { id: b.id.clone(), name: b.name.clone(), bytes: b.bytes });
                 }
             }
+            if folder_button(ui).on_hover_text("Open its folder").clicked() {
+                reveal(&b.dir);
+            }
             if b.unused > 0 && matches!(self.run, Run::Up(_)) {
                 let tip = format!("Frees {}: files of items that were deleted from the board", size_text(b.unused));
                 if bar_button(ui, "Quick clean", false).on_hover_text(tip).clicked() {
@@ -864,6 +867,22 @@ fn modal(id: &str) -> egui::Modal {
         .corner_radius(20.0)
         .inner_margin(egui::Margin::same(24));
     egui::Modal::new(egui::Id::unique(id)).backdrop_color(Color32::from_black_alpha(150)).frame(frame)
+}
+
+/// A folder outline, like the trash button beside it.
+fn folder_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
+    let t = crate::ui::hover_t(ui.ctx(), &resp);
+    let p = ui.painter();
+    p.rect_filled(rect, 8.0, theme::BUTTON_FILL.gamma_multiply(0.6 + 0.4 * t));
+    let stroke = Stroke::new(1.3, theme::lerp_color(theme::WHITE, theme::LILAC, t));
+    let at = |x: f32, y: f32| rect.center() + Vec2::new(x, y);
+    p.add(egui::Shape::closed_line(
+        vec![at(-6.5, -4.5), at(-2.0, -4.5), at(-0.5, -3.0), at(6.5, -3.0), at(6.5, 5.0), at(-6.5, 5.0)],
+        stroke,
+    ));
+    p.line_segment([at(-6.5, -1.0), at(6.5, -1.0)], stroke);
+    resp
 }
 
 fn reveal(dir: &Path) {
