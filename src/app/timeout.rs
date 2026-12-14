@@ -1,4 +1,5 @@
-//! Timeout on a live board: Right Alt + click a teammate's picture and for 45 s
+//! Timeout on a live board: the host (the app on the server's PC; the server checks it too)
+//! holds Right Alt and clicks a teammate's picture, and for 45 s
 //! (`crate::online::proto::TIMEOUT_SECS`) they can only look: no drawing, moving, adding or deleting. They
 //! see a red frame, a red breathing strip at the bottom and "TIMEOUT" with the seconds left
 //! (`ui::draw_timeout`); everyone else sees a red ring on their picture. The server passes it
@@ -17,6 +18,9 @@ impl App {
             return self.set_status("Not while you're in timeout");
         }
         let Some(on) = self.online.as_ref() else { return };
+        if !on.local {
+            return self.set_status("Only the host can give a timeout");
+        }
         let Some(name) = on.peers.get(&id).map(|p| p.name.clone()) else { return };
         if on.server_feats & crate::online::proto::FEAT_TIMEOUT == 0 {
             return self.set_status("The board server needs an update for timeouts");

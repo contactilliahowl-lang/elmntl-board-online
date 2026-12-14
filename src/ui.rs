@@ -2421,7 +2421,8 @@ fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
     let now = std::time::Instant::now();
     let peers: Vec<(u32, String, Color32, bool)> =
         on.peers.iter().map(|(id, p)| (*id, p.name.clone(), p.color, p.timeout_until.is_some_and(|t| t > now))).collect();
-    let right_alt = app.right_alt;
+    let host = on.local; // (only the host can give a timeout)
+    let right_alt = app.right_alt && host;
     let old_copy = on.old_copy();
     let following = app.follow.as_ref().map(|f| f.peer);
     let link = live.then(|| (on.addr.clone(), on.code.clone()));
@@ -2468,7 +2469,11 @@ fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
                         } else if followed {
                             format!("Stop following {name}")
                         } else {
-                            format!("{name}: click to follow them and see what they see\nRight Alt + click: timeout ({} s)", crate::online::proto::TIMEOUT_SECS)
+                            let mut tip = format!("{name}: click to follow them and see what they see");
+                            if host {
+                                tip += &format!("\nRight Alt + click: timeout ({} s)", crate::online::proto::TIMEOUT_SECS);
+                            }
+                            tip
                         };
                         if resp.on_hover_text(tip).clicked() {
                             if right_alt {

@@ -488,9 +488,9 @@ impl Room {
 
     /// `by` puts `peer` in timeout: everyone who knows timeouts hears it (the one in timeout
     /// stops changing the board; the others see it on their picture). At most one a second
-    /// from each person.
+    /// from each person. Only the host can (the app on the server's own PC).
     fn timeout(&mut self, by: u32, peer: u32) {
-        if by == peer || !self.peers.contains_key(&peer) {
+        if by == peer || !self.peers.contains_key(&peer) || !self.peers.get(&by).is_some_and(|p| p.local) {
             return;
         }
         let now = Instant::now();
