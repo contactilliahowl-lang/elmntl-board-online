@@ -708,7 +708,7 @@ mod tests {
         let s = Studio::new();
         let board = s.board("Finals");
         let (anna, _, _) = s.open("Anna", false, &board);
-        let stroke = Some(crate::draw::Stroke { w: 0.1, p: vec![0, 0, 65535, 65535] });
+        let stroke = Some(crate::draw::Stroke { w: 0.1, p: vec![0, 0, 65535, 65535], ..Default::default() });
         let line = ItemRec { stroke: stroke.clone(), ..item(1, None) };
         anna.send(&ops(1, vec![line.clone()]));
         msg(&anna, |m| matches!(m, Msg::Ack { seq: 1 }));

@@ -37,11 +37,13 @@ pub struct Prefs {
     pub eraser_size: f32,
     /// The rectangle tool's corner rounding (pixels on screen, Ctrl+scroll).
     pub shape_round: f32,
+    /// The arrow's line size (pixels on screen, Ctrl+scroll), apart from the pen's.
+    pub shape_size: f32,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { splash: true, smooth: true, tools: false, snap: true, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0, shape_round: 0.0 }
+        Prefs { splash: true, smooth: true, tools: false, snap: true, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0, shape_round: 0.0, shape_size: 4.0 }
     }
 }
 

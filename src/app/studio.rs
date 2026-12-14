@@ -559,6 +559,7 @@ impl App {
                 }),
                 "size" => self.prefs.pen_size = arg.parse().unwrap_or(4.0),
                 "round" => self.prefs.shape_round = arg.parse().unwrap_or(0.0),
+                "ssize" => self.prefs.shape_size = arg.parse().unwrap_or(4.0),
                 "ink" => {
                     if let Ok(c) = u32::from_str_radix(arg, 16) {
                         self.prefs.pen_color = [(c >> 16) as u8, (c >> 8) as u8, c as u8];

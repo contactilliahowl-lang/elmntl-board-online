@@ -1421,8 +1421,8 @@ fn draw_tools(app: &mut App, ctx: &egui::Context) {
         };
         for (i, (pen, name, tip, icon)) in [
             (Pen::Rect, "rect", "Rectangle (Shift+R). Ctrl+scroll = rounder corners, Shift = square", &square as ToolIcon),
-            (Pen::Ellipse, "ellipse", "Circle (O). Shift = round, Ctrl+scroll = line size", &circle),
-            (Pen::Arrow, "arrow", "Arrow (L). Shift = straight, Ctrl+scroll = line size", &arrow_icon),
+            (Pen::Ellipse, "ellipse", "Circle (O). Shift = perfectly round", &circle),
+            (Pen::Arrow, "arrow", "Arrow (L). Ctrl+scroll = thickness, Shift = straight", &arrow_icon),
         ]
         .into_iter()
         .enumerate()
@@ -1517,7 +1517,12 @@ fn draw_pen_colors(app: &mut App, ctx: &egui::Context) {
             }
         }
         ctx.data_mut(|d| d.insert_temp(open_id, open));
-        let label = format!("{:.0} px", app.prefs.pen_size);
+        let label = match app.tool.pen {
+            Some(Pen::Arrow) => format!("{:.0} px", app.prefs.shape_size),
+            Some(Pen::Rect) => format!("round {:.0}", app.prefs.shape_round),
+            Some(Pen::Ellipse) => String::new(),
+            _ => format!("{:.0} px", app.prefs.pen_size),
+        };
         ui.painter().text(Pos2::new(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, label, theme::rubik(13.0), theme::GREY);
     });
 }

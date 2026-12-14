@@ -21,12 +21,30 @@ use crate::board::{Item, ItemId, SOLID_MEDIA};
 use crate::tools::Drag;
 
 /// The line of a stroke.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Stroke {
     /// Line width as a part of the box's width + height (so scaling the item scales it).
     pub w: f32,
     /// Points: x, y, x, y ... with 0 = left / top and 65535 = right / bottom of the box.
     pub p: Vec<u16>,
+    /// A filled shape instead of a line: `FILL_RECT` or `FILL_ELLIPSE` (0: a line). The points
+    /// are its outline, which is what apps before 0.7.9 draw.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub fill: u8,
+    /// A filled rectangle's corner radius, as a part of the box's width + height.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub r: f32,
+}
+
+pub const FILL_RECT: u8 = 1;
+pub const FILL_ELLIPSE: u8 = 2;
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
 }
 
 const Q: f64 = 65535.0;
@@ -41,9 +59,26 @@ impl Stroke {
         self.w as f64 * (size.x + size.y)
     }
 
+    /// The filled shape's box (inside the item's, by half the outline), when it is one.
+    pub fn fill_box(&self, pos: DVec2, size: DVec2) -> Option<(DVec2, DVec2)> {
+        let m = self.width(size) * 0.5;
+        (self.fill != 0).then(|| (pos + m, pos + size - m))
+    }
+
+    pub fn round(&self, size: DVec2) -> f64 {
+        self.r as f64 * (size.x + size.y)
+    }
+
     /// Something that can be drawn (from a file or another app).
     pub fn good(self) -> Option<Stroke> {
-        let ok = !self.p.is_empty() && self.p.len() % 2 == 0 && self.w.is_finite() && self.w > 0.0 && self.w <= 1.0;
+        let ok = !self.p.is_empty()
+            && self.p.len() % 2 == 0
+            && self.w.is_finite()
+            && self.w > 0.0
+            && self.w <= 1.0
+            && self.fill <= FILL_ELLIPSE
+            && self.r.is_finite()
+            && (0.0..=1.0).contains(&self.r);
         ok.then_some(self)
     }
 
@@ -67,7 +102,7 @@ pub fn make(pts: &[DVec2], width: f64, tolerance: f64) -> (DVec2, DVec2, Stroke)
     let size = max - min;
     let q = |v: f64| (v.clamp(0.0, 1.0) * Q).round() as u16;
     let p = kept.iter().flat_map(|k| { let n = (*k - min) / size; [q(n.x), q(n.y)] }).collect();
-    (min, size, Stroke { w: (width / (size.x + size.y)) as f32, p })
+    (min, size, Stroke { w: (width / (size.x + size.y)) as f32, p, ..Default::default() })
 }
 
 /// Fewer points, none of the left-out ones further than `tolerance` from the line
@@ -108,12 +143,29 @@ fn seg_dist(p: DVec2, a: DVec2, b: DVec2) -> f64 {
 
 /// How far `p` is from the edge of the line (0 or less = on it).
 pub fn edge_distance(it: &Item, s: &Stroke, p: DVec2) -> f64 {
+    if let Some((min, max)) = s.fill_box(it.pos, it.size) {
+        return fill_distance(s.fill, min, max, s.round(it.size), p);
+    }
     let pts = s.world(it.pos, it.size);
     let d = match pts.len() {
         1 => (p - pts[0]).length(),
         _ => pts.windows(2).map(|w| seg_dist(p, w[0], w[1])).fold(f64::MAX, f64::min),
     };
     d - s.width(it.size) * 0.5
+}
+
+/// How far a point is outside a filled shape (below 0: inside).
+pub fn fill_distance(fill: u8, min: DVec2, max: DVec2, round: f64, p: DVec2) -> f64 {
+    let (c, h) = ((min + max) * 0.5, ((max - min) * 0.5).max(DVec2::splat(1e-9)));
+    let d = p - c;
+    if fill == FILL_ELLIPSE {
+        let k = (d / h).length();
+        let g = (d / (h * h)).length();
+        return if g > 1e-12 { k * (k - 1.0) / g } else { -h.min_element() };
+    }
+    let r = round.clamp(0.0, h.min_element());
+    let q = d.abs() - h + r;
+    q.max(DVec2::ZERO).length() + q.x.max(q.y).min(0.0) - r
 }
 
 /// The points to draw on screen: those closer than `min_px` to the last one drawn are skipped
@@ -146,9 +198,18 @@ pub enum Pen {
 }
 
 impl Pen {
-    /// It makes lines (in the pen's colour and size).
+    /// It draws (in the pen's colours).
     pub fn draws(self) -> bool {
         self != Pen::Erase
+    }
+
+    /// What it leaves: a line, or a filled rectangle or ellipse.
+    pub fn fill(self) -> u8 {
+        match self {
+            Pen::Rect => FILL_RECT,
+            Pen::Ellipse => FILL_ELLIPSE,
+            _ => 0,
+        }
     }
 
     pub fn shape(self) -> bool {
@@ -275,8 +336,9 @@ impl App {
                 return;
             }
             Some(Pen::Erase) => &mut self.prefs.eraser_size,
-            Some(_) => &mut self.prefs.pen_size,
-            None => return,
+            Some(Pen::Arrow) => &mut self.prefs.shape_size,
+            Some(Pen::Draw) => &mut self.prefs.pen_size,
+            Some(_) | None => return,
         };
         *size = (*size * 1.15f32.powf(steps)).clamp(MIN_SIZE, MAX_SIZE);
         if (*size - size.round()).abs() < 0.08 {
@@ -295,7 +357,13 @@ impl App {
                     self.set_status("The board server needs the newest version for drawing");
                     return;
                 }
-                let width = self.prefs.pen_size as f64 / self.camera.zoom;
+                // (Shapes have a size of their own; a filled one only a hairline for old apps.)
+                let px = match pen {
+                    Pen::Arrow => self.prefs.shape_size,
+                    Pen::Rect | Pen::Ellipse => 1.0,
+                    _ => self.prefs.pen_size,
+                };
+                let width = px as f64 / self.camera.zoom;
                 self.tool.drag = Drag::Draw { points: vec![world], width };
             }
             Pen::Erase => {
@@ -326,8 +394,9 @@ impl App {
         }
     }
 
-    /// The line being drawn right now as it looks (Shift: straight from where it started).
-    pub fn live_stroke(&self) -> Option<(Vec<DVec2>, f64, [f32; 3])> {
+    /// The line being drawn right now as it looks (Shift: straight from where it started),
+    /// and for a filled shape its kind and corner radius.
+    pub fn live_stroke(&self) -> Option<(Vec<DVec2>, f64, [f32; 3], u8, f64)> {
         let Drag::Draw { points, width } = &self.tool.drag else { return None };
         let here = self.camera.screen_to_world(self.cursor);
         let pts = if let Some(pen) = self.tool.pen.filter(|p| p.shape()) {
@@ -338,19 +407,24 @@ impl App {
         } else {
             points.clone()
         };
-        Some((pts, *width, linear(self.prefs.pen_color)))
+        let fill = self.tool.pen.map_or(0, Pen::fill);
+        Some((pts, *width, linear(self.prefs.pen_color), fill, self.prefs.shape_round as f64 / self.camera.zoom))
     }
 
     /// The button came up: the line becomes an item of its own.
     pub fn finish_stroke(&mut self) {
-        let Some((pts, width, color)) = self.live_stroke() else { return };
+        let Some((pts, width, color, fill, round)) = self.live_stroke() else { return };
         self.tool.drag = Drag::None;
         // (A shape from a click, not a drag: nothing.)
         let (lo, hi) = pts.iter().fold((pts[0], pts[0]), |(a, b), p| (a.min(*p), b.max(*p)));
         if self.tool.pen.is_some_and(Pen::shape) && (hi - lo).max_element() * self.camera.zoom < 3.0 {
             return;
         }
-        let (pos, size, stroke) = make(&pts, width, SIMPLIFY_PX / self.camera.zoom);
+        let (pos, size, mut stroke) = make(&pts, width, SIMPLIFY_PX / self.camera.zoom);
+        if fill != 0 {
+            stroke.fill = fill;
+            stroke.r = if fill == FILL_RECT { (round / (size.x + size.y)).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        }
         self.board.checkpoint();
         self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color, note: None, crop: None, comment: None, stroke: Some(Arc::new(stroke)) });
     }
@@ -391,6 +465,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filled_shapes_are_hit_inside() {
+        let (min, max) = (DVec2::ZERO, DVec2::new(200.0, 100.0));
+        assert!(fill_distance(FILL_RECT, min, max, 0.0, DVec2::new(100.0, 50.0)) < 0.0);
+        assert!((fill_distance(FILL_RECT, min, max, 0.0, DVec2::new(210.0, 50.0)) - 10.0).abs() < 1e-9);
+        // A round corner: the box's corner is outside.
+        assert!(fill_distance(FILL_RECT, min, max, 30.0, DVec2::new(1.0, 1.0)) > 0.0);
+        assert!(fill_distance(FILL_ELLIPSE, min, max, 0.0, DVec2::new(100.0, 50.0)) < 0.0);
+        assert!(fill_distance(FILL_ELLIPSE, min, max, 0.0, DVec2::new(5.0, 5.0)) > 0.0);
+        // Old files and apps: no fill is a line.
+        let s: Stroke = serde_json::from_str(r#"{"w":0.1,"p":[1,2]}"#).unwrap();
+        assert_eq!((s.fill, s.r), (0, 0.0));
+        assert!(!serde_json::to_string(&s).unwrap().contains("fill"));
+    }
 
     #[test]
     fn shapes_have_their_lines() {
@@ -453,8 +542,10 @@ mod tests {
         // A dot has a box as big as the pen.
         let (pos, size, s) = make(&[p(10.0, 10.0)], 4.0, 0.01);
         assert_eq!((pos, size, s.p.len()), (p(8.0, 8.0), p(4.0, 4.0), 2));
-        assert!(Stroke { w: 0.0, p: vec![1, 2] }.good().is_none());
-        assert!(Stroke { w: 0.1, p: vec![1] }.good().is_none());
+        assert!(Stroke { w: 0.0, p: vec![1, 2], ..Default::default() }.good().is_none());
+        assert!(Stroke { w: 0.1, p: vec![1], ..Default::default() }.good().is_none());
+        assert!(Stroke { w: 0.1, p: vec![1, 2], fill: 3, ..Default::default() }.good().is_none());
+        assert!(Stroke { w: 0.1, p: vec![1, 2], r: f32::NAN, ..Default::default() }.good().is_none());
         assert!(s.good().is_some());
     }
 

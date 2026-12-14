@@ -1340,7 +1340,7 @@ mod tests {
     fn older_apps_get_no_comments_or_lines() {
         let rec = |id| proto::ItemRec { id, media: None, x: 0.0, y: 0.0, w: 1.0, h: 1.0, color: None, note: None, crop: None, stroke: None, comment: None };
         let c = crate::comments::Comment { text: "x".into(), name: "a".into(), color: [0; 3], owner: Some(1), area: [0.0, 0.0, 1.0, 1.0] };
-        let items = vec![rec(1), proto::ItemRec { comment: Some(c), ..rec(2) }, proto::ItemRec { stroke: Some(crate::draw::Stroke { w: 0.01, p: vec![0, 0, 1, 1] }), ..rec(3) }];
+        let items = vec![rec(1), proto::ItemRec { comment: Some(c), ..rec(2) }, proto::ItemRec { stroke: Some(crate::draw::Stroke { w: 0.01, p: vec![0, 0, 1, 1], ..Default::default() }), ..rec(3) }];
         let ids = |feats| for_app(&items, feats).iter().map(|r| r.id).collect::<Vec<_>>();
         assert_eq!(ids(proto::FEATS), [1, 2, 3]);
         assert_eq!(ids(proto::FEAT_DRAW), [1, 3]);

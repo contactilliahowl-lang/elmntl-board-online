@@ -32,7 +32,8 @@ pub struct Seg {
     pub ends: [f32; 4],
     /// Linear RGBA.
     pub color: [f32; 4],
-    /// Half the line width in pixels (the rest is unused).
+    /// Half the line width in pixels; or for a filled shape (`ends` its box), the corner radius
+    /// and 1 (rectangle) or 2 (ellipse). The rest is unused.
     pub width: [f32; 4],
 }
 
