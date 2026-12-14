@@ -105,6 +105,7 @@ impl App {
     /// Alt is held for the eyedropper. (Ctrl+Alt is AltGr, which types letters.)
     pub fn picking(&self) -> bool {
         self.mods.alt_key()
+            && !self.right_alt // (Right Alt + click on a teammate's picture is a timeout)
             && !self.mods.control_key()
             && !self.mods.super_key()
             && self.gpu.can_pick

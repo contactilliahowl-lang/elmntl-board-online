@@ -56,6 +56,8 @@ pub struct Peer {
     /// What they see: centre and size of their window (world). None: their app or the
     /// server is older than 0.6.1.
     pub view: Option<(DVec2, DVec2)>,
+    /// In timeout until then (`timeout.rs`).
+    pub timeout_until: Option<Instant>,
 }
 
 /// Seconds until the next try, after `tries` failed ones. Never gives up.
@@ -96,6 +98,10 @@ pub struct Online {
     pub(super) infos: HashMap<String, MediaInfo>,
     /// What the server can do (`proto::FEATS`).
     pub(super) server_feats: u32,
+    /// Our number on the server (`Welcome`).
+    pub(super) me: u32,
+    /// We're in timeout until then (`timeout.rs`).
+    pub timeout_until: Option<Instant>,
     /// Our name and look as the server knows them, and since when.
     me_sent: (String, proto::Look),
     me_at: Instant,
@@ -186,6 +192,8 @@ impl Online {
             announced: HashSet::new(),
             infos: HashMap::new(),
             server_feats: 0,
+            me: u32::MAX,
+            timeout_until: None,
             me_sent: Default::default(),
             me_at: Instant::now(),
             sending: HashSet::new(),
@@ -909,8 +917,9 @@ impl App {
 
     fn on_msg(&mut self, on: &mut Online, m: Msg) {
         match m {
-            Msg::Welcome { peer: _, board, peers, items, media, feats } => {
+            Msg::Welcome { peer, board, peers, items, media, feats } => {
                 on.server_feats = feats;
+                on.me = peer;
                 self.on_welcome(on, board, peers, items, media);
             }
             Msg::Remote { from: _, upserts, removes, order } => {
@@ -1014,6 +1023,7 @@ impl App {
                     self.window.request_redraw();
                 }
             }
+            Msg::TimedOut { peer, by, secs } => self.on_timed_out(on, peer, by, secs),
             Msg::PeerLeft { peer } => {
                 if let Some(p) = on.peers.remove(&peer)
                     && !self.in_background
@@ -1428,7 +1438,7 @@ fn want(on: &mut Online, key: &str) {
 
 fn new_peer(p: proto::PeerInfo) -> Peer {
     let [r, g, b] = p.look.color.unwrap_or(crate::prefs::COLORS[p.id as usize % crate::prefs::COLORS.len()]);
-    Peer { name: p.name, color: egui::Color32::from_rgb(r, g, b), skin: p.look.skin, cursor: None, shown: DVec2::ZERO, view: None }
+    Peer { name: p.name, color: egui::Color32::from_rgb(r, g, b), skin: p.look.skin, cursor: None, shown: DVec2::ZERO, view: None, timeout_until: None }
 }
 
 /// Where our camera goes to see what they see: all of it, as big as our window allows.

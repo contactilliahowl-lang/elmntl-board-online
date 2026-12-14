@@ -629,6 +629,12 @@ impl App {
                     self.clip = Some((String::new(), self.board.items().iter().filter(|it| ids.contains(&it.id)).cloned().collect()));
                 }
                 "newboard" => self.new_board(),
+                // Timeout for the first teammate in the online bar.
+                "timeout" => {
+                    if let Some(id) = self.online.as_ref().and_then(|o| o.peers.keys().next().copied()) {
+                        self.timeout_peer(id);
+                    }
+                }
                 "pasteclip" => {
                     if let Some((_, items)) = self.clip.clone() {
                         self.paste_items(items);

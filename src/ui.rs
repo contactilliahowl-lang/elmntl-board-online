@@ -67,6 +67,8 @@ pub struct UiActions {
     pub copy_link: Option<String>,
     /// A teammate's picture in the online bar was clicked (follow them, or stop) / "Stop following".
     pub go_to_peer: Option<u32>,
+    /// Right Alt + click on a teammate's picture: timeout (`app/timeout.rs`).
+    pub timeout_peer: Option<u32>,
     pub stop_following: bool,
     /// A tab was dragged over another one: from this slot to that one.
     pub move_tab: Option<(usize, usize)>,
@@ -108,6 +110,7 @@ impl UiActions {
             || self.save_local_copy
             || self.copy_link.is_some()
             || self.go_to_peer.is_some()
+            || self.timeout_peer.is_some()
             || self.stop_following
             || self.move_tab.is_some()
             || self.update
@@ -152,6 +155,7 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     draw_crop(app, &ctx, &mut actions);
     draw_cursors(app, &ctx);
     draw_follow_frame(app, &ctx);
+    draw_timeout(app, &ctx);
     draw_join(app, &ctx, &mut actions);
     crate::prefs::draw(app, &ctx);
     draw_save_prompt(app, &ctx, &mut actions);
@@ -1004,6 +1008,8 @@ const BOTTOM_ROW: f32 = 35.0;
 
 /// One full breath of the purple download glow (half up, half down).
 const BREATH_SECS: f32 = 2.5;
+/// One breath of the red timeout strip.
+const TIMEOUT_BREATH: f32 = 1.6;
 
 fn draw_bottom(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
     let screen = ctx.content_rect();
@@ -1041,6 +1047,15 @@ fn draw_bottom(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
         theme::vgradient(&painter, strip, &stops);
         layers.push(stops);
         ctx.request_repaint(); // fading / breathing
+    }
+    // In timeout: red, breathing faster.
+    let red = timeout_shown(app, ctx);
+    if red > 0.0 {
+        let phase = (ctx.input(|i| i.time) as f32 / TIMEOUT_BREATH) * std::f32::consts::TAU;
+        let glow = red * (0.7 + 0.3 * phase.cos());
+        let stops: Vec<(f32, Color32)> = theme::STRIP_RED.iter().map(|&(t, c)| (t, c.gamma_multiply(glow))).collect();
+        theme::vgradient(&painter, strip, &stops);
+        layers.push(stops);
     }
     app.strip = (strip, layers);
 
@@ -2242,6 +2257,46 @@ fn draw_follow_frame(app: &App, ctx: &egui::Context) {
     painter.rect_stroke(ctx.content_rect(), radius, Stroke::new(3.0, color.gamma_multiply(shown)), StrokeKind::Inside);
 }
 
+/// How much of a timeout shows (it fades in and out); keeps the frames coming meanwhile.
+fn timeout_shown(app: &App, ctx: &egui::Context) -> f32 {
+    let on = app.timed_out().is_some();
+    let shown = ctx.animate_bool_with_time(egui::Id::unique("timeout-look"), on, 0.25);
+    if shown > 0.0 {
+        ctx.request_repaint();
+    }
+    shown
+}
+
+/// In timeout (`app/timeout.rs`): a red frame around the window and "TIMEOUT" with the
+/// seconds left in the middle (the strip at the bottom breathes red, `draw_bottom`).
+fn draw_timeout(app: &App, ctx: &egui::Context) {
+    let shown = timeout_shown(app, ctx);
+    if shown <= 0.0 {
+        return;
+    }
+    let id = egui::Id::unique("timeout-left");
+    if let Some(left) = app.timed_out() {
+        ctx.data_mut(|d| d.insert_temp(id, left));
+    }
+    let left: f32 = ctx.data(|d| d.get_temp(id)).unwrap_or(0.0);
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("timeout")));
+    let screen = ctx.content_rect();
+    let round = if cfg!(windows) && !app.window.is_maximized() && app.window.fullscreen().is_none() { 8 } else { 0 };
+    let radius = egui::CornerRadius { nw: 0, ne: 0, sw: round, se: round };
+    painter.rect_stroke(screen, radius, Stroke::new(4.0, theme::TIMEOUT_RED.gamma_multiply(shown)), StrokeKind::Inside);
+
+    let size = (screen.width() * 0.14).clamp(64.0, 180.0);
+    let center = screen.center() - Vec2::new(0.0, size * 0.25);
+    let shadow = Color32::from_black_alpha((140.0 * shown) as u8);
+    for (text, font, at) in [
+        ("TIMEOUT".to_string(), theme::rubik(size), center),
+        (format!("0:{:02}", left.ceil() as u32), theme::rubik(size * 0.3), center + Vec2::new(0.0, size * 0.72)),
+    ] {
+        painter.text(at + Vec2::new(0.0, 3.0), Align2::CENTER_CENTER, &text, font.clone(), shadow);
+        painter.text(at, Align2::CENTER_CENTER, &text, font, theme::TIMEOUT_RED.gamma_multiply(shown));
+    }
+}
+
 /// Teammates' cursors on the board, with their names.
 fn draw_cursors(app: &App, ctx: &egui::Context) {
     let Some(on) = app.online_here() else { return };
@@ -2363,7 +2418,10 @@ fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
     };
     // Not by choice: say why without hovering.
     let why = reason.clone().filter(|_| !on.auto && !on.by_choice);
-    let peers: Vec<(u32, String, Color32)> = on.peers.iter().map(|(id, p)| (*id, p.name.clone(), p.color)).collect();
+    let now = std::time::Instant::now();
+    let peers: Vec<(u32, String, Color32, bool)> =
+        on.peers.iter().map(|(id, p)| (*id, p.name.clone(), p.color, p.timeout_until.is_some_and(|t| t > now))).collect();
+    let right_alt = app.right_alt;
     let old_copy = on.old_copy();
     let following = app.follow.as_ref().map(|f| f.peer);
     let link = live.then(|| (on.addr.clone(), on.code.clone()));
@@ -2389,21 +2447,35 @@ fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) 
                 }
                 if !peers.is_empty() {
                     ui.add_space(4.0);
-                    for (id, name, color) in peers.iter().take(SHOWN_PEERS) {
+                    for (id, name, color, timed_out) in peers.iter().take(SHOWN_PEERS) {
                         let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::click());
                         let t = hover_t(ctx, &resp);
                         let followed = following == Some(*id);
                         let ring = if followed { 1.0 } else { t };
-                        if ring > 0.0 {
-                            ui.painter().circle_stroke(r.center(), 12.5, Stroke::new(1.5, Color32::WHITE.gamma_multiply(ring)));
+                        if *timed_out {
+                            ui.painter().circle_stroke(r.center(), 13.0, Stroke::new(2.0, theme::TIMEOUT_RED));
+                            ctx.request_repaint_after(std::time::Duration::from_millis(500)); // (to take it off)
+                        } else if ring > 0.0 {
+                            let c = if right_alt { theme::TIMEOUT_RED } else { Color32::WHITE };
+                            ui.painter().circle_stroke(r.center(), 12.5, Stroke::new(1.5, c.gamma_multiply(ring)));
                         }
                         ui.painter().circle_filled(r.center(), 11.0, *color);
                         let initial: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
                         ui.painter().text(r.center(), Align2::CENTER_CENTER, initial, theme::rubik(12.0), ink_on(*color));
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let tip = if followed { format!("Stop following {name}") } else { format!("{name}: click to follow them and see what they see") };
+                        let tip = if *timed_out {
+                            format!("{name} is in timeout")
+                        } else if followed {
+                            format!("Stop following {name}")
+                        } else {
+                            format!("{name}: click to follow them and see what they see\nRight Alt + click: timeout ({} s)", crate::online::proto::TIMEOUT_SECS)
+                        };
                         if resp.on_hover_text(tip).clicked() {
-                            actions.go_to_peer = Some(*id);
+                            if right_alt {
+                                actions.timeout_peer = Some(*id);
+                            } else {
+                                actions.go_to_peer = Some(*id);
+                            }
                         }
                     }
                     if peers.len() > SHOWN_PEERS {

@@ -176,6 +176,8 @@ impl App {
                 self.motion.stop_glide();
                 self.tool.drag = Drag::Pan { last: self.cursor };
             }
+            // In timeout: looking only (right / middle still move the view).
+            (MouseButton::Left, ElementState::Pressed) if self.timed_out().is_some() => {}
             (MouseButton::Left, ElementState::Pressed) => self.on_left_press(),
             (MouseButton::Left, ElementState::Released) if matches!(self.tool.drag, Drag::Draw { .. }) => self.finish_stroke(),
             (MouseButton::Left, ElementState::Released) if let Drag::Comment { start, current } = self.tool.drag => {

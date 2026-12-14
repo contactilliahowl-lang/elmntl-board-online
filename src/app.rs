@@ -26,6 +26,7 @@ use crate::video::{self, DecodeSession, JobResult, Tier, VideoJobs, VideoSource}
 mod follow;
 mod studio;
 mod sync;
+mod timeout;
 pub use follow::Follow;
 pub use studio::{JoinDialog, LivePrompt, Studio};
 pub use sync::Link;
@@ -230,6 +231,8 @@ pub struct App {
     pub motion: crate::tools::Motion,
 
     pub mods: ModifiersState,
+    /// Right Alt is held (with a click on a teammate's picture: timeout).
+    pub right_alt: bool,
     pub picker: crate::picker::Picker,
     pub cursor: DVec2,
     pub cursor_in_window: bool,
@@ -446,6 +449,7 @@ impl App {
             selection: HashSet::new(),
             tool: ToolState::new(),
             mods: ModifiersState::empty(),
+            right_alt: false,
             picker: Default::default(),
             cursor: DVec2::ZERO,
             cursor_in_window: false,
@@ -621,6 +625,15 @@ impl App {
         if input && std::env::var_os("ELMNTL_TEST_DO").is_some() {
             return;
         }
+        match &event {
+            WindowEvent::KeyboardInput { event: k, .. }
+                if k.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::AltRight) =>
+            {
+                self.right_alt = k.state == winit::event::ElementState::Pressed;
+            }
+            WindowEvent::Focused(false) => self.right_alt = false,
+            _ => {}
+        }
         if self.splash_takes(&event) {
             self.window.request_redraw();
             return;
@@ -669,9 +682,15 @@ impl App {
             WindowEvent::MouseWheel { delta, .. } if !response.consumed && !self.modal_open() => self.on_wheel(delta),
             WindowEvent::PinchGesture { delta, .. } if !response.consumed && !self.modal_open() => self.on_pinch(delta),
             WindowEvent::KeyboardInput { event, .. } => {
-                if !self.egui_ctx.egui_wants_keyboard_input() && !self.modal_open() {
+                let blocked = self.timed_out().is_some()
+                    && matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(c) if !self.key_in_timeout(c));
+                if !self.egui_ctx.egui_wants_keyboard_input() && !self.modal_open() && !blocked {
                     self.on_key(&event);
                 }
+            }
+            WindowEvent::DroppedFile(_) if self.timed_out().is_some() => {
+                self.hovering_files = false;
+                self.set_status("You're in timeout: nothing can be added");
             }
             WindowEvent::DroppedFile(path) => {
                 self.hovering_files = false;
@@ -1065,6 +1084,9 @@ impl App {
         }
         if let Some((from, to)) = a.move_tab {
             self.move_tab(from, to);
+        }
+        if let Some(id) = a.timeout_peer {
+            self.timeout_peer(id);
         }
         if let Some(id) = a.go_to_peer {
             self.follow_peer(id);
@@ -2439,6 +2461,9 @@ impl App {
 
     /// "Send to board" was clicked in the browser extension.
     fn pump_inbox(&mut self) {
+        if self.timed_out().is_some() {
+            return; // (they wait in the inbox until it's over)
+        }
         while let Ok(picked) = self.inbox.try_recv() {
             let platform = crate::grab::platform_of(picked["url"].as_str().unwrap_or_default());
             // Instagram, X, Pinterest: the helper downloaded the post already (with the browser's

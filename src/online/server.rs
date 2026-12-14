@@ -465,6 +465,8 @@ struct Room {
     working: HashSet<String>,
     /// Files whose last item was deleted, and when they go.
     deleted: HashMap<String, Instant>,
+    /// When each person last put someone in timeout.
+    timeouts_at: HashMap<u32, Instant>,
 }
 
 impl Room {
@@ -477,9 +479,30 @@ impl Room {
             backup_due: false,
             last_backup,
             uploads: HashMap::new(),
+            timeouts_at: HashMap::new(),
             offers: HashMap::new(),
             working: HashSet::new(),
             deleted: HashMap::new(),
+        }
+    }
+
+    /// `by` puts `peer` in timeout: everyone who knows timeouts hears it (the one in timeout
+    /// stops changing the board; the others see it on their picture). At most one a second
+    /// from each person.
+    fn timeout(&mut self, by: u32, peer: u32) {
+        if by == peer || !self.peers.contains_key(&peer) {
+            return;
+        }
+        let now = Instant::now();
+        if self.timeouts_at.get(&by).is_some_and(|t| now.duration_since(*t) < Duration::from_secs(1)) {
+            return;
+        }
+        self.timeouts_at.retain(|id, _| self.peers.contains_key(id));
+        self.timeouts_at.insert(by, now);
+        log::info!("server: {by} put {peer} in timeout");
+        let m = Msg::TimedOut { peer, by, secs: proto::TIMEOUT_SECS };
+        for p in self.peers.values().filter(|p| p.feats & proto::FEAT_TIMEOUT != 0) {
+            p.out.send(&m);
         }
     }
 
@@ -1128,6 +1151,7 @@ impl Core {
             Msg::ListFiles => r.send_files(from),
             Msg::CleanFiles { key } => r.clean_for(from, key.as_deref()),
             Msg::Cursor { pos, view } => r.send_others(from, &Msg::PeerCursor { peer: from, pos, view }),
+            Msg::Timeout { peer } => r.timeout(from, peer),
             Msg::Me { name, look } => {
                 let Some(p) = r.peers.get_mut(&from) else { return };
                 let name = Some(clean_name(&name)).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| p.info.name.clone());

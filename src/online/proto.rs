@@ -28,12 +28,16 @@ pub const VERSION: u32 = 3;
 /// a frame), and the server keeps the line when such an app moves one.
 /// 16: comments (`ItemRec::comment`). Apps without it never get them, nor are they sent to a
 /// server without it.
-pub const FEATS: u32 = FEAT_FILES | FEAT_CROP | FEAT_LOOKS | FEAT_DRAW | FEAT_COMMENT;
+/// 32: `Timeout` / `TimedOut`: a teammate can't change the board for a while.
+pub const FEATS: u32 = FEAT_FILES | FEAT_CROP | FEAT_LOOKS | FEAT_DRAW | FEAT_COMMENT | FEAT_TIMEOUT;
 pub const FEAT_FILES: u32 = 1;
 pub const FEAT_CROP: u32 = 2;
 pub const FEAT_LOOKS: u32 = 4;
 pub const FEAT_DRAW: u32 = 8;
 pub const FEAT_COMMENT: u32 = 16;
+pub const FEAT_TIMEOUT: u32 = 32;
+/// How long a timeout lasts.
+pub const TIMEOUT_SECS: u32 = 45;
 pub const DEFAULT_PORT: u16 = 47800;
 
 /// The port we use (ELMNTL_PORT: another one, for test copies on one PC).
@@ -219,6 +223,8 @@ pub enum Msg {
     },
     /// Both ways, every few seconds when nothing else is said (a silent link = gone).
     Ping,
+    /// Put this teammate in timeout (`FEAT_TIMEOUT`).
+    Timeout { peer: u32 },
 
     // ---- server -> app
     /// Lobby: the studio's boards (again whenever something changes).
@@ -278,6 +284,8 @@ pub enum Msg {
     PeerLeft { peer: u32 },
     /// Another name, colour or cursor.
     PeerChanged { peer: PeerInfo },
+    /// `peer` can't change the board for `secs` seconds, `by` says so (`FEAT_TIMEOUT`).
+    TimedOut { peer: u32, by: u32, secs: u32 },
     PeerCursor {
         peer: u32,
         pos: Option<[f64; 2]>,

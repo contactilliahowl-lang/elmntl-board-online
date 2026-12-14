@@ -54,6 +54,16 @@ pub const STRIP_DARK: [(f32, Color32); 5] = [
     (0.75, rgba(16, 16, 16, 0.75)),
     (1.0, rgba(22, 22, 22, 0.98)),
 ];
+/// In timeout (`app/timeout.rs`): red, breathing, on top of the dark.
+pub const STRIP_RED: [(f32, Color32); 5] = [
+    (0.0, rgba(0, 0, 0, 0.0)),
+    (0.25, rgba(70, 8, 8, 0.12)),
+    (0.5, rgba(150, 18, 18, 0.28)),
+    (0.75, rgba(205, 28, 28, 0.42)),
+    (1.0, rgba(235, 40, 40, 0.55)),
+];
+/// Frame and letters of a timeout.
+pub const TIMEOUT_RED: Color32 = Color32::from_rgb(235, 45, 45);
 /// While downloading (Variant2): a slightly bluish dark, with `STRIP_PURPLE` on top.
 pub const STRIP_DOWNLOADING: [(f32, Color32); 5] = [
     (0.0, rgba(12, 12, 12, 0.0)),
