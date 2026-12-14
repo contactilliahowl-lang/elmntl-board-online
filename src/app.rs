@@ -143,8 +143,6 @@ impl Doc {
 /// Notes are drawn with the exact pixels once the view has been still this long.
 const NOTES_REST: Duration = Duration::from_millis(120);
 
-/// Less than this of deleted files stays in a board file.
-const DROP_FROM: u64 = 1_000_000;
 
 /// What the tab bar shows for one tab.
 pub struct TabInfo {
@@ -2778,9 +2776,8 @@ impl App {
         })
     }
 
-    /// Saving only adds to a board file. When files of deleted items make up a good part of it,
-    /// it's written anew without them: these are their media. (Not for every little picture: a
-    /// board of 5 GB would be written again each time.)
+    /// Saving only adds to a board file. When it holds files of deleted items, it's written anew
+    /// without them (Illia: deleted from the board = gone from the drive): these are their media.
     fn deleted_in_file(&self, path: &Path, used: &HashSet<MediaId>) -> Vec<SaveMedia> {
         let mut gone = Vec::new();
         let mut kept: HashMap<u64, u64> = HashMap::new(); // offset -> length
@@ -2801,7 +2798,27 @@ impl App {
         }
         let size = std::fs::metadata(path).map_or(0, |md| md.len());
         let rest = size.saturating_sub(kept.values().sum());
-        if self.video_jobs.preparing > 0 || rest < DROP_FROM || rest < size / 10 { Vec::new() } else { gone }
+        if self.video_jobs.preparing > 0 || rest == 0 { Vec::new() } else { gone }
+    }
+
+    /// This board's photos and videos no item uses any more (nor anything open in another tab):
+    /// their copies in the cache can go.
+    fn deleted_hashes(&self, used: &HashSet<MediaId>) -> Vec<[u8; 32]> {
+        let owner = self.media.owner;
+        let mut keep: HashSet<[u8; 32]> = HashSet::new();
+        let mut gone = Vec::new();
+        for (id, m) in &self.media.map {
+            let Some(h) = m.hash else { continue };
+            if m.owner != owner || used.contains(id) {
+                keep.insert(h);
+            } else {
+                gone.push(h);
+            }
+        }
+        gone.retain(|h| !keep.contains(h));
+        gone.sort_unstable();
+        gone.dedup();
+        gone
     }
 
     fn start_save(&mut self, path: PathBuf, compact: bool) {
@@ -2816,6 +2833,8 @@ impl App {
                 return;
             }
         };
+        let used: HashSet<MediaId> = self.board.items().iter().map(|it| it.media).collect();
+        project::forget(&self.deleted_hashes(&used));
         let (tx, rx) = crossbeam_channel::bounded(1);
         std::thread::Builder::new()
             .name("save".into())

@@ -235,14 +235,66 @@ fn put_aside(drop: &[SaveMedia]) -> Result<Vec<(MediaId, PathBuf)>, String> {
 /// Cache folder for pictures that were deleted from a board file while it's open.
 const ASIDE: &str = "deleted";
 
-/// At the start: what earlier sessions put aside isn't needed any more.
+/// At the start: what earlier sessions put aside isn't needed any more, nor the cached copies
+/// of deleted photos and videos (`forget`).
 pub fn clear_aside() {
+    let cache = crate::ffmpeg::cache_dir();
     let old = |p: &Path| p.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 2 * 24 * 3600));
-    for f in std::fs::read_dir(crate::ffmpeg::cache_dir().join(ASIDE)).into_iter().flatten().flatten() {
+    for f in std::fs::read_dir(cache.join(ASIDE)).into_iter().flatten().flatten() {
         if old(&f.path()) {
             let _ = std::fs::remove_file(f.path());
         }
     }
+    forget_now(&cache);
+}
+
+/// The list of deleted media (hashes) whose copies in the cache go at the next start: until
+/// then undo still finds them.
+const FORGET: &str = "deleted.txt";
+/// (Not more than this many waiting.)
+const MAX_FORGET: usize = 20_000;
+
+/// Photos and videos deleted from a board (saved without them): their cached copies (the
+/// clip taken out of the board file, the small previews, the copy put aside) go next time.
+pub fn forget(hashes: &[[u8; 32]]) {
+    if !hashes.is_empty() {
+        forget_in(&crate::ffmpeg::cache_dir(), hashes);
+    }
+}
+
+fn forget_in(cache: &Path, hashes: &[[u8; 32]]) {
+    let list = cache.join(FORGET);
+    let mut all: Vec<String> = std::fs::read_to_string(&list).unwrap_or_default().lines().map(str::to_string).collect();
+    for h in hashes {
+        let h = hex(h);
+        if !all.contains(&h) {
+            all.push(h);
+        }
+    }
+    let from = all.len().saturating_sub(MAX_FORGET);
+    let _ = std::fs::write(&list, all[from..].join("\n"));
+}
+
+/// Remove the cached copies on the list (a file in use stays on it for the next time).
+fn forget_now(cache: &Path) {
+    let list = cache.join(FORGET);
+    let Ok(text) = std::fs::read_to_string(&list) else { return };
+    let mut left = Vec::new();
+    for h in text.lines().map(str::trim).filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())) {
+        let mut ok = true;
+        for dir in ["media", "proxies", ASIDE] {
+            for f in std::fs::read_dir(cache.join(dir)).into_iter().flatten().flatten() {
+                let name = f.file_name().to_string_lossy().into_owned();
+                if (name.starts_with(&format!("{h}.")) || name.starts_with(&format!("{h}_"))) && std::fs::remove_file(f.path()).is_err() {
+                    ok = false;
+                }
+            }
+        }
+        if !ok {
+            left.push(h.to_string());
+        }
+    }
+    let _ = if left.is_empty() { std::fs::remove_file(&list) } else { std::fs::write(&list, left.join("\n")) };
 }
 
 fn write_or_clear(job: &SaveJob) -> Result<SaveOutcome, String> {
@@ -515,6 +567,33 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cached_copies_of_deleted_media_go_at_the_next_start() {
+        let cache = std::env::temp_dir().join(format!("elmntl-forget-{}", std::process::id()));
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        for dir in ["media", "proxies", ASIDE] {
+            std::fs::create_dir_all(cache.join(dir)).unwrap();
+        }
+        let files = [
+            cache.join("media").join(format!("{}.mp4", hex(&a))),
+            cache.join("proxies").join(format!("{}_180.mp4", hex(&a))),
+            cache.join("proxies").join(format!("{}_360.mp4", hex(&a))),
+            cache.join(ASIDE).join(format!("{}.png", hex(&a))),
+        ];
+        let keep = cache.join("media").join(format!("{}.mp4", hex(&b)));
+        for f in files.iter().chain([&keep]) {
+            std::fs::write(f, b"x").unwrap();
+        }
+        forget_in(&cache, &[a]);
+        forget_in(&cache, &[a]); // (once on the list)
+        assert_eq!(std::fs::read_to_string(cache.join(FORGET)).unwrap(), hex(&a));
+        assert!(files.iter().all(|f| f.exists()), "undo still needs them in this session");
+        forget_now(&cache);
+        assert!(files.iter().all(|f| !f.exists()) && keep.exists());
+        assert!(!cache.join(FORGET).exists());
+        let _ = std::fs::remove_dir_all(&cache);
     }
 
     #[test]
