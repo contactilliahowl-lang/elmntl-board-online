@@ -30,12 +30,14 @@ const BACKUPS: usize = 48;
 /// This many wrong codes in a row from one address, then one try per `LOCKED_FOR`.
 const WRONG_CODES: u32 = 5;
 const LOCKED_FOR: Duration = Duration::from_secs(30);
-/// The file of an item that's deleted goes this long after it (until then undo brings it back).
-pub const KEEP_DELETED: Duration = Duration::from_secs(10 * 60);
+/// The file of an item that's deleted goes this long after it (until then undo brings it back;
+/// later the app that still has the file sends it again). Illia: deleted = gone from the folder.
+pub const KEEP_DELETED: Duration = Duration::from_secs(60);
 /// One that's in use by a program, or still arriving, right then: tried again after this.
 const DELETE_AGAIN: Duration = Duration::from_secs(30);
-/// Files that were left over anyway (the server was restarted in between ...) go after this.
-const KEEP_UNUSED: Duration = Duration::from_secs(7 * 24 * 3600);
+/// Files that were left over anyway (the server was restarted in between ...) go after this,
+/// on boards nobody has open.
+const KEEP_UNUSED: Duration = Duration::from_secs(10 * 60);
 const TIDY_EVERY: Duration = Duration::from_secs(600);
 /// Never fill the disk completely.
 const KEEP_FREE: u64 = 1 << 30;
@@ -745,7 +747,7 @@ impl Core {
         log::info!("server: stopped");
     }
 
-    /// Remove files that no item has used for a week, on boards nobody has open now.
+    /// Remove files that no item has used for `KEEP_UNUSED`, on boards nobody has open now.
     fn tidy(&mut self) {
         for r in self.rooms.values_mut().filter(|r| r.peers.is_empty() && r.working.is_empty() && r.uploads.is_empty()) {
             let (changed, files, bytes) = r.store.tidy(SystemTime::now(), KEEP_UNUSED);

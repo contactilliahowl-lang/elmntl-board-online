@@ -716,7 +716,7 @@ impl ServerApp {
                     ui.add(name);
                 });
                 ui.add(egui::Label::new(text(files, 13.0, theme::GREY)).truncate())
-                    .on_hover_text("Files on the board, and the space its folder takes (files of deleted items stay for a week)");
+                    .on_hover_text("Files on the board, and the space its folder takes (files of deleted items go a minute after them)");
                 if !b.people.is_empty() {
                     ui.add(egui::Label::new(text(b.people.join(", "), 13.0, theme::LILAC)).truncate());
                 }
