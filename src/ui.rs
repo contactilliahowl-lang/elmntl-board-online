@@ -940,7 +940,7 @@ fn cursor_icon(app: &App, over_hud: bool) -> CursorIcon {
         Drag::Move { started: true, .. } => CursorIcon::Move,
         _ if app.space_down => CursorIcon::Grab,
         // The pen and eraser: only their circle (`draw_pen_cursor`).
-        _ if app.tool.pen.is_some_and(Pen::shape) && !over_hud => CursorIcon::Crosshair,
+        _ if app.tool.pen.is_some_and(|p| p.fill() != 0) && !over_hud => CursorIcon::Crosshair,
         _ if app.tool.pen.is_some() && !over_hud => CursorIcon::None,
         _ if app.tool.pen.is_some() => CursorIcon::Default,
         _ if app.tool.frame || app.tool.comment => CursorIcon::Crosshair,
@@ -1535,6 +1535,7 @@ fn draw_pen_cursor(app: &App, ctx: &egui::Context, ppp: f64) {
     }
     let size = match pen {
         Pen::Erase => app.prefs.eraser_size,
+        Pen::Arrow => app.prefs.shape_size,
         _ if pen.shape() => return, // (a crosshair)
         _ => app.prefs.pen_size,
     };
@@ -1542,7 +1543,7 @@ fn draw_pen_cursor(app: &App, ctx: &egui::Context, ppp: f64) {
     let at = pt(app.cursor, ppp);
     let p = ctx.layer_painter(egui::LayerId::background());
     p.circle_stroke(at, r + 0.5, Stroke::new(1.0, Color32::from_black_alpha(140)));
-    let col = if pen == Pen::Draw { rgb32(app.prefs.pen_color) } else { theme::WHITE };
+    let col = if pen.draws() { rgb32(app.prefs.pen_color) } else { theme::WHITE };
     p.circle_stroke(at, r - 0.5, Stroke::new(1.0, col));
 }
 

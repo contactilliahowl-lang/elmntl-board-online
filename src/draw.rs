@@ -344,6 +344,13 @@ impl App {
         if (*size - size.round()).abs() < 0.08 {
             *size = size.round();
         }
+        // (An arrow being drawn takes it at once: thicker or thinner until the button is up.)
+        let px = *size as f64;
+        if self.tool.pen == Some(Pen::Arrow)
+            && let Drag::Draw { width, .. } = &mut self.tool.drag
+        {
+            *width = px / self.camera.zoom;
+        }
         self.prefs.save();
         self.window.request_redraw();
     }
