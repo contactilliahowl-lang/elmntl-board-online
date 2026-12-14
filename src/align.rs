@@ -77,8 +77,17 @@ impl Align {
     }
 }
 
-/// How far each box moves.
-pub fn offsets(kind: Align, rects: &[Rect]) -> Vec<DVec2> {
+/// Where each box goes (and how big it gets: only tidy up resizes). `fixed`: boxes that keep
+/// their size (frames).
+pub fn layout(kind: Align, rects: &[Rect], fixed: &[bool]) -> Vec<Rect> {
+    match kind {
+        Align::Tidy => tidy(rects, fixed),
+        _ => rects.iter().zip(offsets(kind, rects)).map(|(r, d)| (r.0 + d, r.1)).collect(),
+    }
+}
+
+/// How far each box moves (all but tidy up).
+fn offsets(kind: Align, rects: &[Rect]) -> Vec<DVec2> {
     let mut out = vec![DVec2::ZERO; rects.len()];
     if rects.len() < 2 {
         return out;
@@ -100,7 +109,6 @@ pub fn offsets(kind: Align, rects: &[Rect]) -> Vec<DVec2> {
     match kind {
         Align::SpaceX => space(rects, &mut out, 0),
         Align::SpaceY => space(rects, &mut out, 1),
-        Align::Tidy => tidy(rects, &mut out),
         _ => {}
     }
     out
@@ -124,59 +132,89 @@ fn space(rects: &[Rect], out: &mut [DVec2], a: usize) {
     }
 }
 
-/// Rows as they are now (like `frames::in_order`), each from left to right.
+/// Rows as they are now, top to bottom, each from left to right. A box joins the row above
+/// when at least half of it (or of the row's smallest box) is level with that row.
 fn rows(rects: &[Rect]) -> Vec<Vec<usize>> {
-    let mut left: Vec<usize> = (0..rects.len()).collect();
-    left.sort_by(|&i, &j| rects[i].0.y.total_cmp(&rects[j].0.y));
-    let mut out = Vec::new();
-    while let Some(&first) = left.first() {
-        let (top, bottom) = (rects[first].0.y, rects[first].0.y + rects[first].1.y);
-        let (mut row, rest): (Vec<usize>, Vec<usize>) =
-            left.into_iter().partition(|&i| i == first || (top..=bottom).contains(&(rects[i].0.y + rects[i].1.y * 0.5)));
-        row.sort_by(|&i, &j| rects[i].0.x.total_cmp(&rects[j].0.x));
-        out.push(row);
-        left = rest;
+    let mut order: Vec<usize> = (0..rects.len()).collect();
+    order.sort_by(|&i, &j| rects[i].0.y.total_cmp(&rects[j].0.y).then(rects[i].0.x.total_cmp(&rects[j].0.x)));
+    let mut rows: Vec<(Vec<usize>, f64, f64, f64)> = Vec::new(); // (boxes, top, bottom, smallest height)
+    for i in order {
+        let (top, h) = (rects[i].0.y, rects[i].1.y);
+        match rows.last_mut() {
+            Some((row, t, b, small)) if (b.min(top + h) - t.max(top)) >= 0.5 * h.min(*small) && *b > top => {
+                row.push(i);
+                (*t, *b, *small) = (t.min(top), b.max(top + h), small.min(h));
+            }
+            _ => rows.push((vec![i], top, top + h, h)),
+        }
     }
-    out
+    rows.into_iter()
+        .map(|(mut row, ..)| {
+            row.sort_by(|&i, &j| rects[i].0.x.total_cmp(&rects[j].0.x));
+            row
+        })
+        .collect()
 }
 
-fn average(v: impl Iterator<Item = f64>) -> f64 {
-    let (sum, n) = v.fold((0.0, 0), |(s, n), x| (s + x, n + 1));
-    if n == 0 { 0.0 } else { (sum / n as f64).max(0.0) }
+fn median(mut v: Vec<f64>) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    Some(if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) * 0.5 })
 }
 
-/// A grid from the current rows: columns as wide as their widest box, rows as tall as their
-/// tallest, every gap across and down the average one they had (at least 0). Starts where
-/// the selection starts; each box top left in its cell.
-fn tidy(rects: &[Rect], out: &mut [DVec2]) {
+/// "Make it pretty": the rows as they are, each box (but `fixed` ones) scaled to its row's
+/// middle height (ratio kept), and one gap everywhere, across and down: the average one they
+/// had (at least 0; when everything overlaps, 5 % of the boxes' height). Starts at the
+/// selection's top left. Pressing it again changes nothing.
+fn tidy(rects: &[Rect], fixed: &[bool]) -> Vec<Rect> {
+    if rects.len() < 2 {
+        return rects.to_vec();
+    }
     let rows = rows(rects);
-    let gap_x = average(rows.iter().flat_map(|r| r.windows(2).map(|w| rects[w[1]].0.x - (rects[w[0]].0.x + rects[w[0]].1.x))));
+    let right = |i: usize| rects[i].0.x + rects[i].1.x;
     let top = |r: &Vec<usize>| r.iter().map(|&i| rects[i].0.y).fold(f64::INFINITY, f64::min);
     let bottom = |r: &Vec<usize>| r.iter().map(|&i| rects[i].0.y + rects[i].1.y).fold(f64::NEG_INFINITY, f64::max);
-    let gap_y = average(rows.windows(2).map(|w| top(&w[1]) - bottom(&w[0])));
-    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
-    let mut col_w = vec![0.0f64; cols];
-    for r in &rows {
-        for (c, &i) in r.iter().enumerate() {
-            col_w[c] = col_w[c].max(rects[i].1.x);
-        }
+    let gaps: Vec<f64> = rows
+        .iter()
+        .flat_map(|r| r.windows(2).map(|w| rects[w[1]].0.x - right(w[0])))
+        .chain(rows.windows(2).map(|w| top(&w[1]) - bottom(&w[0])))
+        .map(|g| g.max(0.0))
+        .collect();
+    let heights: Vec<Vec<f64>> =
+        rows.iter().map(|r| r.iter().filter(|&&i| !fixed[i]).map(|&i| rects[i].1.y).collect()).collect();
+    let mut gap = gaps.iter().sum::<f64>() / gaps.len().max(1) as f64;
+    if gap <= 1e-9 {
+        gap = 0.05 * median(rects.iter().map(|r| r.1.y).collect()).unwrap_or(0.0);
     }
     let start = rects.iter().fold(DVec2::INFINITY, |m, r| m.min(r.0));
+    let mut out = rects.to_vec();
     let mut y = start.y;
-    for r in &rows {
+    for (row, hs) in rows.iter().zip(heights) {
+        let target = median(hs);
         let mut x = start.x;
-        for (c, &i) in r.iter().enumerate() {
-            out[i] = DVec2::new(x, y) - rects[i].0;
-            x += col_w[c] + gap_x;
+        let mut row_h: f64 = 0.0;
+        for &i in row {
+            let size = match target {
+                Some(h) if !fixed[i] && rects[i].1.y > 0.0 => rects[i].1 * (h / rects[i].1.y),
+                _ => rects[i].1,
+            };
+            out[i] = (DVec2::new(x, y), size);
+            x += size.x + gap;
+            row_h = row_h.max(size.y);
         }
-        y += r.iter().map(|&i| rects[i].1.y).fold(0.0, f64::max) + gap_y;
+        y += row_h + gap;
     }
+    out
 }
 
 impl App {
     /// The selection as units: each selected frame with what lies on it, then the other
     /// selected items on their own. Empty below 2 selected items.
-    pub fn align_units(&self) -> Vec<(Rect, HashSet<ItemId>)> {
+    /// (The bool: it's a frame, which tidy up never resizes.)
+    pub fn align_units(&self) -> Vec<(Rect, HashSet<ItemId>, bool)> {
         if self.selection.len() < 2 {
             return Vec::new();
         }
@@ -186,7 +224,7 @@ impl App {
         let mut of_frame: HashMap<ItemId, usize> = HashMap::new();
         for f in all_frames.iter().filter(|f| self.selection.contains(&f.id)) {
             of_frame.insert(f.id, units.len());
-            units.push(((f.pos, f.size), HashSet::from([f.id])));
+            units.push(((f.pos, f.size), HashSet::from([f.id]), true));
         }
         for it in items.iter().filter(|it| !it.is_frame()) {
             let on = if of_frame.is_empty() { None } else { frames::frame_of(&all_frames, it).and_then(|f| of_frame.get(&f)) };
@@ -194,26 +232,31 @@ impl App {
                 Some(&u) => {
                     units[u].1.insert(it.id);
                 }
-                None if self.selection.contains(&it.id) => units.push(((it.pos, it.size), HashSet::from([it.id]))),
+                None if self.selection.contains(&it.id) => units.push(((it.pos, it.size), HashSet::from([it.id]), false)),
                 None => {}
             }
         }
         units
     }
 
-    /// One click of an align button: one undo step, nothing if nothing moves.
+    /// One click of an align button: one undo step, nothing if nothing changes. A unit that
+    /// tidy up resizes scales with everything in it, from its top left.
     pub fn align(&mut self, kind: Align) {
         let units = self.align_units();
         let rects: Vec<Rect> = units.iter().map(|u| u.0).collect();
-        let moves = offsets(kind, &rects);
-        if !moves.iter().any(|d| d.length_squared() > 1e-12) {
+        let fixed: Vec<bool> = units.iter().map(|u| u.2).collect();
+        let new = layout(kind, &rects, &fixed);
+        let tol = 1e-9;
+        if !rects.iter().zip(&new).any(|(a, b)| a.0.distance(b.0) > tol || a.1.distance(b.1) > tol) {
             return;
         }
         self.board.checkpoint();
-        for ((_, ids), d) in units.iter().zip(moves) {
+        for ((old, ids, _), (pos, size)) in units.iter().zip(new) {
+            let k = if old.1.y > 0.0 { size.y / old.1.y } else { 1.0 };
             for id in ids {
                 if let Some(it) = self.board.get_mut(*id) {
-                    it.pos += d;
+                    it.pos = pos + (it.pos - old.0) * k;
+                    it.size *= k;
                 }
             }
         }
@@ -270,36 +313,64 @@ mod tests {
         assert_eq!(offsets(Align::SpaceY, &rs), [DVec2::ZERO; 2]);
     }
 
+    fn tidied(rects: &[Rect]) -> Vec<Rect> {
+        layout(Align::Tidy, rects, &vec![false; rects.len()])
+    }
+
+    fn near(a: Rect, b: Rect) -> bool {
+        a.0.distance(b.0) < 1e-9 && a.1.distance(b.1) < 1e-9
+    }
+
     #[test]
-    fn tidy_makes_even_grid() {
-        // Two rows, uneven gaps (20 and 40 across, 60 down) and a bit crooked.
+    fn tidy_makes_rows_of_one_height_and_one_gap() {
+        // Two rows, crooked; heights 100, 150, 100 in the first, 80 and 120 in the second.
+        // Gaps across 20, 40, 25; down 160 - 160 = 0.
         let rs = [
             r(0.0, 0.0, 100.0, 100.0),
-            r(120.0, 10.0, 100.0, 100.0),
-            r(260.0, -5.0, 100.0, 100.0),
+            r(120.0, 10.0, 300.0, 150.0),
+            r(460.0, -5.0, 100.0, 100.0),
             r(5.0, 160.0, 100.0, 80.0),
-            r(130.0, 170.0, 100.0, 100.0),
+            r(130.0, 170.0, 100.0, 120.0),
         ];
-        let m = moved(Align::Tidy, &rs);
-        // Gap across = (20 + 40 + 25) / 3; down = 160 - 110 = 50. Start = (0, -5).
-        let g = 85.0 / 3.0;
-        let want = [(0.0, -5.0), (100.0 + g, -5.0), (200.0 + 2.0 * g, -5.0), (0.0, 145.0), (100.0 + g, 145.0)];
-        for (i, (x, y)) in want.into_iter().enumerate() {
-            assert!(m[i].0.distance(DVec2::new(x, y)) < 1e-9, "{i}: {}", m[i].0);
+        let m = tidied(&rs);
+        let g = (20.0 + 40.0 + 25.0 + 0.0) / 4.0;
+        // Row 1: middle height 100 -> the 150 one shrinks to 200 x 100. Starts at (0, -5).
+        assert!(near(m[0], r(0.0, -5.0, 100.0, 100.0)), "{:?}", m[0]);
+        assert!(near(m[1], r(100.0 + g, -5.0, 200.0, 100.0)), "{:?}", m[1]);
+        assert!(near(m[2], r(300.0 + 2.0 * g, -5.0, 100.0, 100.0)), "{:?}", m[2]);
+        // Row 2: middle of 80 and 120 = 100, one gap below row 1.
+        assert!(near(m[3], r(0.0, 95.0 + g, 125.0, 100.0)), "{:?}", m[3]);
+        assert!(near(m[4], r(125.0 + g, 95.0 + g, 100.0 / 1.2, 100.0)), "{:?}", m[4]);
+    }
+
+    #[test]
+    fn tidy_twice_changes_nothing() {
+        let rs = [
+            r(0.0, 0.0, 300.0, 200.0),
+            r(350.0, 40.0, 100.0, 400.0),
+            r(80.0, 600.0, 200.0, 50.0),
+            r(10.0, 700.0, 150.0, 150.0),
+            r(400.0, 690.0, 500.0, 100.0),
+            r(30.0, 1000.0, 90.0, 60.0),
+        ];
+        let once = tidied(&rs);
+        let twice = tidied(&once);
+        for (a, b) in once.iter().zip(&twice) {
+            assert!(near(*a, *b), "{a:?} -> {b:?}");
         }
     }
 
     #[test]
-    fn tidy_never_overlaps() {
-        // Piled on top of each other (negative gaps), different sizes.
+    fn tidy_never_overlaps_and_keeps_frames() {
+        // Piled on top of each other (no gap at all: 5 % of the height), a frame among them.
         let rs = [
             r(0.0, 0.0, 300.0, 200.0),
             r(50.0, 20.0, 100.0, 400.0),
-            r(80.0, 30.0, 200.0, 50.0),
+            r(80.0, 30.0, 1920.0, 1080.0),
             r(10.0, 300.0, 150.0, 150.0),
-            r(40.0, 310.0, 500.0, 100.0),
         ];
-        let m = moved(Align::Tidy, &rs);
+        let m = layout(Align::Tidy, &rs, &[false, false, true, false]);
+        assert_eq!(m[2].1, rs[2].1);
         for i in 0..m.len() {
             for j in i + 1..m.len() {
                 assert!(!overlap(m[i], m[j]), "{i} {j}: {:?} {:?}", m[i], m[j]);
