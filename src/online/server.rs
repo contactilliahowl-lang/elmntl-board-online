@@ -488,18 +488,15 @@ impl Room {
         }
     }
 
-    /// Changes to the others. Apps that don't know pen strokes don't get those.
+    /// Changes to the others. Apps that don't know pen strokes or comments don't get those.
     fn send_remote(&self, from: u32, upserts: Vec<proto::ItemRec>, removes: Vec<u64>, order: Option<Vec<u64>>) {
-        let plain = upserts.iter().any(|u| u.stroke.is_some()).then(|| {
-            let upserts = without_strokes(&upserts);
-            proto::encode_msg(&Msg::Remote { from, upserts, removes: removes.clone(), order: order.clone() })
-        });
-        let all = proto::encode_msg(&Msg::Remote { from, upserts, removes, order });
+        let mut frames: HashMap<u32, Vec<u8>> = HashMap::new();
         for p in self.peers.values().filter(|p| p.info.id != from) {
-            let frame = match &plain {
-                Some(plain) if p.feats & proto::FEAT_DRAW == 0 => plain,
-                _ => &all,
-            };
+            let known = p.feats & (proto::FEAT_DRAW | proto::FEAT_COMMENT);
+            let frame = frames.entry(known).or_insert_with(|| {
+                let upserts = for_app(&upserts, known);
+                proto::encode_msg(&Msg::Remote { from, upserts, removes: removes.clone(), order: order.clone() })
+            });
             if p.out.ctrl.try_send(frame.clone()).is_err() {
                 let _ = p.stream.shutdown(std::net::Shutdown::Both);
             }
@@ -993,7 +990,7 @@ impl Core {
             peer: id,
             board: name.clone(),
             peers: r.peers.values().map(|p| p.info.clone()).collect(),
-            items: if feats & proto::FEAT_DRAW != 0 { r.store.items.clone() } else { without_strokes(&r.store.items) },
+            items: for_app(&r.store.items, feats),
             media: r.store.media.iter().filter(|m| used.contains(&m.info.key)).map(|m| m.info.clone()).collect(),
             feats: proto::FEATS,
         });
@@ -1076,6 +1073,9 @@ impl Core {
                         && s.p.len() > MAX_STROKE_COORDS
                     {
                         s.p.truncate(MAX_STROKE_COORDS & !1);
+                    }
+                    if let Some(c) = u.comment.take() {
+                        u.comment = Some(c.checked());
                     }
                 }
                 let existing: HashSet<u64> = r.store.items.iter().map(|it| it.id).collect();
@@ -1324,14 +1324,28 @@ fn send_file(bulk: &Sender<Vec<u8>>, key: &str, path: &Path, from: u64) {
     let _ = bulk.send(proto::encode_msg(&done));
 }
 
-/// For apps that don't know pen strokes (they'd show one as a frame).
-fn without_strokes(items: &[proto::ItemRec]) -> Vec<proto::ItemRec> {
-    items.iter().filter(|it| it.stroke.is_none()).cloned().collect()
+/// What an app that knows `feats` can be sent: one that doesn't know pen strokes or comments
+/// would show them as frames.
+fn for_app(items: &[proto::ItemRec], feats: u32) -> Vec<proto::ItemRec> {
+    let strokes = feats & proto::FEAT_DRAW != 0;
+    let comments = feats & proto::FEAT_COMMENT != 0;
+    items.iter().filter(|it| (strokes || it.stroke.is_none()) && (comments || it.comment.is_none())).cloned().collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_apps_get_no_comments_or_lines() {
+        let rec = |id| proto::ItemRec { id, media: None, x: 0.0, y: 0.0, w: 1.0, h: 1.0, color: None, note: None, crop: None, stroke: None, comment: None };
+        let c = crate::comments::Comment { text: "x".into(), name: "a".into(), color: [0; 3], owner: Some(1), area: [0.0, 0.0, 1.0, 1.0] };
+        let items = vec![rec(1), proto::ItemRec { comment: Some(c), ..rec(2) }, proto::ItemRec { stroke: Some(crate::draw::Stroke { w: 0.01, p: vec![0, 0, 1, 1] }), ..rec(3) }];
+        let ids = |feats| for_app(&items, feats).iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(proto::FEATS), [1, 2, 3]);
+        assert_eq!(ids(proto::FEAT_DRAW), [1, 3]);
+        assert_eq!(ids(0), [1]);
+    }
 
     #[test]
     fn wrong_codes_are_slowed_down() {

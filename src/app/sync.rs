@@ -244,6 +244,11 @@ impl Online {
         self.link != Link::Live || self.server_feats & proto::FEAT_DRAW != 0
     }
 
+    /// An older board server would show comments as frames to everyone.
+    pub fn can_comment(&self) -> bool {
+        self.link != Link::Live || self.server_feats & proto::FEAT_COMMENT != 0
+    }
+
     /// Files of ours still going to the server.
     pub fn sending(&self) -> usize {
         self.sending.len()
@@ -356,6 +361,11 @@ fn same_item(a: &Item, b: &Item) -> bool {
         && a.media == b.media
         && a.color == b.color
         && a.crop == b.crop
+        && match (&a.comment, &b.comment) {
+            (None, None) => true,
+            (Some(x), Some(y)) => Arc::ptr_eq(x, y) || x == y,
+            _ => false,
+        }
         && match (&a.note, &b.note) {
             (None, None) => true,
             (Some(x), Some(y)) => Arc::ptr_eq(x, y) || (x.text == y.text && x.size == y.size && x.color == y.color),
@@ -730,7 +740,8 @@ impl App {
             let known = was.is_some();
             // (None: its media can't be shared yet - still hashing or loading. It's sent
             // later; it must never look like it was deleted.)
-            let rec = self.rec_from_item(on, &it);
+            // (A board server that doesn't know comments would show them as frames.)
+            let rec = if it.is_comment() && !on.can_comment() { None } else { self.rec_from_item(on, &it) };
             if rec.is_some() || known {
                 cur_order.push(it.id);
             }
@@ -1263,7 +1274,9 @@ impl App {
 
     fn rec_from_item(&mut self, on: &mut Online, it: &Item) -> Option<ItemRec> {
         let mut rec = plain_rec(it);
-        if let Some(n) = &it.note {
+        if let Some(c) = &it.comment {
+            rec.comment = Some((**c).clone());
+        } else if let Some(n) = &it.note {
             rec.note = Some(proto::NoteRec { text: n.text.clone(), size: n.size, color: n.color });
         } else if it.media == SOLID_MEDIA {
             rec.color = Some(it.color);
@@ -1275,6 +1288,9 @@ impl App {
     }
 
     fn item_from_rec(&self, on: &Online, r: &ItemRec) -> Option<Item> {
+        if let Some(c) = &r.comment {
+            return Some(crate::comments::item(r.id, DVec2::new(r.x, r.y), DVec2::new(r.w, r.h), c.clone()));
+        }
         let (media, note, color) = if let Some(n) = &r.note {
             (NOTE_MEDIA, Some(Arc::new(Note { text: n.text.clone(), size: n.size, color: n.color })), [1.0; 3])
         } else if let Some(k) = &r.media {
@@ -1285,7 +1301,7 @@ impl App {
         // (Not sent back: `base` gets the same box.)
         let size = note.as_ref().map_or(DVec2::new(r.w, r.h), |n| n.box_of_height(r.w, r.h));
         let stroke = r.stroke.clone().filter(|_| media == SOLID_MEDIA).and_then(crate::draw::Stroke::good).map(Arc::new);
-        Some(Item { id: r.id, media, pos: DVec2::new(r.x, r.y), size, color, note, crop: r.crop.and_then(crate::board::good_crop), stroke })
+        Some(Item { id: r.id, media, pos: DVec2::new(r.x, r.y), size, color, note, crop: r.crop.and_then(crate::board::good_crop), stroke, comment: None })
     }
 
     // -----------------------------------------------------------------------
@@ -1314,7 +1330,7 @@ impl App {
             }
         }
         let to_rec = |app: &mut App, on: &mut Online, it: &Item| -> Option<ItemRec> {
-            if it.note.is_some() || it.media == SOLID_MEDIA {
+            if it.note.is_some() || it.comment.is_some() || it.media == SOLID_MEDIA {
                 return app.rec_from_item(on, it);
             }
             let key = on.key_of.get(&it.media).cloned().or_else(|| app.media.get(it.media)?.hash.map(|h| hex(&h)));
@@ -1394,7 +1410,7 @@ fn is_inside_local_server_root(path: &Path) -> bool {
 
 /// An item's place and size, without what it shows.
 fn plain_rec(it: &Item) -> ItemRec {
-    ItemRec { id: it.id, media: None, x: it.pos.x, y: it.pos.y, w: it.size.x, h: it.size.y, color: None, note: None, crop: it.crop, stroke: None }
+    ItemRec { id: it.id, media: None, x: it.pos.x, y: it.pos.y, w: it.size.x, h: it.size.y, color: None, note: None, crop: it.crop, stroke: None, comment: None }
 }
 
 /// Without the technical part in brackets (that's for the log).
@@ -1440,7 +1456,7 @@ mod tests {
     }
 
     fn item(id: u64, x: f64) -> Item {
-        Item { id, media: SOLID_MEDIA, pos: DVec2::new(x, 0.0), size: DVec2::ONE, color: [1.0; 3], note: None, crop: None, stroke: None }
+        Item { id, media: SOLID_MEDIA, pos: DVec2::new(x, 0.0), size: DVec2::ONE, color: [1.0; 3], note: None, crop: None, stroke: None, comment: None }
     }
 
     /// Run the merge on a real board; gives (id, x) in draw order, and how many changes of

@@ -187,7 +187,7 @@ mod tests {
     fn targets(rects: &[(f64, f64, f64, f64)]) -> Targets {
         let items: Vec<Item> = rects
             .iter()
-            .map(|&(x, y, w, h)| Item { id: 1, media: 7, pos: DVec2::new(x, y), size: DVec2::new(w, h), color: [1.0; 3], note: None, crop: None, stroke: None })
+            .map(|&(x, y, w, h)| Item { id: 1, media: 7, pos: DVec2::new(x, y), size: DVec2::new(w, h), color: [1.0; 3], note: None, crop: None, stroke: None, comment: None })
             .collect();
         Targets::of(&items.iter().collect::<Vec<_>>())
     }

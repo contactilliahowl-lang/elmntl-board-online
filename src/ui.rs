@@ -133,6 +133,7 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     }
     draw_bottom(app, &ctx, &mut actions); // its darkening strip goes under the overlays
     draw_frames(app, &ctx, ppp);
+    crate::comments::draw(app, &ctx, ppp);
     draw_selection_overlay(app, &ctx, ppp);
     draw_guides(app, &ctx, ppp);
     draw_video_badges(app, &ctx, ppp, visible);
@@ -939,7 +940,7 @@ fn cursor_icon(app: &App, over_hud: bool) -> CursorIcon {
         // The pen and eraser: only their circle (`draw_pen_cursor`).
         _ if app.tool.pen.is_some() && !over_hud => CursorIcon::None,
         _ if app.tool.pen.is_some() => CursorIcon::Default,
-        _ if app.tool.frame => CursorIcon::Crosshair,
+        _ if app.tool.frame || app.tool.comment => CursorIcon::Crosshair,
         _ if app.link_at(app.cursor).is_some() => CursorIcon::PointingHand,
         _ => app.handle_at(app.cursor).or_else(|| app.crop_side_at(app.cursor)).map_or(CursorIcon::Default, side_icon),
     }
@@ -1348,7 +1349,7 @@ fn draw_tools(app: &mut App, ctx: &egui::Context) {
     let open = ctx.animate_bool_with_time(egui::Id::unique("tools-open"), app.prefs.tools, 0.16);
     let at = Pos2::new(29.0, (ctx.content_rect().center().y - 1.5 * B).round().max(90.0));
     egui::Area::new(egui::Id::unique("tools")).fixed_pos(at).show(ctx, |ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(B, B + 4.0 * B * open), egui::Sense::click());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(B, B + 5.0 * B * open), egui::Sense::click());
         ui.painter().add(glass(ctx, &tex, rect, 10.0, theme::BUTTON_GLASS));
         let cell = |i: f32| Rect::from_min_size(rect.min + Vec2::new(0.0, i * B), Vec2::splat(B));
         let tip = if app.prefs.tools { "Hide the storyboard tools" } else { "Storyboard tools" };
@@ -1369,10 +1370,11 @@ fn draw_tools(app: &mut App, ctx: &egui::Context) {
             let at = |x: f32, y: f32| c + Vec2::new(x, y);
             p.add(egui::Shape::closed_line(vec![at(-4.5, -7.0), at(-4.5, 6.5), at(-0.9, 3.0), at(5.5, 3.0)], Stroke::new(1.4, col)));
         };
-        let normal = !app.tool.frame && app.tool.pen.is_none();
+        let normal = !app.tool.frame && app.tool.pen.is_none() && !app.tool.comment;
         if tool_button(ui, cell(1.0), "select", normal, "Select and move (V)", &arrow) {
             app.set_frame_tool(false);
             app.set_pen(None);
+            app.set_comment_tool(false);
         }
         let sheet = |p: &egui::Painter, c: Pos2, col: Color32| {
             p.rect_stroke(Rect::from_center_size(c, Vec2::new(18.0, 11.0)), 1.0, Stroke::new(1.5, col), StrokeKind::Middle);
@@ -1398,6 +1400,15 @@ fn draw_tools(app: &mut App, ctx: &egui::Context) {
         let on = app.tool.pen == Some(Pen::Erase);
         if tool_button(ui, cell(4.0), "eraser", on, "Eraser (E): takes away whole lines. Ctrl+scroll = size", &eraser) {
             app.set_pen(if on { None } else { Some(Pen::Erase) });
+        }
+        let bubble = |p: &egui::Painter, c: Pos2, col: Color32| {
+            let at = |x: f32, y: f32| c + Vec2::new(x, y);
+            let s = Stroke::new(1.3, col);
+            p.add(egui::Shape::closed_line(vec![at(-7.0, -6.0), at(7.0, -6.0), at(7.0, 3.5), at(-1.0, 3.5), at(-5.0, 7.0), at(-5.0, 3.5), at(-7.0, 3.5)], s));
+        };
+        let on = app.tool.comment;
+        if tool_button(ui, cell(5.0), "comment", on, "Comment (C): drag a box over what it's about", &bubble) {
+            app.set_comment_tool(!on);
         }
     });
 }

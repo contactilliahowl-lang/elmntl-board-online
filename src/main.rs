@@ -21,6 +21,7 @@ mod app;
 mod blur;
 mod board;
 mod camera;
+mod comments;
 mod crop;
 mod draw;
 mod ffmpeg;

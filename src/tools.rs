@@ -27,6 +27,8 @@ pub enum Drag {
     Draw { points: Vec<DVec2>, width: f64 },
     /// The eraser is down: where it was last, and whether it took something away yet.
     Erase { last: DVec2, erased: bool },
+    /// The comment tool's box (screen pixels, see `comments`).
+    Comment { start: DVec2, current: DVec2 },
 }
 
 /// A side or corner of a photo is being dragged: with Ctrl that crops it.
@@ -60,6 +62,8 @@ pub struct ToolState {
     pub frame: bool,
     /// The pen or the eraser instead of the normal mouse (see `draw`).
     pub pen: Option<Pen>,
+    /// The next drag marks an area to comment on (`comments`).
+    pub comment: bool,
     /// The drag going on snaps (`snap.rs`), and the guide lines it shows now.
     pub snap: Option<SnapDrag>,
     pub guides: Vec<Guide>,
@@ -67,7 +71,7 @@ pub struct ToolState {
 
 impl ToolState {
     pub fn new() -> Self {
-        Self { drag: Drag::None, click_item: None, last_press: None, edit_on_release: None, frame: false, pen: None, snap: None, guides: Vec::new() }
+        Self { drag: Drag::None, click_item: None, last_press: None, edit_on_release: None, frame: false, pen: None, comment: false, snap: None, guides: Vec::new() }
     }
 }
 
@@ -174,6 +178,11 @@ impl App {
             }
             (MouseButton::Left, ElementState::Pressed) => self.on_left_press(),
             (MouseButton::Left, ElementState::Released) if matches!(self.tool.drag, Drag::Draw { .. }) => self.finish_stroke(),
+            (MouseButton::Left, ElementState::Released) if let Drag::Comment { start, current } = self.tool.drag => {
+                self.tool.drag = Drag::None;
+                let (a, b) = (self.camera.screen_to_world(start), self.camera.screen_to_world(current));
+                self.start_comment(a, b);
+            }
             (_, ElementState::Released) => {
                 if matches!(self.tool.drag, Drag::Pan { .. }) {
                     self.motion.release_pan(); // keeps gliding a little if it was thrown
@@ -215,6 +224,12 @@ impl App {
         if let Some(pen) = self.tool.pen {
             self.tool.last_press = None;
             self.pen_press(pen);
+            return;
+        }
+
+        if self.tool.comment {
+            self.tool.last_press = None;
+            self.tool.drag = Drag::Comment { start: self.cursor, current: self.cursor };
             return;
         }
 
@@ -420,6 +435,7 @@ impl App {
                     }
                 }
             }
+            Drag::Comment { current, .. } => *current = p,
             Drag::Marquee { start, current, base } => {
                 *current = p;
                 let a = self.camera.screen_to_world(*start);
@@ -486,7 +502,7 @@ impl App {
             KeyCode::KeyZ if cmd && shift => self.redo(),
             KeyCode::KeyZ if cmd => self.undo(),
             KeyCode::KeyY if cmd => self.redo(),
-            KeyCode::KeyA if cmd => self.selection = self.board.items().iter().map(|it| it.id).collect(),
+            KeyCode::KeyA if cmd => self.selection = self.board.items().iter().filter(|it| !it.is_comment()).map(|it| it.id).collect(),
             KeyCode::KeyD if cmd => self.duplicate_selection(),
             KeyCode::KeyV if cmd => self.paste(),
             KeyCode::KeyC if cmd => self.copy_selection(),
@@ -558,10 +574,13 @@ impl App {
             }
             KeyCode::KeyB if !cmd => self.set_pen(Some(Pen::Draw)),
             KeyCode::KeyE if !cmd => self.set_pen(Some(Pen::Erase)),
+            KeyCode::KeyC if !cmd => self.set_comment_tool(!self.tool.comment),
             KeyCode::KeyV if !cmd => {
                 self.set_frame_tool(false);
                 self.set_pen(None);
+                self.set_comment_tool(false);
             }
+            KeyCode::Escape if self.tool.comment => self.set_comment_tool(false),
             KeyCode::Escape if self.tool.frame => self.set_frame_tool(false),
             KeyCode::Escape if self.tool.pen.is_some() => self.set_pen(None),
             KeyCode::Escape if self.follow.is_some() => self.stop_following(),

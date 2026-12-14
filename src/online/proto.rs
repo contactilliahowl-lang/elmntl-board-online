@@ -26,11 +26,14 @@ pub const VERSION: u32 = 3;
 /// 4: `Me` and `PeerChanged`: a new name, colour or cursor while connected.
 /// 8: pen strokes (`ItemRec::stroke`). Apps without it never get them (they'd show a stroke as
 /// a frame), and the server keeps the line when such an app moves one.
-pub const FEATS: u32 = FEAT_FILES | FEAT_CROP | FEAT_LOOKS | FEAT_DRAW;
+/// 16: comments (`ItemRec::comment`). Apps without it never get them, nor are they sent to a
+/// server without it.
+pub const FEATS: u32 = FEAT_FILES | FEAT_CROP | FEAT_LOOKS | FEAT_DRAW | FEAT_COMMENT;
 pub const FEAT_FILES: u32 = 1;
 pub const FEAT_CROP: u32 = 2;
 pub const FEAT_LOOKS: u32 = 4;
 pub const FEAT_DRAW: u32 = 8;
+pub const FEAT_COMMENT: u32 = 16;
 pub const DEFAULT_PORT: u16 = 47800;
 
 /// The port we use (ELMNTL_PORT: another one, for test copies on one PC).
@@ -71,6 +74,9 @@ pub struct ItemRec {
     /// A line drawn with the pen (see `draw`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stroke: Option<crate::draw::Stroke>,
+    /// A comment on an area (see `comments`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<crate::comments::Comment>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

@@ -12,6 +12,8 @@ pub type MediaId = u64;
 pub const SOLID_MEDIA: MediaId = 0;
 /// Notes carry their content in `Item::note` instead of a media file.
 pub const NOTE_MEDIA: MediaId = MediaId::MAX;
+/// Comments (`Item::comment`, see `comments`).
+pub const COMMENT_MEDIA: MediaId = MediaId::MAX - 1;
 
 #[derive(Clone, Debug)]
 pub struct Item {
@@ -30,9 +32,15 @@ pub struct Item {
     pub crop: Option<[f64; 4]>,
     /// A line drawn with the pen (see `draw`): a solid item, `color` is the ink.
     pub stroke: Option<Arc<crate::draw::Stroke>>,
+    /// A comment on an area (media == COMMENT_MEDIA, see `comments`).
+    pub comment: Option<Arc<crate::comments::Comment>>,
 }
 
 impl Item {
+    pub fn is_comment(&self) -> bool {
+        self.comment.is_some()
+    }
+
     pub fn is_note(&self) -> bool {
         self.note.is_some()
     }
@@ -172,6 +180,7 @@ impl Board {
         let entries: Vec<Entry> = self
             .items
             .iter()
+            .filter(|it| !it.is_comment()) // (never hit, selected or snapped to)
             .map(|it| {
                 let max = it.max();
                 GeomWithData::new(Rectangle::from_corners([it.pos.x, it.pos.y], [max.x, max.y]), it.id)
@@ -216,7 +225,7 @@ impl Board {
     }
 
     pub fn new_item(&mut self, media: MediaId, pos: DVec2, size: DVec2) -> ItemId {
-        self.push_item(Item { id: 0, media, pos, size, color: [1.0; 3], note: None, crop: None, stroke: None })
+        self.push_item(Item { id: 0, media, pos, size, color: [1.0; 3], note: None, crop: None, stroke: None, comment: None })
     }
 
     /// Append an item on top (assigns a fresh id). O(1): the index is updated in place.
@@ -256,8 +265,10 @@ impl Board {
         }
     }
 
+    /// (With them their comments.)
     pub fn remove(&mut self, ids: &HashSet<ItemId>) {
-        self.items.retain(|it| !ids.contains(&it.id));
+        let comments = crate::comments::owned_by(&self.items, ids);
+        self.items.retain(|it| !ids.contains(&it.id) && !comments.contains(&it.id));
         self.mark_structure_changed();
     }
 

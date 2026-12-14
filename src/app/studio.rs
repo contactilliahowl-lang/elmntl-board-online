@@ -615,6 +615,19 @@ impl App {
                     }
                 }
                 "finish" => self.commit_edit(),
+                // Comments: the tool, done typing (text: "type"), edit the n-th, its delete button.
+                "comment" => self.set_comment_tool(arg == "1"),
+                "sendc" => self.finish_comment(),
+                "editc" => {
+                    let ids: Vec<_> = self.board.items().iter().filter(|it| it.is_comment()).map(|it| it.id).collect();
+                    if let Some(id) = ids.get(arg.parse::<usize>().unwrap_or(0)) {
+                        self.edit_comment(*id);
+                    }
+                }
+                "delc" => match self.comment_edit.as_ref().and_then(|e| e.id) {
+                    Some(id) => self.delete_comment(id),
+                    None => self.comment_edit = None,
+                },
                 "prefs" => {
                     self.open_prefs();
                     if let Some(d) = self.prefs_dialog.as_mut().filter(|_| arg == "profile") {
@@ -706,7 +719,7 @@ impl App {
             let text = format!("{} {}", self.profile.name, t.count);
             let pos = DVec2::new((t.count % 20) as f64 * 220.0, (t.count / 20) as f64 * 80.0);
             let note = Some(Arc::new(Note::new(text)));
-            self.board.push_item(Item { id: 0, media: NOTE_MEDIA, pos, size: DVec2::new(200.0, 40.0), color: [1.0; 3], note, crop: None, stroke: None });
+            self.board.push_item(Item { id: 0, media: NOTE_MEDIA, pos, size: DVec2::new(200.0, 40.0), color: [1.0; 3], note, crop: None, stroke: None, comment: None });
         }
     }
 }

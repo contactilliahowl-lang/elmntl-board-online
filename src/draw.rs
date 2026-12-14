@@ -176,6 +176,7 @@ impl App {
         self.tool.pen = pen;
         if pen.is_some() {
             self.tool.frame = false;
+            self.tool.comment = false;
             self.commit_edit();
             self.selection.clear();
             self.show_tools(true);
@@ -258,7 +259,7 @@ impl App {
         self.tool.drag = Drag::None;
         let (pos, size, stroke) = make(&pts, width, SIMPLIFY_PX / self.camera.zoom);
         self.board.checkpoint();
-        self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color, note: None, crop: None, stroke: Some(Arc::new(stroke)) });
+        self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color, note: None, crop: None, comment: None, stroke: Some(Arc::new(stroke)) });
     }
 
     /// Take away the strokes the eraser passes over between two points.
@@ -348,7 +349,7 @@ mod tests {
     fn only_the_line_is_hit() {
         // An L: the corner inside its box isn't the line.
         let (pos, size, s) = make(&[p(0.0, 0.0), p(100.0, 0.0), p(100.0, 100.0)], 4.0, 0.01);
-        let it = Item { id: 1, media: SOLID_MEDIA, pos, size, color: [1.0; 3], note: None, crop: None, stroke: None };
+        let it = Item { id: 1, media: SOLID_MEDIA, pos, size, color: [1.0; 3], note: None, crop: None, stroke: None, comment: None };
         assert!(edge_distance(&it, &s, p(50.0, 1.0)) <= 0.0);
         assert!(edge_distance(&it, &s, p(101.0, 50.0)) <= 0.0);
         assert!(edge_distance(&it, &s, p(30.0, 70.0)) > 20.0);

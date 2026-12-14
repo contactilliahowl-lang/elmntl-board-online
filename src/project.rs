@@ -97,6 +97,9 @@ pub struct ItemRec {
     /// A line drawn with the pen (see `draw`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stroke: Option<crate::draw::Stroke>,
+    /// A comment on an area (see `comments`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<crate::comments::Comment>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -133,6 +136,7 @@ pub struct SaveItem {
     pub note: Option<NoteRec>,
     pub crop: Option<[f64; 4]>,
     pub stroke: Option<crate::draw::Stroke>,
+    pub comment: Option<crate::comments::Comment>,
 }
 
 pub struct SaveJob {
@@ -327,7 +331,8 @@ fn write_board(job: &SaveJob) -> Result<SaveOutcome, String> {
         .iter()
         .map(|it| ItemRec {
             id: it.id,
-            media: it.media.and_then(|id| hashes.get(&id)).map(hex),
+            // (Older apps skip an item whose file they don't have: they never show comments.)
+            media: if it.comment.is_some() { Some(crate::comments::FILE_KEY.to_string()) } else { it.media.and_then(|id| hashes.get(&id)).map(hex) },
             x: it.x,
             y: it.y,
             w: it.w,
@@ -336,6 +341,7 @@ fn write_board(job: &SaveJob) -> Result<SaveOutcome, String> {
             note: it.note.clone(),
             crop: it.crop,
             stroke: it.stroke.clone(),
+            comment: it.comment.clone(),
         })
         .collect();
     let board = BoardFile {
@@ -468,7 +474,7 @@ mod tests {
         let items = media
             .iter()
             .enumerate()
-            .map(|(i, m)| SaveItem { id: i as u64 + 1, media: Some(m.id), x: i as f64, y: 0.0, w: 10.0, h: 10.0, color: None, note: None, crop: (i == 1).then_some([0.25, 0.0, 1.0, 0.5]), stroke: None })
+            .map(|(i, m)| SaveItem { id: i as u64 + 1, media: Some(m.id), x: i as f64, y: 0.0, w: 10.0, h: 10.0, color: None, note: None, crop: (i == 1).then_some([0.25, 0.0, 1.0, 0.5]), stroke: None, comment: None })
             .collect();
         SaveJob { path: path.to_path_buf(), compact, drop: Vec::new(), camera: CameraRec { x: 1.0, y: 2.0, zoom: 0.5 }, media, items, revision: 1 }
     }

@@ -289,6 +289,8 @@ pub struct App {
     /// Where the notes were last drawn (centre, zoom), and since when.
     note_view: ((DVec2, f64), Instant),
     pub editing: Option<NoteEdit>,
+    /// A comment being written (`comments`).
+    pub comment_edit: Option<crate::comments::CommentEdit>,
     pub fps: f32,
     /// Slowest frame in the last second (ms) — shows stutters the fps average hides.
     pub worst_ms: f32,
@@ -477,6 +479,7 @@ impl App {
             note_pending: HashMap::new(),
             note_view: ((DVec2::ZERO, 0.0), Instant::now()),
             editing: None,
+            comment_edit: None,
             fps: 60.0,
             worst_ms: 0.0,
             worst_window: (Instant::now(), 0.0),
@@ -1621,6 +1624,7 @@ impl App {
                     note: Some(Arc::new(note)),
                     crop: None,
                     stroke: None,
+                    comment: None,
                 });
                 self.selection.clear();
                 self.selection.insert(id);
@@ -1649,6 +1653,7 @@ impl App {
             note: Some(Arc::new(note)),
             crop: None,
             stroke: None,
+            comment: None,
         });
         self.selection.clear();
         self.selection.insert(id);
@@ -2540,7 +2545,12 @@ impl App {
                     note: Some(Arc::new(note)),
                     crop: None,
                     stroke: None,
+                    comment: None,
                 });
+                continue;
+            }
+            if let Some(c) = &it.comment {
+                self.board.insert_with_id(crate::comments::item(it.id, DVec2::new(it.x, it.y), DVec2::new(it.w, it.h), c.clone()));
                 continue;
             }
             let (media, color) = match &it.media {
@@ -2559,6 +2569,7 @@ impl App {
                 note: None,
                 crop: it.crop.and_then(crate::board::good_crop),
                 stroke: it.stroke.clone().filter(|_| it.media.is_none()).and_then(crate::draw::Stroke::good).map(Arc::new),
+                comment: None,
             });
         }
         self.camera.center = DVec2::new(file.camera.x, file.camera.y);
@@ -2578,7 +2589,7 @@ impl App {
         let mut used: Vec<MediaId> = Vec::new();
         let mut seen = HashSet::new();
         for it in self.board.items() {
-            if it.media != SOLID_MEDIA && it.media != NOTE_MEDIA && seen.insert(it.media) {
+            if it.media != SOLID_MEDIA && it.media != NOTE_MEDIA && !it.is_comment() && seen.insert(it.media) {
                 used.push(it.media);
             }
         }
@@ -2609,6 +2620,7 @@ impl App {
                     note,
                     crop: it.crop,
                     stroke: it.stroke.as_deref().cloned(),
+                    comment: it.comment.as_deref().cloned(),
                 }
             })
             .collect();
@@ -3346,7 +3358,7 @@ impl App {
             let size = DVec2::new(40.0 + rng.f64() * 80.0, 40.0 + rng.f64() * 80.0);
             let pos = origin + DVec2::new(cx * 140.0, cy * 140.0);
             let color = [rng.f32() * 0.5 + 0.05, rng.f32() * 0.5 + 0.05, rng.f32() * 0.5 + 0.05];
-            self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color, note: None, crop: None, stroke: None });
+            self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color, note: None, crop: None, stroke: None, comment: None });
         }
         self.set_status(format!("Stress test: added {n} items"));
         self.fit_view();

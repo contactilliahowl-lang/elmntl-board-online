@@ -472,7 +472,7 @@ mod tests {
     }
 
     fn item(id: u64, key: Option<&str>) -> ItemRec {
-        ItemRec { id, media: key.map(str::to_string), x: 1.0, y: 2.0, w: 3.0, h: 4.0, color: None, note: None, crop: None, stroke: None }
+        ItemRec { id, media: key.map(str::to_string), x: 1.0, y: 2.0, w: 3.0, h: 4.0, color: None, note: None, crop: None, stroke: None, comment: None }
     }
 
     fn ops(seq: u64, upserts: Vec<ItemRec>) -> Msg {
