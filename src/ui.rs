@@ -892,6 +892,7 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         (format!("{cmd}+drag a side or corner of a photo"), "Crop it (drag back out to undo the crop)"),
         (format!("{cmd}+V"), "Paste image, files, text (as a note), or a post link (downloads it)"),
         (format!("{cmd}+C"), "Copy the selected image in original quality (keeps transparency) / a note's text"),
+        (format!("{cmd}+Shift+C"), "Copy the selected things to paste on any board (photos, videos, frames, drawings)"),
         ("Alt+click".into(), "Copy the color under the mouse as hex (without #); with the pen: its colour"),
         (format!("{cmd}+O"), "Open board or add media"),
         (format!("{cmd}+S"), "Save"),

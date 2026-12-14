@@ -2226,11 +2226,16 @@ impl App {
     /// (transparency kept: Windows gets PNG + DIBv5). A selected note copies its text.
     /// With several selected, the one on top is copied.
     pub fn copy_selection(&mut self) {
-        // Pen lines, frames and several things at once: kept here, to paste on any board.
+        self.copy_items(false);
+    }
+
+    /// Pen lines, frames and several things at once (`all`: anything, Ctrl+Shift+C): kept here,
+    /// to paste on any board with Ctrl+V. Otherwise a picture or a note's text for other apps.
+    pub fn copy_items(&mut self, all: bool) {
         let ids = crate::frames::with_contents(self.board.items(), &self.selection);
         let items: Vec<Item> = self.board.items().iter().filter(|it| ids.contains(&it.id) && !it.is_comment()).cloned().collect();
         let one_picture = items.len() == 1 && items[0].stroke.is_none() && !items[0].is_frame();
-        if !items.is_empty() && !one_picture {
+        if !items.is_empty() && (all || !one_picture) {
             let tag = format!("ELMNTL Board items {:016x}", crate::online::random_u64());
             let ok = arboard::Clipboard::new().and_then(|mut cb| cb.set_text(tag.clone())).is_ok();
             let n = items.len();
@@ -2281,9 +2286,60 @@ impl App {
         self.set_status(status);
     }
 
+    /// A photo or video of another board, for this one: its own copy, loaded from the same
+    /// file (so it plays, saves and stays here when the other board is closed).
+    fn adopt_media(&mut self, id: MediaId, done: &mut HashMap<MediaId, MediaId>) -> Option<MediaId> {
+        if let Some(&new) = done.get(&id) {
+            return Some(new);
+        }
+        let m = self.media.get(id)?;
+        if m.owner == self.media.owner {
+            return Some(id);
+        }
+        let (name, kind, ext, origin, hash) = (m.name.clone(), m.kind, m.ext.clone(), m.origin.clone(), m.hash);
+        let playing = m.video.as_ref().map(|v| (v.paused, v.paused_at, v.speed));
+        let max_side = self.gpu.max_texture_side;
+        let source = match (&origin, kind) {
+            (Origin::Pending, _) | (Origin::Memory(_), MediaKind::Video) => return None,
+            (Origin::File(p), MediaKind::Image) => Ok(Source::File(p.clone())),
+            (Origin::Elmb { path, offset, len }, MediaKind::Image) => Ok(Source::Range { path: path.clone(), offset: *offset, len: *len }),
+            (Origin::Memory(b), MediaKind::Image) => Ok(Source::Bytes(b.clone())),
+            (Origin::File(p), MediaKind::Video) => Err(VideoSource::File(p.clone())),
+            (Origin::Elmb { path, offset, len }, MediaKind::Video) => {
+                let hash_hex = hash.map(|h| h.iter().map(|b| format!("{b:02x}")).collect::<String>())?;
+                Err(VideoSource::Range { path: path.clone(), offset: *offset, len: *len, hash_hex, ext: ext.clone() })
+            }
+        };
+        let new = self.media.create(name, kind, origin, ext);
+        if let Some(m) = self.media.map.get_mut(&new) {
+            m.hash = hash;
+            if let (Some(v), Some((paused, at, speed))) = (m.video.as_mut(), playing) {
+                v.paused = paused;
+                v.paused_at = at;
+                v.speed = speed;
+                v.want_seek = paused && at > 0.0;
+            }
+        }
+        match source {
+            Ok(s) => self.loader.submit(new, s, max_side),
+            Err(v) => self.video_jobs.prepare(new, v),
+        }
+        done.insert(id, new);
+        Some(new)
+    }
+
     /// Copied board things, around the mouse (in their order, selected).
     fn paste_items(&mut self, items: Vec<Item>) {
-        let items: Vec<Item> = items.into_iter().filter(|it| it.media == SOLID_MEDIA || it.note.is_some() || self.media.get(it.media).is_some()).collect();
+        let mut done = HashMap::new();
+        let items: Vec<Item> = items
+            .into_iter()
+            .filter_map(|mut it| {
+                if it.media != SOLID_MEDIA && it.note.is_none() && !it.is_comment() {
+                    it.media = self.adopt_media(it.media, &mut done)?;
+                }
+                Some(it)
+            })
+            .collect();
         let (min, max) = items.iter().fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(a, b), it| (a.min(it.pos), b.max(it.max())));
         if items.is_empty() || !min.is_finite() {
             return;

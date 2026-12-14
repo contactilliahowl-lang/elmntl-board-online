@@ -67,6 +67,8 @@ pub enum Source {
     Rgba { width: u32, height: u32, data: Vec<u8> },
     /// A byte range inside an .elmb board file.
     Range { path: PathBuf, offset: u64, len: u64 },
+    /// The file's bytes (a pasted picture copied onto another board).
+    Bytes(Arc<Vec<u8>>),
 }
 
 struct Job {
@@ -183,6 +185,7 @@ fn decode(source: Source, max_side: u32) -> DecodeOutput {
             Ok(bytes) => (decode_bytes(&bytes, max_side), Some(*blake3::hash(&bytes).as_bytes()), None),
             Err(e) => (Err(e), None, None),
         },
+        Source::Bytes(bytes) => (decode_bytes(&bytes, max_side), Some(*blake3::hash(&bytes).as_bytes()), None),
     }
 }
 

@@ -512,6 +512,7 @@ impl App {
             KeyCode::KeyA if cmd => self.selection = self.board.items().iter().filter(|it| !it.is_comment()).map(|it| it.id).collect(),
             KeyCode::KeyD if cmd => self.duplicate_selection(),
             KeyCode::KeyV if cmd => self.paste(),
+            KeyCode::KeyC if cmd && shift => self.copy_items(true),
             KeyCode::KeyC if cmd => self.copy_selection(),
             KeyCode::KeyO if cmd => self.open_dialog(),
             KeyCode::KeyS if cmd && shift => self.save_as(),

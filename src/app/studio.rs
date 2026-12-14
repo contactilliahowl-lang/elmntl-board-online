@@ -616,6 +616,18 @@ impl App {
                     }
                 }
                 "finish" => self.commit_edit(),
+                // Copy between boards without the system clipboard: everything, a new board, paste.
+                "selall" => self.selection = self.board.items().iter().filter(|it| !it.is_comment()).map(|it| it.id).collect(),
+                "clip" => {
+                    let ids = crate::frames::with_contents(self.board.items(), &self.selection);
+                    self.clip = Some((String::new(), self.board.items().iter().filter(|it| ids.contains(&it.id)).cloned().collect()));
+                }
+                "newboard" => self.new_board(),
+                "pasteclip" => {
+                    if let Some((_, items)) = self.clip.clone() {
+                        self.paste_items(items);
+                    }
+                }
                 // Comments: the tool, done typing (text: "type"), edit the n-th, its delete button.
                 "comment" => self.set_comment_tool(arg == "1"),
                 "sendc" => self.finish_comment(),
