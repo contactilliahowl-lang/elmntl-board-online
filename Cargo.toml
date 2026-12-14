@@ -1,6 +1,6 @@
 [package]
 name = "elmntl-board-online"
-version = "0.7.15"
+version = "0.7.16"
 default-run = "elmntl-board-online"
 edition = "2024"
 description = "Infinite canvas for teams: photos, notes and lots of videos, live"
