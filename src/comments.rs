@@ -252,10 +252,9 @@ const CARD_GAP: f32 = 8.0;
 const CARD_FILL: Color32 = Color32::from_rgba_premultiplied(0x1c, 0x1c, 0x21, 0xf0);
 const DELETE_RED: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
 /// Zoomed out so far that what a comment is on is smaller than this (points): it fades away.
-/// (A clip's playback bar and buttons too.)
-pub const SHOW_PT: f64 = 120.0;
+const SHOW_PT: f64 = 120.0;
 const SHOW_FREE_PT: f64 = 24.0;
-pub const FADE_SECS: f32 = 0.25;
+const FADE_SECS: f32 = 0.25;
 const TEXT_PT: f32 = 14.0;
 
 /// The text with its links (as in notes), wrapped to the card.

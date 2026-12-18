@@ -1711,6 +1711,19 @@ fn fmt_time(t: f64) -> String {
     format!("{}:{:05.2}", (t / 60.0).floor() as u64, t % 60.0)
 }
 
+/// A clip smaller than this on screen (its longer side, points) has no playback bar and buttons.
+const CLIP_UI_PT: f32 = 200.0;
+/// Its buttons sit inside it if they fit in there at this size, otherwise always above it.
+const CLIP_UI_INSIDE_PT: f32 = 360.0;
+const CLIP_UI_FADE_SECS: f32 = 0.1;
+
+/// Where the buttons of a clip go and from which size on they show: (inside it, its longer side
+/// on screen). Doesn't depend on the zoom, so they never jump while zooming.
+fn clip_ui(size: Vec2, buttons_w: f32) -> (bool, f32) {
+    let fits = ((buttons_w + 30.0) / size.x).max((theme::BTN_H + 30.0) / size.y) * size.max_elem();
+    if fits <= CLIP_UI_INSIDE_PT { (true, fits.max(CLIP_UI_PT)) } else { (false, CLIP_UI_PT) }
+}
+
 /// Controls under the selected clip: play/pause, frame step, timeline scrubbing.
 fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiActions) {
     if !matches!(app.tool.drag, Drag::None) {
@@ -1720,9 +1733,14 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
     let Some(it) = app.board.items().iter().find(|i| i.id == item_id) else { return };
     let Some(v) = app.media.get(mid).and_then(|m| m.video.as_ref()) else { return };
 
-    // Zoomed far out (the clip is small): all of it fades away, as comments do.
-    let big = it.size.max_element() * app.camera.zoom / ppp >= crate::comments::SHOW_PT;
-    let shown = ctx.animate_bool_with_time(egui::Id::unique(("clip-controls", item_id)), big, crate::comments::FADE_SECS);
+    // Zoomed far out (the clip is small): all of it fades away.
+    let width = |s: &str| galley(ctx, s, theme::rubik(16.0), theme::WHITE).size().x + 30.0;
+    let crop_w = width("Crop");
+    let sequence = app.sequence_of(mid);
+    let (inside, show_from) =
+        clip_ui(Vec2::new(it.size.x as f32, it.size.y as f32), crop_w + if sequence.is_some() { width("Refresh") + 8.0 } else { 0.0 });
+    let big = (it.size.max_element() * app.camera.zoom / ppp) as f32 >= show_from;
+    let shown = ctx.animate_bool_with_time(egui::Id::unique(("clip-controls", item_id)), big, CLIP_UI_FADE_SECS);
     if shown <= 0.0 {
         return;
     }
@@ -1732,8 +1750,8 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
     let tl = pt(app.camera.world_to_screen(it.pos), ppp);
     let br = pt(app.camera.world_to_screen(it.max()), ppp);
     let screen = ctx.content_rect();
-    let width = (br.x - tl.x).clamp(420.0, 780.0).min(screen.width() - 24.0);
-    let x = ((tl.x + br.x) * 0.5 - width * 0.5).clamp(screen.left() + 12.0, (screen.right() - width - 12.0).max(12.0));
+    let bar_w = (br.x - tl.x).clamp(420.0, 780.0).min(screen.width() - 24.0);
+    let x = ((tl.x + br.x) * 0.5 - bar_w * 0.5).clamp(screen.left() + 12.0, (screen.right() - bar_w - 12.0).max(12.0));
     let bar_h = 44.0;
     let mut y = br.y + 8.0;
     if y + bar_h > screen.bottom() - 8.0 {
@@ -1745,7 +1763,7 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
         |ui| {
             ui.multiply_opacity(shown);
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_width(width - 16.0);
+                ui.set_width(bar_w - 16.0);
                 ui.horizontal(|ui| {
                     let playing = !v.paused;
                     let (icon, tip) = if playing { (Icon::Pause, "Pause (P)") } else { (Icon::Play, "Play (P)") };
@@ -1786,7 +1804,7 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
                     fixed(ui, frame_w, format!("f{}", v.frame_at(t)), ui.visuals().weak_text_color())
                         .on_hover_text("Frame number");
                     // Made from frames on this PC: its frame rate, instead of the speed.
-                    if let Some(link) = app.sequence_of(mid) {
+                    if let Some(link) = sequence {
                         fps_menu(ui, egui::Id::unique(("clip-fps", mid)), link.fps, |r| actions.seq_fps = Some((mid, r)));
                     } else {
                         speed_menu(ui, egui::Id::unique(("clip-speed", mid)), v.speed, |s| {
@@ -1798,15 +1816,12 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
         },
     );
 
-    // "Crop" on top of the clip (top-right corner; above it when the clip is small), and left of
+    // "Crop" on top of the clip (top-right corner; above it when it's too narrow), and left of
     // it "Refresh" when the clip was made from frames on this PC.
     let tex = backdrop(app, false);
-    let width = |s: &str| galley(ctx, s, theme::rubik(16.0), theme::WHITE).size().x + 30.0;
-    let crop_w = width("Crop");
     let refreshing = app.sequences.refreshing(mid);
-    let refresh = app.sequence_of(mid).map(|l| (if refreshing { "Refreshing..." } else { "Refresh" }, l));
+    let refresh = sequence.map(|l| (if refreshing { "Refreshing..." } else { "Refresh" }, l));
     let label_w = crop_w + refresh.as_ref().map_or(0.0, |(s, _)| width(s) + 8.0);
-    let inside = br.y - tl.y > theme::BTN_H + 30.0 && br.x - tl.x > label_w + 30.0;
     let pos = if inside {
         Pos2::new(br.x - label_w - 10.0, tl.y + 10.0)
     } else {
