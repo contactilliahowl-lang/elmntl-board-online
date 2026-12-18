@@ -24,10 +24,12 @@ use crate::ui;
 use crate::video::{self, DecodeSession, JobResult, Tier, VideoJobs, VideoSource};
 
 mod follow;
+mod sequences;
 mod studio;
 mod sync;
 mod timeout;
 pub use follow::Follow;
+pub use sequences::SeqPrompt;
 pub use studio::{JoinDialog, LivePrompt, Studio};
 pub use sync::Link;
 
@@ -309,6 +311,12 @@ pub struct App {
     /// Crop editor popup (one clip at a time) and running cuts.
     pub crop: Option<crate::crop::CropEditor>,
     pub cut_jobs: Vec<crate::crop::CutJob>,
+    /// Image sequences (`app/sequences.rs`): dropped frames that were asked about, clips being
+    /// made, refreshed ones on their way to the board, and which clip came from which frames.
+    pub seq_prompts: Vec<SeqPrompt>,
+    pub sequences: crate::sequence::Maker,
+    seq_swaps: Vec<sequences::Swap>,
+    seq_links: crate::sequence::Links,
     /// Tab switch transition in progress.
     tab_fade: Option<TabFade>,
     /// Ctrl+C of an image running in the background (message when done).
@@ -501,6 +509,10 @@ impl App {
             crop: None,
             crop_hook_done: false,
             cut_jobs: Vec::new(),
+            seq_prompts: Vec::new(),
+            sequences: Default::default(),
+            seq_swaps: Vec::new(),
+            seq_links: crate::sequence::Links::load(),
             tab_fade: None,
             motion: crate::tools::Motion::new(),
             copy_rx: None,
@@ -552,6 +564,7 @@ impl App {
     /// A popup (crop editor, join dialog) has the input: the board gets no clicks/keys.
     fn modal_open(&self) -> bool {
         self.crop.is_some()
+            || !self.seq_prompts.is_empty()
             || self.join.is_some()
             || self.prefs_dialog.is_some()
             || self.save_prompt.is_some()
@@ -782,6 +795,7 @@ impl App {
         self.pump_inbox();
         self.pump_grab();
         self.pump_cuts();
+        self.pump_sequences();
         self.pump_copy();
         self.pump_picker();
         self.pump_parked_saves(false);
@@ -807,6 +821,7 @@ impl App {
         if moving
             || self.grab.busy()
             || !self.cut_jobs.is_empty()
+            || self.sequences.busy()
             || self.copy_rx.is_some()
             || self.picker.busy()
             || self.tab_fade.is_some()
@@ -1029,6 +1044,15 @@ impl App {
         }
         if let Some((item, mid)) = a.open_crop {
             self.open_crop(item, mid);
+        }
+        if let Some(mid) = a.refresh {
+            self.refresh_sequence(mid);
+        }
+        if let Some((mid, fps)) = a.seq_fps {
+            self.sequence_fps(mid, fps);
+        }
+        if let Some(clips) = a.sequences {
+            self.answer_sequences(clips);
         }
         if a.crop_commit {
             self.commit_crop();
@@ -2072,6 +2096,7 @@ impl App {
                         }
                     }
                     self.fix_aspect(id, info.width, info.height);
+                    self.swap_refreshed(id, true);
                 }
                 JobResult::Proxies { id, hash, paths } => {
                     if let Some(m) = self.media.map.get_mut(&id) {
@@ -2082,6 +2107,7 @@ impl App {
                     }
                 }
                 JobResult::Failed { id, error } => {
+                    self.swap_refreshed(id, false);
                     if let Some(m) = self.media.map.get_mut(&id) {
                         log::warn!("video {}: {error}", m.name);
                         failures.push(format!("{} ({error})", m.name));
@@ -2117,7 +2143,7 @@ impl App {
             self.open_board(board); // each in its own tab
         }
         if !media.is_empty() {
-            self.import_files(media, None);
+            self.add_files(media, None);
         }
     }
 
@@ -2141,19 +2167,7 @@ impl App {
     }
 
     fn import_files_opts(&mut self, paths: Vec<PathBuf>, anchor: Option<DVec2>, beside: bool) -> Vec<ItemId> {
-        let mut candidates = Vec::new();
-        for p in paths {
-            if p.is_dir() {
-                if let Ok(rd) = std::fs::read_dir(&p) {
-                    let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
-                    files.sort();
-                    candidates.extend(files);
-                }
-            } else {
-                candidates.push(p);
-            }
-        }
-
+        let candidates = files_in(paths);
         let mut skipped = 0usize;
         // (path, size guess, kind). Videos are probed in the background; assume 16:9 until then.
         let mut entries: Vec<(PathBuf, DVec2, MediaKind)> = Vec::new();
@@ -2453,10 +2467,12 @@ impl App {
     // Download media from socials
     // -----------------------------------------------------------------------
 
-    /// Esc with nothing selected while downloading: stop the downloads.
+    /// Esc with nothing selected while downloading or making clips from frames: stop that.
     pub fn cancel_grabs(&mut self) {
+        let msg = if self.grab.busy() { "Downloads cancelled" } else { "Cancelled" };
         self.grab.cancel_all();
-        self.set_status("Downloads cancelled");
+        self.sequences.cancel_all();
+        self.set_status(msg);
     }
 
     /// "Send to board" was clicked in the browser extension.
@@ -2535,6 +2551,7 @@ impl App {
         let mut exts: Vec<&str> = vec![project::EXTENSION];
         exts.extend(media::IMAGE_EXTENSIONS);
         exts.extend(media::VIDEO_EXTENSIONS);
+        exts.extend(crate::sequence::EXTENSIONS.iter().filter(|e| !media::IMAGE_EXTENSIONS.contains(e)));
         let files = rfd::FileDialog::new()
             .set_parent(&*self.window)
             .set_title("Open a board or add media")
@@ -2549,7 +2566,7 @@ impl App {
             }
             if !media.is_empty() {
                 let center = self.camera.center;
-                self.import_files(media, Some(center));
+                self.add_files(media, Some(center));
             }
         }
     }
@@ -3595,6 +3612,23 @@ fn upload_frame(renderer: &Renderer, gpu: &Gpu, slot: &mut Option<GpuTexture>, w
         }
         _ => *slot = Some(renderer.create_texture(&gpu.device, &gpu.queue, &[(w, h, data)])),
     }
+}
+
+/// Folders become the files in them (one level deep).
+fn files_in(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&p) {
+                let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+                files.sort();
+                out.extend(files);
+            }
+        } else {
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// After a save, the media lives in the board file: future saves/copies read it from there.

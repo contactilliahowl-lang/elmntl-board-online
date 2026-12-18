@@ -538,6 +538,23 @@ impl App {
                 "add" => {
                     self.import_files_beside(vec![PathBuf::from(arg)], None);
                 }
+                // Files as if dropped; the answer to "Image sequence" (its frame rate, or "images");
+                // Refresh on the selected clip, and another frame rate for it.
+                "drop" => self.handle_dropped(arg.split('|').map(PathBuf::from).collect()),
+                "seq" => {
+                    self.prefs.seq_fps = arg.parse().unwrap_or(self.prefs.seq_fps);
+                    self.answer_sequences(arg != "images");
+                }
+                "refresh" => {
+                    if let Some((_, mid)) = self.selected_video() {
+                        self.refresh_sequence(mid);
+                    }
+                }
+                "fps" => {
+                    if let Some((_, mid)) = self.selected_video() {
+                        self.sequence_fps(mid, arg.parse().unwrap_or(30));
+                    }
+                }
                 // The left button at a point of the window.
                 "click" | "down" => {
                     self.on_cursor_moved(self.camera.viewport * uv);

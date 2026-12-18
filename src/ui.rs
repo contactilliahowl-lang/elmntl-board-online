@@ -45,6 +45,12 @@ pub struct UiActions {
     pub playback: Vec<PlayAction>,
     /// "Crop" on a clip: open the crop editor.
     pub open_crop: Option<(crate::board::ItemId, MediaId)>,
+    /// "Refresh" on a clip made from an image sequence.
+    pub refresh: Option<MediaId>,
+    /// ... and another frame rate picked for it.
+    pub seq_fps: Option<(MediaId, u32)>,
+    /// Dropped frames: one clip (true) or pictures.
+    pub sequences: Option<bool>,
     pub crop_commit: bool,
     pub crop_close: bool,
     /// Online: share this board / open the join dialog / join a studio (link, name) / open
@@ -94,6 +100,9 @@ impl UiActions {
             || self.pause_all.is_some()
             || !self.playback.is_empty()
             || self.open_crop.is_some()
+            || self.refresh.is_some()
+            || self.seq_fps.is_some()
+            || self.sequences.is_some()
             || self.crop_commit
             || self.crop_close
             || self.share_online
@@ -160,6 +169,7 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     crate::prefs::draw(app, &ctx);
     draw_save_prompt(app, &ctx, &mut actions);
     draw_live_prompt(app, &ctx, &mut actions);
+    draw_sequence_prompt(app, &ctx, &mut actions);
     draw_update_popup(app, &ctx, &mut actions);
     draw_note_colors(app, &ctx, ppp);
     draw_note_editor(app, &ctx, ppp, &mut actions);
@@ -901,6 +911,7 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         ("Click, Shift+click, drag box".into(), "Select"),
         ("Drag a side or corner".into(), "Scale (keeps the ratio)"),
         (format!("{cmd}+drag a side or corner of a photo"), "Crop it (drag back out to undo the crop)"),
+        ("Drop one frame of a render".into(), "Adds the whole image sequence as a clip (Refresh on it loads the frames again)"),
         (format!("{cmd}+V"), "Paste image, files, text (as a note), or a post link (downloads it)"),
         (format!("{cmd}+C"), "Copy the selected image in original quality (keeps transparency) / a note's text"),
         (format!("{cmd}+Shift+C"), "Copy the selected things to paste on any board (photos, videos, frames, drawings)"),
@@ -1185,7 +1196,8 @@ fn work_notes(app: &App) -> (Vec<String>, Option<String>) {
             None => format!("downloading from {}…", j.platform),
         });
     }
-    if app.grab.busy() {
+    notes.extend(app.sequences.note());
+    if app.grab.busy() || app.sequences.busy() {
         notes.push("Esc = cancel".into());
     }
     if app.is_saving() {
@@ -1750,7 +1762,7 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
                     };
                     fixed(ui, time_w, fmt_time(t), ui.visuals().text_color());
                     let gap = ui.spacing().item_spacing.x;
-                    let after = time_w + frame_w + 64.0 + 24.0 + gap * 4.0; // dur, frame, speed menu
+                    let after = time_w + frame_w + MENU_W + 24.0 + gap * 4.0; // dur, frame, speed menu
                     ui.spacing_mut().slider_width = (ui.available_width() - after).max(60.0);
                     let mut value = t;
                     let resp = ui.add(egui::Slider::new(&mut value, 0.0..=dur.max(0.001)).show_value(false));
@@ -1765,17 +1777,27 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
                     fixed(ui, time_w, fmt_time(dur), ui.visuals().text_color());
                     fixed(ui, frame_w, format!("f{}", v.frame_at(t)), ui.visuals().weak_text_color())
                         .on_hover_text("Frame number");
-                    speed_menu(ui, egui::Id::unique(("clip-speed", mid)), v.speed, |s| {
-                        actions.playback.push(PlayAction::Speed(mid, s));
-                    });
+                    // Made from frames on this PC: its frame rate, instead of the speed.
+                    if let Some(link) = app.sequence_of(mid) {
+                        fps_menu(ui, egui::Id::unique(("clip-fps", mid)), link.fps, |r| actions.seq_fps = Some((mid, r)));
+                    } else {
+                        speed_menu(ui, egui::Id::unique(("clip-speed", mid)), v.speed, |s| {
+                            actions.playback.push(PlayAction::Speed(mid, s));
+                        });
+                    }
                 });
             });
         },
     );
 
-    // "Crop" on top of the clip (top-right corner; above it when the clip is small).
+    // "Crop" on top of the clip (top-right corner; above it when the clip is small), and left of
+    // it "Refresh" when the clip was made from frames on this PC.
     let tex = backdrop(app, false);
-    let label_w = galley(ctx, "Crop", theme::rubik(16.0), theme::WHITE).size().x + 30.0;
+    let width = |s: &str| galley(ctx, s, theme::rubik(16.0), theme::WHITE).size().x + 30.0;
+    let crop_w = width("Crop");
+    let refreshing = app.sequences.refreshing(mid);
+    let refresh = app.sequence_of(mid).map(|l| (if refreshing { "Refreshing..." } else { "Refresh" }, l));
+    let label_w = crop_w + refresh.as_ref().map_or(0.0, |(s, _)| width(s) + 8.0);
     let inside = br.y - tl.y > theme::BTN_H + 30.0 && br.x - tl.x > label_w + 30.0;
     let pos = if inside {
         Pos2::new(br.x - label_w - 10.0, tl.y + 10.0)
@@ -1783,8 +1805,31 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
         Pos2::new(br.x - label_w, tl.y - theme::BTN_H - 8.0)
     };
     egui::Area::new(egui::Id::unique("crop-button")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
-        if glass_button(ui, &tex, "Crop", label_w).on_hover_text("Cut a part of this clip into a new clip").clicked() {
-            actions.open_crop = Some((item_id, mid));
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.horizontal(|ui| {
+            if let Some((label, link)) = refresh {
+                let tip = format!("Load the frames again: {} in {}", link.seq.label(), link.seq.folder.display());
+                if glass_button(ui, &tex, label, width(label)).on_hover_text(tip).clicked() && !refreshing {
+                    actions.refresh = Some(mid);
+                }
+            }
+            if glass_button(ui, &tex, "Crop", crop_w).on_hover_text("Cut a part of this clip into a new clip").clicked() {
+                actions.open_crop = Some((item_id, mid));
+            }
+        });
+    });
+}
+
+const MENU_W: f32 = 72.0;
+
+/// "24 fps" dropdown of a clip made from an image sequence.
+fn fps_menu(ui: &mut egui::Ui, id: egui::Id, current: u32, mut pick: impl FnMut(u32)) {
+    let label = |r: u32| format!("{r} fps");
+    egui::ComboBox::from_id_salt(id).width(MENU_W).selected_text(label(current)).show_ui(ui, |ui| {
+        for r in crate::sequence::RATES {
+            if ui.selectable_label(r == current, label(r)).clicked() {
+                pick(r);
+            }
         }
     });
 }
@@ -1792,7 +1837,7 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
 /// "1x" dropdown with the slow-motion speeds.
 fn speed_menu(ui: &mut egui::Ui, id: egui::Id, current: f64, mut pick: impl FnMut(f64)) {
     let label = |s: f64| if s >= 1.0 { format!("{s}x") } else { format!("{s}x") };
-    egui::ComboBox::from_id_salt(id).width(64.0).selected_text(label(current)).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).width(MENU_W).selected_text(label(current)).show_ui(ui, |ui| {
         for s in crate::crop::SPEEDS.iter().rev() {
             if ui.selectable_label((current - s).abs() < 1e-9, label(*s)).clicked() {
                 pick(*s);
@@ -2622,6 +2667,72 @@ fn draw_update_popup(app: &mut App, ctx: &egui::Context, actions: &mut UiActions
     });
     if later {
         app.updater.later();
+    }
+}
+
+/// Frames of an image sequence were dropped: one clip (at which frame rate), or the pictures?
+fn draw_sequence_prompt(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
+    const SHOWN: usize = 5;
+    let Some(p) = app.seq_prompts.first() else { return };
+    let frame = egui::Frame::NONE
+        .fill(Color32::from_rgb(0x12, 0x13, 0x16))
+        .stroke(Stroke::new(1.0, theme::ZOOM_BORDER))
+        .corner_radius(20.0)
+        .inner_margin(egui::Margin::same(24));
+    let text = |t: String, size: f32, c: Color32| egui::RichText::new(t).font(theme::rubik(size)).color(c);
+    let (n, single) = (p.seqs.len(), p.seqs.iter().all(|s| s.single()));
+    let one = n == 1 && p.seqs[0].length() > 1;
+    let mut fps = app.prefs.seq_fps;
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::unique("image-sequence")).backdrop_color(Color32::from_black_alpha(150)).frame(frame);
+    let resp = modal.show(ctx, |ui| {
+        ui.set_width(420.0);
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        let title = if n == 1 { "Image sequence".to_string() } else { format!("{n} image sequences") };
+        ui.label(text(title, 18.0, theme::WHITE));
+        ui.add_space(2.0);
+        for s in p.seqs.iter().take(SHOWN) {
+            ui.label(text(s.label(), 14.0, theme::WHITE));
+            let secs = s.length() as f32 / fps.max(1) as f32;
+            let mut about = format!("{} frames, {secs:.1} s", s.length());
+            match s.missing() {
+                0 => {}
+                1 => about.push_str(". 1 is missing: the frame before it stays on"),
+                m => about.push_str(&format!(". {m} are missing: the frame before stays on")),
+            }
+            ui.label(text(about, 13.0, theme::GREY));
+        }
+        if n > SHOWN {
+            ui.label(text(format!("and {} more", n - SHOWN), 13.0, theme::GREY));
+        }
+        ui.add_space(6.0);
+        ui.label(text("Frames per second".into(), 13.0, theme::GREY));
+        ui.horizontal(|ui| {
+            for r in crate::sequence::RATES {
+                if bar_button(ui, &r.to_string(), r == fps).clicked() {
+                    fps = r;
+                }
+            }
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let yes = if one { "Add as one clip" } else { "Add as clips" };
+            if bar_button(ui, yes, true).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                actions.sequences = Some(true);
+            }
+            let no = if p.dropped_one() { "Just this image" } else { "Separate images" };
+            if single && bar_button(ui, no, false).clicked() {
+                actions.sequences = Some(false);
+            }
+            if bar_button(ui, "Cancel", false).clicked() {
+                close = true;
+            }
+        });
+    });
+    let close = close || resp.should_close();
+    app.prefs.seq_fps = fps;
+    if close && actions.sequences.is_none() {
+        app.seq_prompts.remove(0);
     }
 }
 

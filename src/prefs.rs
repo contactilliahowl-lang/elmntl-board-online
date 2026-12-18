@@ -39,11 +39,13 @@ pub struct Prefs {
     pub shape_round: f32,
     /// The arrow's line size (pixels on screen, Ctrl+scroll), apart from the pen's.
     pub shape_size: f32,
+    /// Frames per second for image sequences (the last one picked).
+    pub seq_fps: u32,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { splash: true, smooth: true, tools: false, snap: true, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0, shape_round: 0.0, shape_size: 4.0 }
+        Prefs { splash: true, smooth: true, tools: false, snap: true, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0, shape_round: 0.0, shape_size: 4.0, seq_fps: 30 }
     }
 }
 

@@ -37,6 +37,7 @@ mod picker;
 mod online;
 mod project;
 mod recent;
+mod sequence;
 mod session;
 mod theme;
 mod render;

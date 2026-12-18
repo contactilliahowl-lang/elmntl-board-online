@@ -164,6 +164,16 @@ pub fn probe_dimensions(path: &Path) -> Option<(u32, u32)> {
     Some(if swap { (h, w) } else { (w, h) })
 }
 
+/// The picture says which camera took it (EXIF "Make"): a photo, not a rendered frame.
+pub fn from_camera(path: &Path) -> bool {
+    let exif = || {
+        let mut decoder = ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+        decoder.exif_metadata().ok()?
+    };
+    // The tag 0x010F (a text), in either byte order.
+    exif().is_some_and(|e| e.windows(4).any(|w| w == [0x0f, 0x01, 0x02, 0x00] || w == [0x01, 0x0f, 0x00, 0x02]))
+}
+
 type DecodeOutput = (Result<Decoded, String>, Option<[u8; 32]>, Option<Vec<u8>>);
 
 fn decode(source: Source, max_side: u32) -> DecodeOutput {

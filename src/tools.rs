@@ -600,7 +600,7 @@ impl App {
             KeyCode::Escape if self.tool.pen.is_some() => self.set_pen(None),
             KeyCode::Escape if self.follow.is_some() => self.stop_following(),
             KeyCode::Escape => {
-                if self.selection.is_empty() && self.grab.busy() {
+                if self.selection.is_empty() && (self.grab.busy() || self.sequences.busy()) {
                     self.cancel_grabs();
                 }
                 self.selection.clear()

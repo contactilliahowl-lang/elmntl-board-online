@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 
 #[derive(Clone, Debug)]
@@ -464,6 +465,112 @@ pub fn cut_clip(
     try_codec(&["-c:v", "libx264", "-preset", "fast", "-crf", "16"])
         .or_else(|_| try_codec(&["-c:v", "mpeg4", "-q:v", "2"]))?;
     std::fs::rename(&tmp, out).map_err(|e| e.to_string())
+}
+
+/// Where a sequence's frames are (`sequence.rs`).
+pub enum Frames {
+    /// ".../shot_%04d.png" from this number on, with none missing.
+    Pattern { path: PathBuf, first: u32 },
+    /// A list of the frames that we wrote ourselves (ffconcat).
+    List(PathBuf),
+}
+
+/// Clock of the clips made from frames, ticks per second: a frame is a whole number of them at
+/// every rate in `sequence::RATES`, so `retime` is exact however often the rate is changed.
+const FRAME_CLOCK: &str = "76800";
+
+/// The same frames at another rate, as a new file: nothing is encoded again, so it's quick and
+/// loses nothing. (Only for clips from `frames_to_clip`.)
+pub fn retime(ff: &Path, src: &Path, from: u32, to: u32, out: &Path) -> Result<(), String> {
+    let tmp = out.with_extension("tmp.mp4");
+    let mut c = command(ff);
+    c.args(["-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file", "-y", "-i"]).arg(src);
+    let times = format!("setts=pts=round(PTS*{from}/{to}):dts=round(DTS*{from}/{to}):duration={FRAME_CLOCK}/{to}");
+    c.args(["-map", "0:v:0", "-c", "copy", "-bsf:v", &times, "-video_track_timescale", FRAME_CLOCK]);
+    c.args(["-movflags", "+faststart", "-f", "mp4"]).arg(&tmp);
+    let done = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|e| e.to_string())?;
+    let made = if done.status.success() {
+        std::fs::rename(&tmp, out).map_err(|e| e.to_string())
+    } else {
+        Err(String::from_utf8_lossy(&done.stderr).lines().last().unwrap_or("ffmpeg failed").to_string())
+    };
+    if made.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    made
+}
+
+/// An mp4 from `count` frames, `size` big. See-through parts become black. `linear`: EXR, whose
+/// light values are turned into what a screen shows (sRGB). `progress` gets 0..1; `stop` ends it.
+/// Writes to a temp name and renames at the end.
+#[allow(clippy::too_many_arguments)]
+pub fn frames_to_clip(
+    ff: &Path,
+    frames: &Frames,
+    linear: bool,
+    fps: u32,
+    count: u32,
+    (w, h): (u32, u32),
+    out: &Path,
+    progress: &dyn Fn(f32),
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    use std::io::BufRead;
+    let tmp = out.with_extension("tmp.mp4");
+    let mut filter = match frames {
+        Frames::Pattern { .. } => String::new(),
+        Frames::List(_) => format!("setpts=N/({fps}*TB),"),
+    };
+    filter.push_str(match linear {
+        // (EXR colours are multiplied by their alpha already.)
+        true => "zscale=tin=linear:t=iec61966-2-1:pin=bt709:p=bt709:min=gbr:m=gbr,format=gbrp",
+        false => "format=gbrap,premultiply=inplace=1",
+    });
+    filter.push_str(&format!(
+        ",scale={w}:{h}:out_color_matrix=bt709:out_range=tv,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    ));
+    let stopped = || stop.load(Ordering::Relaxed);
+    let try_codec = |codec_args: &[&str]| -> Result<(), String> {
+        let mut c = command(ff);
+        c.args(["-hide_banner", "-loglevel", "error", "-nostats", "-protocol_whitelist", SAFE_PROTOCOLS, "-y"]);
+        match frames {
+            Frames::Pattern { path, first } => {
+                c.args(["-f", "image2", "-framerate", &fps.to_string(), "-start_number", &first.to_string(), "-i"]).arg(path)
+            }
+            Frames::List(path) => c.args(["-f", "concat", "-safe", "0", "-i"]).arg(path),
+        };
+        c.args(["-map", "0:v:0", "-an", "-sn", "-dn", "-vf", &filter]).args(codec_args);
+        // (A key frame every second at least: scrubbing stays quick.)
+        c.args(["-g", &fps.to_string(), "-r", &fps.to_string(), "-fps_mode", "cfr", "-frames:v", &count.to_string()]);
+        c.args(["-pix_fmt", "yuv420p", "-video_track_timescale", FRAME_CLOCK, "-movflags", "+faststart"]);
+        c.args(["-progress", "pipe:1", "-f", "mp4"]).arg(&tmp);
+        let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        // (Read on the side: an error for each frame would fill the pipe and block ffmpeg.)
+        let errors = child.stderr.take().map(|e| {
+            std::thread::spawn(move || std::io::BufReader::new(e).lines().map_while(Result::ok).last())
+        });
+        if let Some(stdout) = child.stdout.take() {
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                if stopped() {
+                    let _ = child.kill();
+                }
+                if let Some(n) = line.strip_prefix("frame=").and_then(|v| v.trim().parse::<f32>().ok()) {
+                    progress((n / count.max(1) as f32).min(1.0));
+                }
+            }
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let said = errors.and_then(|t| t.join().ok()).flatten();
+        if status.success() { Ok(()) } else { Err(said.unwrap_or_else(|| "ffmpeg failed".into())) }
+    };
+    let made = try_codec(&["-c:v", "libx264", "-preset", "fast", "-crf", "14"])
+        .or_else(|e| if stopped() { Err(e) } else { try_codec(&["-c:v", "mpeg4", "-q:v", "2"]).map_err(|_| e) })
+        .and_then(|()| if stopped() { Err("stopped".into()) } else { Ok(()) })
+        .and_then(|()| std::fs::rename(&tmp, out).map_err(|e| e.to_string()));
+    if made.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    made
 }
 
 // ---------------------------------------------------------------------------
