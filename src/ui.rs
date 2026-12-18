@@ -1720,6 +1720,13 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
     let Some(it) = app.board.items().iter().find(|i| i.id == item_id) else { return };
     let Some(v) = app.media.get(mid).and_then(|m| m.video.as_ref()) else { return };
 
+    // Zoomed far out (the clip is small): all of it fades away, as comments do.
+    let big = it.size.max_element() * app.camera.zoom / ppp >= crate::comments::SHOW_PT;
+    let shown = ctx.animate_bool_with_time(egui::Id::unique(("clip-controls", item_id)), big, crate::comments::FADE_SECS);
+    if shown <= 0.0 {
+        return;
+    }
+
     let t = v.media_time(Instant::now());
     let dur = v.duration();
     let tl = pt(app.camera.world_to_screen(it.pos), ppp);
@@ -1736,6 +1743,7 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
     egui::Area::new(egui::Id::unique("playback-bar")).fixed_pos(Pos2::new(x, y)).order(egui::Order::Foreground).show(
         ctx,
         |ui| {
+            ui.multiply_opacity(shown);
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_width(width - 16.0);
                 ui.horizontal(|ui| {
@@ -1805,6 +1813,7 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
         Pos2::new(br.x - label_w, tl.y - theme::BTN_H - 8.0)
     };
     egui::Area::new(egui::Id::unique("crop-button")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+        ui.multiply_opacity(shown);
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.horizontal(|ui| {
             if let Some((label, link)) = refresh {
