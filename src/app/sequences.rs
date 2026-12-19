@@ -91,8 +91,9 @@ impl App {
         }
     }
 
-    /// "Export": the clip as an mp4 beside the folder's frames, shown in Explorer.
-    pub(super) fn export_sequence(&mut self, mid: MediaId) {
+    /// "Export": the clip as an mp4 beside the folder's frames, shown in Explorer. `ask` (Ctrl):
+    /// where to, and its name.
+    pub(super) fn export_sequence(&mut self, mid: MediaId, ask: bool) {
         let Some(link) = self.sequence_of(mid).cloned() else { return };
         let Some(clip) = self.media.get(mid).and_then(|m| m.video.as_ref()?.play_path.clone()) else {
             return self.set_status("This clip is still loading");
@@ -100,10 +101,27 @@ impl App {
         if self.seq_export.is_some() {
             return; // (one at a time)
         }
+        let picked = if ask {
+            let mut dialog = rfd::FileDialog::new()
+                .set_parent(&*self.window)
+                .set_title("Export as")
+                .add_filter("MP4 video", &["mp4"])
+                .set_file_name(sequence::export_name(&link.seq, link.fps));
+            if link.seq.folder.is_dir() {
+                dialog = dialog.set_directory(&link.seq.folder);
+            }
+            let Some(file) = dialog.save_file() else { return };
+            Some(file)
+        } else {
+            None
+        };
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.seq_export = Some(rx);
         let _ = std::thread::Builder::new().name("export".into()).spawn(move || {
-            let _ = tx.send(sequence::export(&clip, &link.seq, link.fps));
+            let _ = tx.send(match picked {
+                Some(file) => sequence::export_as(&clip, &file),
+                None => sequence::export(&clip, &link.seq, link.fps),
+            });
         });
         self.window.request_redraw();
     }

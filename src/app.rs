@@ -1055,7 +1055,7 @@ impl App {
             self.refresh_sequence(mid);
         }
         if let Some(mid) = a.export {
-            self.export_sequence(mid);
+            self.export_sequence(mid, self.mods.control_key() || self.mods.super_key());
         }
         if let Some((mid, fps)) = a.seq_fps {
             self.sequence_fps(mid, fps);

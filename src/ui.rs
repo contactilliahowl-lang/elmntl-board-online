@@ -914,7 +914,7 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         ("Click, Shift+click, drag box".into(), "Select"),
         ("Drag a side or corner".into(), "Scale (keeps the ratio)"),
         (format!("{cmd}+drag a side or corner of a photo"), "Crop it (drag back out to undo the crop)"),
-        ("Drop one frame of a render".into(), "Adds the whole image sequence as a clip (Refresh loads the frames again, Export saves it as an mp4)"),
+        ("Drop one frame of a render".into(), "Adds the whole image sequence as a clip (Refresh loads the frames again, Export saves it as an mp4, with Ctrl you choose where)"),
         (format!("{cmd}+V"), "Paste image, files, text (as a note), or a post link (downloads it)"),
         (format!("{cmd}+C"), "Copy the selected image in original quality (keeps transparency) / a note's text"),
         (format!("{cmd}+Shift+C"), "Copy the selected things to paste on any board (photos, videos, frames, drawings)"),
@@ -1842,7 +1842,7 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.horizontal(|ui| {
             if let Some(link) = sequence {
-                let tip = format!("Save it as an mp4 in {} and show it there", link.seq.folder.display());
+                let tip = format!("Save it as an mp4 in {} and show it there\n{}+click: choose where", link.seq.folder.display(), cmd_label());
                 if glass_button(ui, &tex, "Export", export_w).on_hover_text(tip).clicked() {
                     actions.export = Some(mid);
                 }
