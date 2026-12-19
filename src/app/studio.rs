@@ -545,6 +545,15 @@ impl App {
                     self.prefs.seq_fps = arg.parse().unwrap_or(self.prefs.seq_fps);
                     self.answer_sequences(arg != "images");
                 }
+                // Opens Crop on the selected clip and plays it there.
+                "crop" => {
+                    if let Some((item, mid)) = self.selected_video() {
+                        self.open_crop(item, mid);
+                        if let Some(c) = &mut self.crop {
+                            c.set_playing(true);
+                        }
+                    }
+                }
                 "export" => {
                     if let Some((_, mid)) = self.selected_video() {
                         self.export_sequence(mid);

@@ -1833,10 +1833,10 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
     } else {
         Pos2::new(br.x - label_w, tl.y - theme::BTN_H - 8.0)
     };
-    let pos = Pos2::new(
-        pos.x.min(screen.right() - label_w - 8.0).max(screen.left() + 8.0),
-        pos.y.min(screen.bottom() - theme::BTN_H - 8.0).max(screen.top() + 8.0),
-    );
+    let x = pos.x.min(screen.right() - label_w - 8.0).max(screen.left() + 8.0);
+    // (In the corner: below the board's menu, not on it.)
+    let top = if x + label_w > screen.right() - 160.0 { 94.0 } else { 8.0 };
+    let pos = Pos2::new(x, pos.y.min(screen.bottom() - theme::BTN_H - 8.0).max(screen.top() + top));
     egui::Area::new(egui::Id::unique("crop-button")).fixed_pos(pos).constrain(false).order(egui::Order::Foreground).show(ctx, |ui| {
         ui.multiply_opacity(shown);
         ui.spacing_mut().item_spacing.x = 8.0;
