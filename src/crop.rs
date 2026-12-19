@@ -193,7 +193,7 @@ impl CropEditor {
                 let fps = self.info.fps.clamp(1.0, 60.0);
                 self.session_start = self.t;
                 self.session =
-                    Some(DecodeSession::spawn(ff, &self.src, self.t, w, h, fps, self.speed, Tier::Full, true));
+                    Some(DecodeSession::from(ff, video::Reel { path: &self.src, width: w, height: h, fps, speed: self.speed, how: ffmpeg::Decode::Gpu }, self.t, Tier::Full));
             }
             if let Some(s) = self.session.as_mut() {
                 if let Some(f) = s.poll(now) {

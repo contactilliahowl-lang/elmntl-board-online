@@ -227,6 +227,7 @@ pub struct App {
     pub loader: Loader,
     pub video_jobs: VideoJobs,
     pub video_stats: VideoStats,
+    play_log: PlayLog,
     pub selection: HashSet<ItemId>,
     pub tool: ToolState,
     /// Eased wheel zoom and pan glide (for whichever board is showing).
@@ -316,6 +317,8 @@ pub struct App {
     pub seq_prompts: Vec<SeqPrompt>,
     pub sequences: crate::sequence::Maker,
     seq_swaps: Vec<sequences::Swap>,
+    /// A clip being saved as a file ("Export").
+    seq_export: Option<Receiver<Result<PathBuf, String>>>,
     seq_links: crate::sequence::Links,
     /// Tab switch transition in progress.
     tab_fade: Option<TabFade>,
@@ -454,6 +457,7 @@ impl App {
             loader: Loader::new(),
             video_jobs: VideoJobs::new(),
             video_stats: VideoStats::default(),
+            play_log: PlayLog::new(),
             selection: HashSet::new(),
             tool: ToolState::new(),
             mods: ModifiersState::empty(),
@@ -512,6 +516,7 @@ impl App {
             seq_prompts: Vec::new(),
             sequences: Default::default(),
             seq_swaps: Vec::new(),
+            seq_export: None,
             seq_links: crate::sequence::Links::load(),
             tab_fade: None,
             motion: crate::tools::Motion::new(),
@@ -822,6 +827,7 @@ impl App {
             || self.grab.busy()
             || !self.cut_jobs.is_empty()
             || self.sequences.busy()
+            || self.seq_export.is_some()
             || self.copy_rx.is_some()
             || self.picker.busy()
             || self.tab_fade.is_some()
@@ -1048,6 +1054,9 @@ impl App {
         if let Some(mid) = a.refresh {
             self.refresh_sequence(mid);
         }
+        if let Some(mid) = a.export {
+            self.export_sequence(mid);
+        }
         if let Some((mid, fps)) = a.seq_fps {
             self.sequence_fps(mid, fps);
         }
@@ -1203,10 +1212,19 @@ impl App {
         let now = Instant::now();
         let zoom = self.camera.zoom;
 
+        // (Clips just outside play too, small: moving or zooming out, they're there already.)
         let mut heights: HashMap<MediaId, f64> = HashMap::new();
+        let (vmin, vmax) = self.camera.visible_world();
+        let margin = (vmax - vmin) * 0.15;
+        for id in self.board.query_rect(vmin - margin, vmax + margin) {
+            let Some((media, h)) = self.board.get(id).map(|it| (it.media, it.size.y * zoom)) else { continue };
+            if self.media.get(media).is_some_and(|m| m.video.is_some()) {
+                let near = heights.entry(media).or_insert(0.0);
+                *near = near.max(h.min(200.0));
+            }
+        }
         for it in visible {
-            if self.media.get(it.media).is_some_and(|m| m.video.is_some()) {
-                let h = heights.entry(it.media).or_insert(0.0);
+            if let Some(h) = heights.get_mut(&it.media) {
                 *h = h.max(it.size.y * zoom);
             }
         }
@@ -1221,9 +1239,16 @@ impl App {
             desired.push((id, tier, heights.get(&id).copied().unwrap_or(0.0)));
         }
         // Full-res budget goes to the biggest clips on screen.
-        desired.sort_by(|a, b| b.2.total_cmp(&a.2));
-        let (mut full, mut max) = (0, 0);
+        // (The same size: always in the same order, or they'd take turns.)
+        desired.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+        let (mut full, mut max, mut playing) = (0, 0, 0);
         for d in desired.iter_mut() {
+            if d.1 != Tier::Poster {
+                playing += 1;
+                if playing > video::PLAY_BUDGET {
+                    d.1 = Tier::Poster;
+                }
+            }
             if d.1 == Tier::Max {
                 if max < video::MAX_BUDGET {
                     max += 1;
@@ -1267,7 +1292,9 @@ impl App {
             let Some(m) = self.media.map.get_mut(&id) else { continue };
             let media::Media { video, texture, .. } = m;
             let v = video.as_mut().expect("video");
-            v.tier = tier;
+            if v.tier != tier {
+                (v.tier, v.tier_since) = (tier, now);
+            }
 
             // Paused at a new time (scrub / frame step): grab that exact frame.
             if let Some(rx) = &v.seek_rx {
@@ -1289,7 +1316,9 @@ impl App {
                 self.animating = true; // keep polling until the frame arrives
             }
 
-            if tier == Tier::Poster {
+            // While zooming, what plays goes on as it is until the size has settled.
+            let settled = now - v.tier_since >= video::SETTLE || (v.session.is_none() && v.next.is_none());
+            if tier == Tier::Poster && (settled || v.paused) {
                 v.stop(); // the last decoded frame stays on screen
                 continue;
             }
@@ -1297,15 +1326,17 @@ impl App {
             // Start a new session when the tier changes, or when a proxy became available
             // for the tier we're already playing from the original.
             let source = v.source_for(tier);
-            let matches = |s: &DecodeSession| s.tier == tier && source.as_ref().is_some_and(|(p, _, _)| *p == s.path);
-            let wants_new = !v.session.as_ref().is_some_and(matches) && !v.next.as_ref().is_some_and(matches);
+            let matches = |s: &DecodeSession| !s.stale && s.tier == tier && source.as_ref().is_some_and(|(p, _, _)| *p == s.path);
+            let moved = v.next.is_none() && v.session.as_ref().is_some_and(|s| s.stale);
+            let wants_new = tier != Tier::Poster && (settled || moved) && !v.session.as_ref().is_some_and(matches) && !v.next.as_ref().is_some_and(matches);
             let may_retry = v.retry_at.is_none_or(|t| now >= t);
             if wants_new && may_retry && spawns < video::MAX_SPAWNS_PER_FRAME
                 && let (Some(ff), Some((path, w, h)), Some(info)) = (&ff, source, v.info) {
-                    let fps = info.fps.min(if tier >= Tier::Full { 60.0 } else { 30.0 });
-                    let hw = v.needs_original(tier);
-                    v.next = Some(DecodeSession::spawn(ff, &path, v.media_time(now), w, h, fps, v.speed, tier, hw));
+                    let fps = info.fps.min(if tier >= Tier::P360 { 60.0 } else { 30.0 });
+                    let reel = video::Reel { path: &path, width: w, height: h, fps, speed: v.speed, how: v.decode(tier) };
+                    v.next = Some(DecodeSession::looping(ff, reel, v.media_time(now), now, v.round(), tier));
                     spawns += 1;
+                    self.play_log.starts += 1;
                 }
 
             // Swap in the warming-up session once it has produced a frame.
@@ -1323,9 +1354,13 @@ impl App {
                 if let Some(frame) = s.poll(now) {
                     upload_frame(&self.renderer, &self.gpu, texture, s.width, s.height, &frame.data);
                 }
+                if on_screen_h > 0.0 {
+                    self.play_log.late = self.play_log.late.max(s.late(now));
+                }
                 if s.dead {
+                    // (A broken file: not again at once.)
+                    v.retry_at = (!s.worked()).then(|| now + Duration::from_secs(3));
                     v.session = None;
-                    v.retry_at = Some(now + Duration::from_secs(3));
                 }
             }
             if let Some(t) = v.active_tier() {
@@ -1336,6 +1371,12 @@ impl App {
             }
         }
         self.video_stats = stats;
+        if self.play_log.since.elapsed() > Duration::from_secs(1) {
+            let PlayLog { late, starts, .. } = std::mem::replace(&mut self.play_log, PlayLog::new());
+            if videos > 0 {
+                log::debug!("clips {:?}, latest frame {:.0} ms late, {starts} decoders started", stats.playing, late * 1000.0);
+            }
+        }
     }
 
     /// Build one instance per visible item, grouped into runs that share a texture.
@@ -1799,7 +1840,7 @@ impl App {
             } else {
                 let last = (v.frame_count() - 1) as f64 / v.fps();
                 v.epoch = now - Duration::from_secs_f64(t.clamp(0.0, last.max(0.0)) / v.speed);
-                v.stop(); // restart decoding at the new time
+                v.restart();
             }
         }
     }
@@ -3605,6 +3646,19 @@ pub fn window_icon() -> Option<winit::window::Icon> {
 }
 
 /// Upload a decoded video frame, (re)creating the texture if the size changed.
+/// How well the clips played in the last second (debug log).
+struct PlayLog {
+    since: Instant,
+    late: f64,
+    starts: usize,
+}
+
+impl PlayLog {
+    fn new() -> Self {
+        Self { since: Instant::now(), late: 0.0, starts: 0 }
+    }
+}
+
 fn upload_frame(renderer: &Renderer, gpu: &Gpu, slot: &mut Option<GpuTexture>, w: u32, h: u32, data: &[u8]) {
     match slot {
         Some(t) if t.width == w && t.height == h && t.texture.mip_level_count() == 1 => {

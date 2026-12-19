@@ -222,8 +222,23 @@ pub fn command(ffmpeg: &Path) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// For encoding in the background: it uses every core, so what's playing goes first.
+fn command_behind(ffmpeg: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut c = command(ffmpeg);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+        c.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     }
     c
 }
@@ -392,12 +407,12 @@ pub fn make_proxies(ff: &Path, src: &Path, out: &[PathBuf; 2]) -> Result<(), Str
         PROXY_HEIGHTS[0], PROXY_HEIGHTS[1]
     );
     let try_codec = |codec_args: &[&str]| -> Result<(), String> {
-        let mut c = command(ff);
+        let mut c = command_behind(ff);
         c.args(["-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file", "-y", "-i"]).arg(src).args(["-filter_complex", &filter]);
         for (i, t) in tmp.iter().enumerate() {
             c.args(["-map", &format!("[o{}]", i + 1), "-an", "-sn", "-dn"]);
             c.args(codec_args);
-            c.args(["-pix_fmt", "yuv420p", "-fpsmax", "30", "-movflags", "+faststart", "-f", "mp4"]).arg(t);
+            c.args(["-pix_fmt", "yuv420p", "-fpsmax", "60", "-movflags", "+faststart", "-f", "mp4"]).arg(t);
         }
         let out = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|e| e.to_string())?;
         if out.status.success() {
@@ -413,6 +428,17 @@ pub fn make_proxies(ff: &Path, src: &Path, out: &[PathBuf; 2]) -> Result<(), Str
         std::fs::rename(t, o).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// The proxies of a clip for the same clip at another rate (see `retime`). Not if they don't have
+/// all its frames: then they're made new, as for any clip.
+pub fn retime_proxies(ff: &Path, old: &[PathBuf; 2], from: u32, to: u32, new: &[PathBuf; 2]) {
+    let whole = |p: &PathBuf| p.exists() && probe(ff, p).is_ok_and(|i| (i.fps - from as f64).abs() < 0.01);
+    if old.iter().all(whole) && !new.iter().all(|p| p.exists()) {
+        for (o, n) in old.iter().zip(new) {
+            let _ = retime(ff, o, from, to, n);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -485,7 +511,7 @@ pub fn retime(ff: &Path, src: &Path, from: u32, to: u32, out: &Path) -> Result<(
     let tmp = out.with_extension("tmp.mp4");
     let mut c = command(ff);
     c.args(["-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file", "-y", "-i"]).arg(src);
-    let times = format!("setts=pts=round(PTS*{from}/{to}):dts=round(DTS*{from}/{to}):duration={FRAME_CLOCK}/{to}");
+    let times = format!("setts=pts=round(PTS*{from}/{to}):dts=round(DTS*{from}/{to}):duration=round(DURATION*{from}/{to})");
     c.args(["-map", "0:v:0", "-c", "copy", "-bsf:v", &times, "-video_track_timescale", FRAME_CLOCK]);
     c.args(["-movflags", "+faststart", "-f", "mp4"]).arg(&tmp);
     let done = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|e| e.to_string())?;
@@ -531,7 +557,7 @@ pub fn frames_to_clip(
     ));
     let stopped = || stop.load(Ordering::Relaxed);
     let try_codec = |codec_args: &[&str]| -> Result<(), String> {
-        let mut c = command(ff);
+        let mut c = command_behind(ff);
         c.args(["-hide_banner", "-loglevel", "error", "-nostats", "-protocol_whitelist", SAFE_PROTOCOLS, "-y"]);
         match frames {
             Frames::Pattern { path, first } => {
@@ -577,21 +603,51 @@ pub fn frames_to_clip(
 // Decoding for playback
 // ---------------------------------------------------------------------------
 
-/// Start an ffmpeg process that loops `path` forever from `start` seconds and writes
-/// raw RGBA frames of exactly `w`x`h` at a constant `fps` to stdout.
-pub fn spawn_decoder(ff: &Path, path: &Path, start: f64, w: u32, h: u32, fps: f64, hw: bool) -> Result<Child, String> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Decode {
+    /// Proxies are tiny: one thread each keeps 50 clips cheap on RAM and scheduling.
+    Small,
+    /// On the processor: for normal clips it starts in a third of the time the graphics card needs.
+    Soft,
+    /// On the graphics card (big clips).
+    Gpu,
+}
+
+/// A clip as a list that plays it over and over (ffconcat). Each round takes exactly `len`
+/// seconds, as the clip's clock in the app does. (`-stream_loop` takes the length of the video
+/// track, some hundredths more or less: after a few rounds the picture was half a second off,
+/// and jumped whenever another quality started.)
+fn rounds(path: &Path, len: f64) -> String {
+    let p = path.to_string_lossy().replace('\\', "/").replace('\'', r"'\''");
+    let one = format!("file 'file:{p}'\ninpoint 0\noutpoint {len:.6}\nduration {len:.6}\n");
+    // (An hour, then the app starts it again.)
+    format!("ffconcat version 1.0\n{}", one.repeat((3600.0 / len.max(0.01)).ceil().clamp(2.0, 3000.0) as usize))
+}
+
+/// Start an ffmpeg process that plays `path` from `start` seconds (`len`: again and again, each
+/// round that long) and writes raw RGBA frames of exactly `w`x`h` at a constant `fps` to stdout.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_decoder(ff: &Path, path: &Path, start: f64, len: Option<f64>, w: u32, h: u32, fps: f64, how: Decode) -> Result<Child, String> {
+    use std::io::Write;
     let mut c = command(ff);
     c.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", SAFE_PROTOCOLS]);
-    if hw {
-        c.args(["-hwaccel", "auto"]);
-    } else {
-        // Proxies are tiny: one thread each keeps 50 clips cheap on RAM and scheduling.
-        c.args(["-threads", "1", "-filter_threads", "1"]);
-    }
-    c.args(["-ss", &format!("{start:.3}"), "-stream_loop", "-1", "-i"]).arg(path);
-    c.args(["-an", "-sn", "-dn", "-vf", &format!("scale={w}:{h}:flags=bilinear")]);
+    match how {
+        Decode::Small => c.args(["-threads", "1", "-filter_threads", "1"]),
+        Decode::Soft => c.args(["-threads", "4"]),
+        Decode::Gpu => c.args(["-hwaccel", "auto"]),
+    };
+    c.args(["-ss", &format!("{start:.4}")]);
+    match len {
+        Some(_) => c.args(["-f", "concat", "-safe", "0", "-i", "pipe:0"]).stdin(Stdio::piped()),
+        None => c.args(["-stream_loop", "-1", "-i"]).arg(path),
+    };
+    c.args(["-map", "0:v:0", "-an", "-sn", "-dn", "-vf", &format!("scale={w}:{h}:flags=bilinear")]);
     c.args(["-pix_fmt", "rgba", "-fps_mode", "cfr", "-r", &format!("{fps:.3}"), "-f", "rawvideo", "pipe:1"]);
-    c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    if let (Some(len), Some(mut list)) = (len, child.stdin.take()) {
+        let _ = list.write_all(rounds(path, len).as_bytes()); // (ended already: there's no picture either)
+    }
+    Ok(child)
 }
 
 // ---------------------------------------------------------------------------

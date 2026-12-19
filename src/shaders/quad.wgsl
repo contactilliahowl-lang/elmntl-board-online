@@ -42,5 +42,20 @@ fn vs(
 
 @fragment
 fn fs(in: VOut) -> @location(0) vec4<f32> {
-    return textureSample(tex, samp, in.uv) * in.color;
+    let one = textureSample(tex, samp, in.uv);
+    // Playing clips have no smaller versions of their picture (mip levels): shown small, one
+    // sample a pixel misses most of it and flickers. So: the average of what's under the pixel.
+    let under = vec2<f32>(abs(dpdx(in.uv.x)), abs(dpdy(in.uv.y)));
+    let n = clamp(vec2<i32>(ceil(under * vec2<f32>(textureDimensions(tex)) * 0.5)), vec2<i32>(1), vec2<i32>(10));
+    if (textureNumLevels(tex) > 1u || n.x * n.y == 1) {
+        return one * in.color;
+    }
+    var sum = vec4<f32>(0.0);
+    for (var y = 0; y < n.y; y++) {
+        for (var x = 0; x < n.x; x++) {
+            let at = (vec2<f32>(f32(x), f32(y)) + 0.5) / vec2<f32>(n) - 0.5;
+            sum += textureSampleLevel(tex, samp, in.uv + at * under, 0.0);
+        }
+    }
+    return sum / f32(n.x * n.y) * in.color;
 }

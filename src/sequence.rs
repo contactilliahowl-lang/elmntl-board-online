@@ -445,11 +445,44 @@ fn make(ff: &Path, seq: &Sequence, fps: u32, dir: &Path, progress: &dyn Fn(f32),
     Ok(Clip { path, name, hash, size, seq })
 }
 
+/// A copy of the clip in the folder with its frames: "shot_[0001-0240] 24fps.mp4". Nothing is
+/// overwritten ("... (2).mp4"); exported before and still the same: that file.
+pub fn export(clip: &Path, seq: &Sequence, fps: u32) -> Result<PathBuf, String> {
+    if !seq.folder.is_dir() {
+        return Err("the folder with its frames isn't there any more".into());
+    }
+    let name = clip_file(seq);
+    let stem = format!("{} {fps}fps", name.trim_end_matches(".mp4"));
+    let size = std::fs::metadata(clip).map_err(|e| e.to_string())?.len();
+    let hash = video::hash_file(clip)?;
+    for k in 1.. {
+        let file = seq.folder.join(if k == 1 { format!("{stem}.mp4") } else { format!("{stem} ({k}).mp4") });
+        match std::fs::metadata(&file) {
+            Ok(m) if m.len() == size && video::hash_file(&file) == Ok(hash) => return Ok(file),
+            Ok(_) => continue,
+            Err(_) => {}
+        }
+        // (Under its name only when it's whole.)
+        let part = file.with_extension("part");
+        let done = std::fs::copy(clip, &part).and_then(|_| std::fs::rename(&part, &file));
+        return done.map(|()| file).map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            e.to_string()
+        });
+    }
+    Err("no free name".into())
+}
+
+/// The clip's name, as a file may be called.
+fn clip_file(seq: &Sequence) -> String {
+    seq.clip_name().chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect()
+}
+
 /// Where a clip of `seq` goes, and its name on the board. Always a new file: the old clip may
 /// be playing.
 fn new_file(seq: &Sequence, dir: &Path) -> Result<(PathBuf, String), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let name: String = seq.clip_name().chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect();
+    let name = clip_file(seq);
     let stem = name.trim_end_matches(".mp4");
     let numbered = |k: u32| dir.join(if k == 1 { name.clone() } else { format!("{stem} ({k}).mp4") });
     let path = (1..).map(numbered).find(|p| !p.exists()).ok_or("no free name")?;
@@ -462,6 +495,10 @@ fn change_rate(ff: &Path, clip: &Path, seq: Sequence, from: u32, to: u32, dir: &
     let (path, name) = new_file(&seq, dir)?;
     ffmpeg::retime(ff, clip, from, to, &path)?;
     let hash = video::hash_file(&path)?;
+    if let Ok(old) = video::hash_file(clip) {
+        let proxies = |h: [u8; 32]| ffmpeg::proxy_paths(&blake3::Hash::from(h).to_hex());
+        ffmpeg::retime_proxies(ff, &proxies(old), from, to, &proxies(hash));
+    }
     Ok(Clip { path, name, hash, size: (info.width, info.height), seq })
 }
 
@@ -603,6 +640,13 @@ mod tests {
         near(&b.path, 16.5 / 24.0, [200, 40, 20]);
         let left: Vec<_> = std::fs::read_dir(&out).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(left.len(), 2, "{left:?}");
+
+        // Exported beside the frames, once; a different one gets its own name.
+        let e = export(&a.path, &a.seq, 24).unwrap();
+        assert_eq!((e.parent(), e.file_name().unwrap().to_str()), (Some(dir.as_path()), Some("r_[0001-0024] 24fps.mp4")));
+        assert_eq!(export(&a.path, &a.seq, 24).unwrap(), e);
+        std::fs::write(&e, b"another").unwrap();
+        assert!(export(&a.path, &a.seq, 24).unwrap().ends_with("r_[0001-0024] 24fps (2).mp4"));
 
         // Other rates and back: the same frames at the same numbers, exactly.
         let mut c = change_rate(&ff, &a.path, a.seq.clone(), 24, 30, &out).unwrap();

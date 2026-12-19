@@ -91,6 +91,43 @@ impl App {
         }
     }
 
+    /// "Export": the clip as an mp4 beside the folder's frames, shown in Explorer.
+    pub(super) fn export_sequence(&mut self, mid: MediaId) {
+        let Some(link) = self.sequence_of(mid).cloned() else { return };
+        let Some(clip) = self.media.get(mid).and_then(|m| m.video.as_ref()?.play_path.clone()) else {
+            return self.set_status("This clip is still loading");
+        };
+        if self.seq_export.is_some() {
+            return; // (one at a time)
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.seq_export = Some(rx);
+        let _ = std::thread::Builder::new().name("export".into()).spawn(move || {
+            let _ = tx.send(sequence::export(&clip, &link.seq, link.fps));
+        });
+        self.window.request_redraw();
+    }
+
+    fn pump_export(&mut self) {
+        let Some(result) = self.seq_export.as_ref().and_then(|rx| match rx.try_recv() {
+            Err(crossbeam_channel::TryRecvError::Empty) => None,
+            r => Some(r.unwrap_or_else(|_| Err("it stopped unexpectedly".into()))),
+        }) else {
+            return;
+        };
+        self.seq_export = None;
+        match result {
+            Ok(file) => {
+                let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                self.set_status(format!("Exported {name}"));
+                if !ffmpeg::test_copy() {
+                    crate::install::show_in_folder(&file);
+                }
+            }
+            Err(e) => self.set_status(format!("Couldn't export: {e}")),
+        }
+    }
+
     fn remake(&mut self, mid: MediaId, seq: Sequence, fps: u32, retime: Option<(PathBuf, u32)>) {
         if self.timed_out().is_some() {
             return self.set_status("Not while you're in timeout");
@@ -104,6 +141,7 @@ impl App {
     }
 
     pub(super) fn pump_sequences(&mut self) {
+        self.pump_export();
         if self.timed_out().is_some() {
             return; // (a finished clip waits until it's over)
         }
@@ -191,10 +229,23 @@ impl App {
             let shape = |app: &App, m: MediaId| app.media.get(m)?.video.as_ref()?.info.map(|i| i.height as f64 / i.width.max(1) as f64);
             let aspect = shape(app, new).filter(|a| shape(app, s.old).is_none_or(|b| (a - b).abs() > b * 0.01));
             let now = Instant::now();
+            // The new one takes over the picture and what's playing, until its own is ready.
+            // (The old one gets the new one's first picture, for undo.)
+            let mut picture = app.media.map.get_mut(&s.old).and_then(|m| m.texture.take());
+            if let Some(m) = app.media.map.get_mut(&new).filter(|_| picture.is_some()) {
+                std::mem::swap(&mut m.texture, &mut picture);
+            }
+            if let Some(m) = app.media.map.get_mut(&s.old) {
+                m.texture = picture;
+            }
             if let Some(v) = app.video_mut(s.old) {
                 let (paused, at, speed) = (v.paused, v.media_time(now) * v.fps(), v.speed);
+                let (playing, tier, since) = (v.session.take(), v.tier, v.tier_since);
+                v.want_seek = paused;
                 v.stop();
                 if let Some(v) = app.video_mut(new) {
+                    (v.session, v.tier, v.tier_since) = (playing, tier, since);
+                    v.restart();
                     let t = (at / v.fps()).min(v.duration());
                     v.speed = speed;
                     v.epoch = now - Duration::from_secs_f64(t / speed);

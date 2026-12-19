@@ -47,6 +47,8 @@ pub struct UiActions {
     pub open_crop: Option<(crate::board::ItemId, MediaId)>,
     /// "Refresh" on a clip made from an image sequence.
     pub refresh: Option<MediaId>,
+    /// "Export" on it: the mp4 as a file of its own.
+    pub export: Option<MediaId>,
     /// ... and another frame rate picked for it.
     pub seq_fps: Option<(MediaId, u32)>,
     /// Dropped frames: one clip (true) or pictures.
@@ -101,6 +103,7 @@ impl UiActions {
             || !self.playback.is_empty()
             || self.open_crop.is_some()
             || self.refresh.is_some()
+            || self.export.is_some()
             || self.seq_fps.is_some()
             || self.sequences.is_some()
             || self.crop_commit
@@ -911,7 +914,7 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         ("Click, Shift+click, drag box".into(), "Select"),
         ("Drag a side or corner".into(), "Scale (keeps the ratio)"),
         (format!("{cmd}+drag a side or corner of a photo"), "Crop it (drag back out to undo the crop)"),
-        ("Drop one frame of a render".into(), "Adds the whole image sequence as a clip (Refresh on it loads the frames again)"),
+        ("Drop one frame of a render".into(), "Adds the whole image sequence as a clip (Refresh loads the frames again, Export saves it as an mp4)"),
         (format!("{cmd}+V"), "Paste image, files, text (as a note), or a post link (downloads it)"),
         (format!("{cmd}+C"), "Copy the selected image in original quality (keeps transparency) / a note's text"),
         (format!("{cmd}+Shift+C"), "Copy the selected things to paste on any board (photos, videos, frames, drawings)"),
@@ -1738,14 +1741,15 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
     let crop_w = width("Crop");
     let sequence = app.sequence_of(mid);
     let (inside, show_from) =
-        clip_ui(Vec2::new(it.size.x as f32, it.size.y as f32), crop_w + if sequence.is_some() { width("Refresh") + 8.0 } else { 0.0 });
+        clip_ui(Vec2::new(it.size.x as f32, it.size.y as f32), crop_w + if sequence.is_some() { width("Export") + width("Refresh") + 16.0 } else { 0.0 });
     let big = (it.size.max_element() * app.camera.zoom / ppp) as f32 >= show_from;
     let shown = ctx.animate_bool_with_time(egui::Id::unique(("clip-controls", item_id)), big, CLIP_UI_FADE_SECS);
     if shown <= 0.0 {
         return;
     }
 
-    let t = v.media_time(Instant::now());
+    let now = Instant::now();
+    let t = v.media_time(now);
     let dur = v.duration();
     let tl = pt(app.camera.world_to_screen(it.pos), ppp);
     let br = pt(app.camera.world_to_screen(it.max()), ppp);
@@ -1753,12 +1757,13 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
     let bar_w = (br.x - tl.x).clamp(420.0, 780.0).min(screen.width() - 24.0);
     let x = ((tl.x + br.x) * 0.5 - bar_w * 0.5).clamp(screen.left() + 12.0, (screen.right() - bar_w - 12.0).max(12.0));
     let bar_h = 44.0;
-    let mut y = br.y + 8.0;
-    if y + bar_h > screen.bottom() - 8.0 {
-        y = (br.y - bar_h - 8.0).max(screen.top() + 8.0); // no room below: overlay the clip's bottom
+    if !screen.intersects(Rect::from_min_max(tl, br)) {
+        return; // (it would stick to the window's edge, far from its clip)
     }
+    // No room below: it stays in the window, over the clip.
+    let y = (br.y + 8.0).min(screen.bottom() - bar_h - 8.0).max(screen.top() + 8.0);
 
-    egui::Area::new(egui::Id::unique("playback-bar")).fixed_pos(Pos2::new(x, y)).order(egui::Order::Foreground).show(
+    egui::Area::new(egui::Id::unique("playback-bar")).fixed_pos(Pos2::new(x, y)).constrain(false).order(egui::Order::Foreground).show(
         ctx,
         |ui| {
             ui.multiply_opacity(shown);
@@ -1801,7 +1806,7 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
                         actions.playback.push(PlayAction::Seek(mid, value, true));
                     }
                     fixed(ui, time_w, fmt_time(dur), ui.visuals().text_color());
-                    fixed(ui, frame_w, format!("f{}", v.frame_at(t)), ui.visuals().weak_text_color())
+                    fixed(ui, frame_w, format!("f{}", v.frame_playing(now)), ui.visuals().weak_text_color())
                         .on_hover_text("Frame number");
                     // Made from frames on this PC: its frame rate, instead of the speed.
                     if let Some(link) = sequence {
@@ -1817,23 +1822,33 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
     );
 
     // "Crop" on top of the clip (top-right corner; above it when it's too narrow), and left of
-    // it "Refresh" when the clip was made from frames on this PC.
+    // it "Export" and "Refresh" when the clip was made from frames on this PC.
     let tex = backdrop(app, false);
+    // (The same width whatever they say: they don't move while something is being done.)
     let refreshing = app.sequences.refreshing(mid);
-    let refresh = sequence.map(|l| (if refreshing { "Refreshing..." } else { "Refresh" }, l));
-    let label_w = crop_w + refresh.as_ref().map_or(0.0, |(s, _)| width(s) + 8.0);
+    let (export_w, refresh_w) = (width("Export"), width("Refresh"));
+    let label_w = crop_w + if sequence.is_some() { export_w + refresh_w + 16.0 } else { 0.0 };
     let pos = if inside {
         Pos2::new(br.x - label_w - 10.0, tl.y + 10.0)
     } else {
         Pos2::new(br.x - label_w, tl.y - theme::BTN_H - 8.0)
     };
-    egui::Area::new(egui::Id::unique("crop-button")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+    let pos = Pos2::new(
+        pos.x.min(screen.right() - label_w - 8.0).max(screen.left() + 8.0),
+        pos.y.min(screen.bottom() - theme::BTN_H - 8.0).max(screen.top() + 8.0),
+    );
+    egui::Area::new(egui::Id::unique("crop-button")).fixed_pos(pos).constrain(false).order(egui::Order::Foreground).show(ctx, |ui| {
         ui.multiply_opacity(shown);
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.horizontal(|ui| {
-            if let Some((label, link)) = refresh {
+            if let Some(link) = sequence {
+                let tip = format!("Save it as an mp4 in {} and show it there", link.seq.folder.display());
+                if glass_button(ui, &tex, "Export", export_w).on_hover_text(tip).clicked() {
+                    actions.export = Some(mid);
+                }
                 let tip = format!("Load the frames again: {} in {}", link.seq.label(), link.seq.folder.display());
-                if glass_button(ui, &tex, label, width(label)).on_hover_text(tip).clicked() && !refreshing {
+                let label = if refreshing { "Wait..." } else { "Refresh" };
+                if glass_button(ui, &tex, label, refresh_w).on_hover_text(tip).clicked() && !refreshing {
                     actions.refresh = Some(mid);
                 }
             }

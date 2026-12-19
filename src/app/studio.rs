@@ -545,6 +545,11 @@ impl App {
                     self.prefs.seq_fps = arg.parse().unwrap_or(self.prefs.seq_fps);
                     self.answer_sequences(arg != "images");
                 }
+                "export" => {
+                    if let Some((_, mid)) = self.selected_video() {
+                        self.export_sequence(mid);
+                    }
+                }
                 "refresh" => {
                     if let Some((_, mid)) = self.selected_video() {
                         self.refresh_sequence(mid);
