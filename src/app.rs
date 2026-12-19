@@ -1229,18 +1229,42 @@ impl App {
             }
         }
 
-        let mut desired: Vec<(MediaId, Tier, f64)> = Vec::new();
+        // Paused clips that play again at once: the last ones, and what's selected.
+        let selected: HashSet<MediaId> = self.selection.iter().filter_map(|id| Some(self.board.get(*id)?.media)).collect();
+        let mut held: Vec<(Instant, MediaId, usize)> = Vec::new();
         for (id, m) in self.media.videos_mut() {
             let v = m.video.as_ref().expect("video");
+            if let Some(&h) = heights.get(&id)
+                && v.paused
+                && (v.session.is_some() || v.next.is_some() || selected.contains(&id))
+            {
+                held.push((v.paused_since, id, v.hold_cost(h)));
+            }
+        }
+        held.sort_by(|a, b| b.cmp(a));
+        let mut left = video::HOLD_BUDGET;
+        held.retain(|(_, _, cost)| {
+            let fits = *cost <= left;
+            left -= if fits { *cost } else { 0 };
+            fits
+        });
+
+        let mut desired: Vec<(MediaId, Tier, f64)> = Vec::new();
+        let mut paused: HashSet<MediaId> = HashSet::new();
+        for (id, m) in self.media.videos_mut() {
+            let v = m.video.as_ref().expect("video");
+            if v.paused {
+                paused.insert(id);
+            }
             let tier = match heights.get(&id) {
-                Some(&h) if !v.paused && v.info.is_some() => Tier::for_height(h, v.tier),
+                Some(&h) if v.info.is_some() && (!v.paused || held.iter().any(|(_, k, _)| *k == id)) => Tier::for_height(h, v.tier),
                 _ => Tier::Poster,
             };
             desired.push((id, tier, heights.get(&id).copied().unwrap_or(0.0)));
         }
-        // Full-res budget goes to the biggest clips on screen.
+        // Full-res budget goes to the biggest clips on screen, and what plays comes first.
         // (The same size: always in the same order, or they'd take turns.)
-        desired.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+        desired.sort_by(|a, b| paused.contains(&a.0).cmp(&paused.contains(&b.0)).then(b.2.total_cmp(&a.2)).then(a.0.cmp(&b.0)));
         let (mut full, mut max, mut playing) = (0, 0, 0);
         for d in desired.iter_mut() {
             if d.1 != Tier::Poster {
@@ -1322,6 +1346,28 @@ impl App {
                 v.stop(); // the last decoded frame stays on screen
                 continue;
             }
+            if v.paused {
+                // It stands still, on the frame that was due then.
+                if let Some(s) = v.session.as_mut()
+                    && let Some(frame) = s.poll(now)
+                {
+                    upload_frame(&self.renderer, &self.gpu, texture, s.width, s.height, &frame.data);
+                }
+                // Moved, or paused long ago: a decoder gets ready where it is now.
+                if v.session.is_none() && v.next.is_none() && selected.contains(&id) && ff.is_some() {
+                    if v.want_seek || v.seek_rx.is_some() || now - v.paused_since < video::SETTLE || spawns >= video::MAX_SPAWNS_PER_FRAME {
+                        self.animating = true; // (soon)
+                    } else if v.retry_at.is_none_or(|t| now >= t)
+                        && let (Some(ff), Some((path, w, h)), Some(info)) = (&ff, v.source_for(tier), v.info)
+                    {
+                        let reel = video::Reel { path: &path, width: w, height: h, fps: play_fps(info.fps, tier), speed: v.speed, how: v.decode(tier) };
+                        v.next = Some(DecodeSession::held(ff, reel, v.paused_at, v.paused_since, v.round(), tier));
+                        spawns += 1;
+                        self.play_log.starts += 1;
+                    }
+                }
+                continue;
+            }
 
             // Start a new session when the tier changes, or when a proxy became available
             // for the tier we're already playing from the original.
@@ -1332,16 +1378,17 @@ impl App {
             let may_retry = v.retry_at.is_none_or(|t| now >= t);
             if wants_new && may_retry && spawns < video::MAX_SPAWNS_PER_FRAME
                 && let (Some(ff), Some((path, w, h)), Some(info)) = (&ff, source, v.info) {
-                    let fps = info.fps.min(if tier >= Tier::P360 { 60.0 } else { 30.0 });
-                    let reel = video::Reel { path: &path, width: w, height: h, fps, speed: v.speed, how: v.decode(tier) };
+                    let reel = video::Reel { path: &path, width: w, height: h, fps: play_fps(info.fps, tier), speed: v.speed, how: v.decode(tier) };
                     v.next = Some(DecodeSession::looping(ff, reel, v.media_time(now), now, v.round(), tier));
                     spawns += 1;
                     self.play_log.starts += 1;
                 }
 
             // Swap in the warming-up session once it has produced a frame.
+            let mut moves = false;
             if let Some(next) = v.next.as_mut() {
                 if let Some(frame) = next.poll(now) {
+                    moves = true;
                     let next = v.next.take().expect("next");
                     upload_frame(&self.renderer, &self.gpu, texture, next.width, next.height, &frame.data);
                     v.session = Some(next);
@@ -1352,7 +1399,12 @@ impl App {
             }
             if let Some(s) = v.session.as_mut() {
                 if let Some(frame) = s.poll(now) {
+                    moves = true;
                     upload_frame(&self.renderer, &self.gpu, texture, s.width, s.height, &frame.data);
+                }
+                if let Some(at) = v.resumed.filter(|_| moves) {
+                    log::debug!("plays again after {:.0} ms", (now - at).as_secs_f64() * 1000.0);
+                    v.resumed = None;
                 }
                 if on_screen_h > 0.0 {
                     self.play_log.late = self.play_log.late.max(s.late(now));
@@ -3646,6 +3698,11 @@ pub fn window_icon() -> Option<winit::window::Icon> {
 }
 
 /// Upload a decoded video frame, (re)creating the texture if the size changed.
+/// Frames per second a clip is played with.
+fn play_fps(fps: f64, tier: Tier) -> f64 {
+    fps.min(if tier >= Tier::P360 { 60.0 } else { 30.0 })
+}
+
 /// How well the clips played in the last second (debug log).
 struct PlayLog {
     since: Instant,

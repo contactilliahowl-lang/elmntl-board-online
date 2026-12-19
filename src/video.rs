@@ -14,6 +14,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
 
@@ -36,6 +37,9 @@ const LEAD: f64 = 0.12;
 const LEAD_GPU: f64 = 0.28;
 /// This far behind the clock (the window was hidden, the PC was busy): start again at the right place.
 const TOO_LATE: Duration = Duration::from_millis(1500);
+/// Paused clips keep their decoder (standing still: no work, only memory), so they play again at
+/// once. The ones paused last, as many as fit in this (see `VideoState::hold_cost`).
+pub const HOLD_BUDGET: usize = 16;
 const POSTER_MAX_H: u32 = 360;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -310,6 +314,10 @@ pub struct DecodeSession {
     pending: Option<Frame>,
     /// When frame 0 is due. (None: when it arrives.)
     start: Option<Instant>,
+    /// The same for the decoder's thread, which leaves out frames that are late. (None: none are.)
+    clock: Arc<Mutex<Option<Instant>>>,
+    /// Paused: stands still at that moment of its clock.
+    held: Option<Instant>,
     /// Frames per second of wall time (fps x speed).
     pace: f64,
     /// When the newest frame we got was due.
@@ -319,6 +327,7 @@ pub struct DecodeSession {
     pub width: u32,
     pub height: u32,
     pub tier: Tier,
+    how: Decode,
     /// File being decoded (lets us switch to a proxy as soon as it's ready).
     pub path: PathBuf,
     pub dead: bool,
@@ -340,12 +349,39 @@ impl DecodeSession {
     /// come when they're due, whatever the decoder needs to start and however long it plays.
     pub fn looping(ff: &Path, reel: Reel, t: f64, now: Instant, len: f64, tier: Tier) -> Self {
         let lead = if reel.how == Decode::Gpu { LEAD_GPU } else { LEAD } * reel.speed;
+        Self::ahead(ff, reel, t, lead, now, len, tier)
+    }
+
+    /// Of a clip paused at `t` (since `at`): ready there, until it `resume`s.
+    pub fn held(ff: &Path, reel: Reel, t: f64, at: Instant, len: f64, tier: Tier) -> Self {
+        let mut s = Self::ahead(ff, reel, t, 0.0, at, len, tier);
+        s.hold(at);
+        s
+    }
+
+    fn ahead(ff: &Path, reel: Reel, t: f64, lead: f64, now: Instant, len: f64, tier: Tier) -> Self {
         // (The first whole frame after that.)
         let fps = rate(reel.fps);
-        let n = ((t + lead) * fps).ceil();
+        let n = ((t + lead) * fps - 0.01).ceil();
         let due = now + Duration::from_secs_f64((n / fps - t).max(0.0) / reel.speed.max(0.01));
         let from = ((n - 0.25) / fps).rem_euclid(len);
         Self::start(ff, reel, from, Some(len), Some(due), tier)
+    }
+
+    /// Stands still: its frames wait, and the decoder with them.
+    fn hold(&mut self, at: Instant) {
+        self.held = Some(at);
+        *self.clock.lock().unwrap() = None;
+    }
+
+    /// Goes on where it stood, as if the pause hadn't been.
+    fn resume(&mut self, now: Instant) {
+        let Some(at) = self.held.take() else { return };
+        let pause = now.saturating_duration_since(at);
+        for t in [&mut self.start, &mut self.shown].into_iter().flatten() {
+            *t += pause;
+        }
+        *self.clock.lock().unwrap() = self.start;
     }
 
     /// From `t` on; its clock starts with the first frame.
@@ -361,6 +397,8 @@ impl DecodeSession {
         let (w, h, how, fps) = (reel.width, reel.height, reel.how, rate(reel.fps));
         let pace = fps * reel.speed.max(0.01);
         let frame_len = (w * h * 4) as usize;
+        let clock = Arc::new(Mutex::new(start));
+        let clock_there = clock.clone();
         let spawned = thread::Builder::new().name("decoder".into()).spawn(move || {
             let mut child = match ffmpeg::spawn_decoder(&ff_owned, &path_owned, from, len, w, h, fps, how) {
                 Ok(c) => c,
@@ -374,6 +412,7 @@ impl DecodeSession {
                 let mut skip = Skip::default();
                 let mut data = vec![0u8; frame_len];
                 while stdout.read_exact(&mut data).is_ok() {
+                    let start = *clock_there.lock().unwrap();
                     let late = start.map_or(0.0, |s| (Instant::now() - due(s, index, pace)).as_secs_f64());
                     if !skip.frame(late, 1.0 / pace, Instant::now()) {
                         // Fails as soon as the session is dropped -> stop.
@@ -394,12 +433,15 @@ impl DecodeSession {
             rx,
             pending: None,
             start,
+            clock,
+            held: None,
             pace,
             shown: None,
             stale: false,
             width: w,
             height: h,
             tier,
+            how,
             path: reel.path.to_path_buf(),
             dead: false,
         }
@@ -407,6 +449,7 @@ impl DecodeSession {
 
     /// The newest frame that is due now (older due frames are skipped).
     pub fn poll(&mut self, now: Instant) -> Option<Frame> {
+        let now = self.held.map_or(now, |at| at + Duration::from_millis(1));
         let mut latest = None;
         loop {
             let frame = match self.pending.take() {
@@ -508,6 +551,10 @@ pub struct VideoState {
     pub epoch: Instant,
     pub paused: bool,
     pub paused_at: f64,
+    /// When that frame was due (a moment before the pause), or when it was picked.
+    pub paused_since: Instant,
+    /// Plays again since then, and nothing new was shown yet.
+    pub resumed: Option<Instant>,
     pub session: Option<DecodeSession>,
     /// A session for a new tier that's warming up; swapped in at its first frame.
     pub next: Option<DecodeSession>,
@@ -533,6 +580,8 @@ impl VideoState {
             epoch: Instant::now(),
             paused: false,
             paused_at: 0.0,
+            paused_since: Instant::now(),
+            resumed: None,
             session: None,
             next: None,
             tier: Tier::Poster,
@@ -559,10 +608,22 @@ impl VideoState {
         }
         if paused {
             // (On the frame that is on screen.)
+            let t = self.media_time(now);
             self.paused_at = self.frame_playing(now) as f64 / self.fps();
+            self.paused_since = now - Duration::from_secs_f64((t - self.paused_at).max(0.0) / self.speed);
+            if self.session.as_ref().is_some_and(|s| s.stale) {
+                self.stop(); // (on its way to somewhere else)
+            }
+            for s in [&mut self.session, &mut self.next].into_iter().flatten() {
+                s.hold(self.paused_since);
+            }
         } else {
+            for s in [&mut self.session, &mut self.next].into_iter().flatten() {
+                s.resume(now);
+            }
             self.epoch = now - std::time::Duration::from_secs_f64(self.paused_at / self.speed);
         }
+        self.resumed = (!paused).then_some(now);
         self.paused = paused;
     }
 
@@ -577,6 +638,8 @@ impl VideoState {
         if !self.paused {
             self.epoch = now - std::time::Duration::from_secs_f64(t / speed);
             self.restart(); // decoders pace frames for one speed
+        } else {
+            self.stop();
         }
     }
 
@@ -608,7 +671,9 @@ impl VideoState {
         self.set_paused(true, now);
         let last = (self.frame_count() - 1) as f64 / self.fps();
         self.paused_at = t.clamp(0.0, last.max(0.0));
+        self.paused_since = now;
         self.want_seek = true;
+        self.stop(); // (that's somewhere else)
     }
 
     /// Pause and move by whole frames.
@@ -673,6 +738,17 @@ impl VideoState {
         }
     }
 
+    /// What its decoder takes while it's paused, `h` high on screen, in some 25 MB. (A 4K original takes over 1 GB: one
+    /// of them at most.)
+    pub fn hold_cost(&self, h: f64) -> usize {
+        let running = self.session.as_ref().or(self.next.as_ref()).map(|s| s.how);
+        match running.unwrap_or_else(|| self.decode(Tier::for_height(h, self.tier))) {
+            Decode::Small => 1,
+            Decode::Soft => 4,
+            Decode::Gpu => 12,
+        }
+    }
+
     pub fn active_tier(&self) -> Option<Tier> {
         self.session.as_ref().map(|s| s.tier)
     }
@@ -681,6 +757,21 @@ impl VideoState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pause_moves_the_clock() {
+        let mut v = VideoState::new();
+        v.info = Some(VideoInfo { width: 64, height: 36, duration: 2.0, fps: 25.0 });
+        let t0 = v.epoch;
+        let at = |s: f64| t0 + Duration::from_secs_f64(s);
+        // In the middle of frame 10 of the second round; on again 5 seconds later, from its start.
+        v.set_paused(true, at(2.42));
+        assert_eq!((v.frame_playing(at(3.0)), (v.paused_at * 25.0).round()), (10, 10.0));
+        assert!((v.paused_since - at(2.4)).as_secs_f64() < 0.001);
+        v.set_paused(false, at(7.42));
+        assert!((v.media_time(at(7.42)) - 0.4).abs() < 1e-6);
+        assert_eq!(v.frame_playing(at(7.48)), 11);
+    }
 
     #[test]
     fn late_frames_are_skipped_but_never_all() {

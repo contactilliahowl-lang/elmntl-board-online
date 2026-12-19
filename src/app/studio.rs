@@ -569,6 +569,13 @@ impl App {
                         self.sequence_fps(mid, arg.parse().unwrap_or(30));
                     }
                 }
+                // Play or pause the selected clips; the playback bar at a time.
+                "play" => self.toggle_pause_selected(),
+                "seek" => {
+                    if let Some((_, mid)) = self.selected_video() {
+                        self.video_seek(mid, uv.x, true);
+                    }
+                }
                 // The left button at a point of the window.
                 "click" | "down" => {
                     self.on_cursor_moved(self.camera.viewport * uv);
