@@ -13,13 +13,14 @@ use super::*;
 pub(super) const REVEAL: Duration = Duration::from_millis(1800);
 const SHOW: f32 = 0.9;
 /// Pictures of one download start their reveal this far apart.
-pub(super) const REVEAL_STAGGER: Duration = Duration::from_millis(350);
-/// Cards fade in and out this fast, and take `GROW` to move into a new shape.
-const CARD_IN: f32 = 1.5;
-/// Cards of one download appear this far apart, and are seen at least `HOLD` before their
-/// picture comes ("make the squares appear smoother": they had almost popped in).
-const CARD_STAGGER: f32 = 0.12;
-const HOLD: f32 = 1.8;
+pub(super) const REVEAL_STAGGER: Duration = Duration::from_millis(120);
+/// Cards fade in (opacity only) this fast; their picture may start once they're in, as soon as
+/// possible ("transition duration .350 ms atleast, but after that ... faster final image").
+/// They take `GROW` to move into a new shape.
+const CARD_IN: f32 = 0.35;
+const HOLD: f32 = CARD_IN;
+/// Cards of one download appear this far apart.
+const CARD_STAGGER: f32 = 0.06;
 const CARD_OUT: f32 = 0.3;
 const GROW: f32 = 0.6;
 /// The cards' colour: a dark grey, just lighter than the board (#0d0d0d).
@@ -85,9 +86,10 @@ impl Card {
         Instant::now().saturating_duration_since(self.born).as_secs_f32()
     }
 
-    /// 0..1 while it appears: only its opacity, slow and soft at both ends ("dont add scaling").
+    /// 0..1 while it appears: only its opacity, soft at both ends ("dont add scaling"); also
+    /// while it moves (it had popped in when a card moved before it was fully there).
     fn appear(&self) -> f32 {
-        if self.from.is_some() { 1.0 } else { smooth(0.0, 1.0, self.age() / CARD_IN) }
+        smooth(0.0, 1.0, self.age() / CARD_IN)
     }
 
     fn alpha(&self) -> f32 {
