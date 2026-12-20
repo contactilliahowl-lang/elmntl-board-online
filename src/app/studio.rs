@@ -701,6 +701,14 @@ impl App {
                 "pill" => self.updater.state = crate::update::State::Available { version: arg.into(), url: String::new(), size: 0 },
                 // That many more boards in the menu (the file of recent ones stays as it is).
                 "recents" => self.recent.extend((0..arg.parse().unwrap_or(0)).map(|i| PathBuf::from(format!("Another board {i}.elmb")))),
+                // A message, one about saving, and a download going on (nothing behind it).
+                "say" => self.set_status(arg),
+                "alert" => self.set_alert(arg.into()),
+                "glow" => {
+                    let job = crate::grab::Job { id: "test".into(), platform: "a test".into(), percent: Some(40.0), text: String::new(), owner: 0, anchor: DVec2::ZERO };
+                    self.grab.jobs.push(job);
+                    self.grab.busy_since = Some(Instant::now());
+                }
                 "hud" => self.prefs.hud = arg.parse().unwrap_or(100),
                 "closeprefs" => self.prefs_dialog = None,
                 "name" => self.set_profile_name(arg),

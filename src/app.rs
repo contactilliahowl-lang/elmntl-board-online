@@ -296,6 +296,8 @@ pub struct App {
     pub worst_ms: f32,
     worst_window: (Instant, f32),
     pub status: Option<(String, Instant)>,
+    /// It says that saving failed: shown even with the messages turned off.
+    pub status_alert: bool,
     /// Downloaded items waiting for their first picture (hidden until then), with when they
     /// were added; then fading in (start time, may be in the future = staggered).
     fade_queue: Vec<(ItemId, Instant)>,
@@ -495,6 +497,7 @@ impl App {
             worst_ms: 0.0,
             worst_window: (Instant::now(), 0.0),
             status: None,
+            status_alert: false,
             fade_queue: Vec::new(),
             autosaving: false,
             grids: Vec::new(),
@@ -568,7 +571,19 @@ impl App {
     pub fn set_status(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         log::info!("{msg}");
+        // (One nobody sees doesn't take the place of one that matters.)
+        if !self.prefs.messages && self.status_alert && self.status_visible() {
+            return;
+        }
         self.status = Some((msg, Instant::now()));
+        self.status_alert = false;
+    }
+
+    /// Work could get lost: this shows even with the messages turned off (`Prefs::messages`).
+    pub fn set_alert(&mut self, msg: String) {
+        log::warn!("{msg}");
+        self.status = Some((msg, Instant::now()));
+        self.status_alert = true;
     }
 
     fn status_visible(&self) -> bool {
@@ -2968,7 +2983,7 @@ impl App {
         let job = match self.build_save_job(path, compact) {
             Ok(j) => j,
             Err(e) => {
-                self.set_status(format!("Can't save yet: {e}"));
+                self.set_alert(format!("Can't save yet: {e}"));
                 return;
             }
         };
@@ -3017,7 +3032,7 @@ impl App {
             }
             Err(e) => {
                 self.autosaving = false;
-                self.set_status(format!("Save failed: {e}"))
+                self.set_alert(format!("Save failed: {e}"))
             }
         }
     }
@@ -3181,7 +3196,7 @@ impl App {
                 ok
             }
             Err(e) => {
-                self.set_status(format!("Can't save yet: {e}"));
+                self.set_alert(format!("Can't save yet: {e}"));
                 false
             }
         }

@@ -472,19 +472,23 @@ fn work_notes(app: &App) -> (Vec<String>, Option<String>) {
     (notes, ff_missing)
 }
 
-/// Above the toolbar: status messages (5 s) and background work.
+const ERROR: Color32 = Color32::from_rgb(0xff, 0x80, 0x60);
+
+/// Above the toolbar: status messages (5 s) and background work. With `Prefs::messages` off only
+/// what's wrong with saving or ffmpeg.
 fn draw_notification(app: &App, ctx: &egui::Context, actions: &mut UiActions) {
     let mut lines: Vec<(String, Color32)> = Vec::new();
     if let Some((msg, t)) = &app.status
         && t.elapsed() < Duration::from_secs(5)
+        && (app.prefs.messages || app.status_alert)
     {
-        lines.push((msg.clone(), theme::LILAC));
+        lines.push((msg.clone(), if app.status_alert { ERROR } else { theme::LILAC }));
     }
     let (notes, ff_missing) = work_notes(app);
     if let Some(m) = ff_missing {
-        lines.push((m, Color32::from_rgb(0xff, 0x80, 0x60)));
+        lines.push((m, ERROR));
     }
-    if !notes.is_empty() {
+    if !notes.is_empty() && app.prefs.messages {
         lines.push((notes.join(" · "), theme::LILAC.gamma_multiply(0.7)));
         ctx.request_repaint_after(Duration::from_millis(250)); // counts change as work finishes
     }
