@@ -234,7 +234,7 @@ pub fn draw_menu(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
                 }
 
                 menu_title(ui, "Studio");
-                if offline && menu_row(ui, "Share this file", "", false, None).on_hover_text(SHARE_TIP).clicked() {
+                if offline && app.studio_host() && menu_row(ui, "Share this file", "", false, None).on_hover_text(SHARE_TIP).clicked() {
                     actions.share_online = true;
                     close = true;
                 }
@@ -395,7 +395,9 @@ fn draw_submenu(app: &App, ctx: &egui::Context, tex: &Backdrop, which: Sub, row:
                         actions.save_local_copy |= item(ui, "Save local copy", tip, false);
                     } else {
                         actions.save_as |= item(ui, "Save as copy", format!("{cmd}+Shift+S"), false);
-                        actions.share_online |= item(ui, "Share this file", SHARE_TIP.into(), false);
+                        if app.studio_host() {
+                            actions.share_online |= item(ui, "Share this file", SHARE_TIP.into(), false);
+                        }
                     }
                 }
                 Sub::Recent => {
@@ -413,16 +415,12 @@ fn draw_submenu(app: &App, ctx: &egui::Context, tex: &Backdrop, which: Sub, row:
                         Some(_) => ("Start my studio space", "Starts the board server on this PC"),
                     };
                     actions.start_server |= item(ui, label, tip.into(), false);
-                    // The studio of the showing board, else this PC's, else the first one that's there.
-                    let link = on.filter(|o| o.link == Link::Live).map(|o| (&o.addr, &o.code)).or_else(|| {
-                        let live = || app.studios.iter().filter(|s| s.live());
-                        live().find(|s| s.local).or_else(|| live().next()).map(|s| (&s.addr, &s.code))
-                    });
-                    let tip = if link.is_some() { "Copies the studio link: teammates paste it once" } else { "Join or create a studio first" };
-                    if item(ui, "Give invite link", tip.into(), link.is_none())
-                        && let Some((addr, code)) = link
-                    {
-                        actions.copy_link = Some(app.studio_link(addr, code));
+                    // Only who runs the studio invites people to it.
+                    if let Some(s) = app.studios.iter().find(|s| s.local) {
+                        let tip = if s.live() { "Copies the studio link: teammates paste it once" } else { "Start your studio space first" };
+                        if item(ui, "Give invite link", tip.into(), !s.live()) {
+                            actions.copy_link = Some(app.studio_link(&s.addr, &s.code));
+                        }
                     }
                 }
             }

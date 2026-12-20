@@ -437,13 +437,14 @@ pub fn paint_icon(painter: &Painter, tex: &egui::TextureHandle, rect: Rect, tint
 /// stretched to the viewBox like `preserveAspectRatio="none"`.
 pub fn svg_mask(svg: &str, w: usize, h: usize) -> egui::ColorImage {
     let (vbw, vbh) = view_box(svg).unwrap_or((w as f32, h as f32));
+    let (left, top) = view_origin(svg);
     let (sx, sy) = (w as f32 / vbw, h as f32 / vbh);
     let mut edges: Vec<(f32, f32, f32, f32)> = Vec::new(); // x0 y0 x1 y1 in pixels
     for d in path_data(svg) {
         for poly in parse_path(d) {
             for i in 0..poly.len() {
                 let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
-                edges.push((a.0 * sx, a.1 * sy, b.0 * sx, b.1 * sy));
+                edges.push(((a.0 - left) * sx, (a.1 - top) * sy, (b.0 - left) * sx, (b.1 - top) * sy));
             }
         }
     }
@@ -509,9 +510,18 @@ fn add_span(row: &mut [f32], x0: f32, x1: f32, weight: f32) {
 }
 
 fn view_box(svg: &str) -> Option<(f32, f32)> {
+    view_numbers(svg).map(|n| (n[2], n[3]))
+}
+
+/// Its left and top: not 0 moves the drawing in its box (the mouse icon looked off centre).
+fn view_origin(svg: &str) -> (f32, f32) {
+    view_numbers(svg).map_or((0.0, 0.0), |n| (n[0], n[1]))
+}
+
+fn view_numbers(svg: &str) -> Option<[f32; 4]> {
     let v = attr(svg, "viewBox")?;
     let n: Vec<f32> = v.split([' ', ',']).filter_map(|s| s.parse().ok()).collect();
-    (n.len() == 4).then(|| (n[2], n[3]))
+    n.try_into().ok()
 }
 
 fn attr<'a>(s: &'a str, name: &str) -> Option<&'a str> {

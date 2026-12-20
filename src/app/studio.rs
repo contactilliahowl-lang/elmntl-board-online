@@ -99,6 +99,11 @@ impl App {
         }
     }
 
+    /// The board server on this PC was set up: only then boards can be shared and people invited.
+    pub fn studio_host(&self) -> bool {
+        self.studios.iter().any(|s| s.local)
+    }
+
     /// The link of the studio a board is on (to copy).
     pub fn studio_link(&self, addr: &str, code: &str) -> String {
         match ServerConfig::load().filter(|c| c.code.eq_ignore_ascii_case(code)).and_then(|c| c.link()) {
@@ -321,6 +326,11 @@ impl App {
     /// File > Share online: put the showing board on this PC's server; the tab becomes the
     /// live board. Starts the server if it isn't running.
     pub fn share_online(&mut self) {
+        self.look_for_local();
+        if !self.studio_host() {
+            self.set_status("Create a studio space first (menu, Studio)");
+            return;
+        }
         if self.team {
             let old = self.online.as_ref().is_none_or(|o| o.old_copy());
             self.set_status(if old { "Save this copy as a board file first, then share that" } else { "This board is already online" });
@@ -346,7 +356,6 @@ impl App {
             })
             .sum();
         self.share = Some(Share { doc: owner, name: self.file_name(), size, asked: false, since: Instant::now() });
-        self.look_for_local();
         if !self.studios.iter().any(|s| s.local && s.live()) {
             self.start_server();
         }
@@ -587,17 +596,21 @@ impl App {
                 "to" => self.on_cursor_moved(self.camera.viewport * uv),
                 "frame" => self.set_frame_tool(arg == "1"),
                 "format" => self.prefs.frame = arg.parse().unwrap_or(crate::frames::WIDE),
-                // The handle that turns drawings, or an arrow's end ("tip", "from"): the mouse goes down on it.
+                // Outside the top right corner of a drawing's box (turns it), on it ("scale"), or on an
+                // arrow's end ("tip", "from"): the mouse goes down there. "hover": only goes there.
                 "handle" => {
                     let a = self.editing_arrow();
                     let at = match arg {
                         "tip" => a.map(|a| self.camera.world_to_screen(a.tip)),
                         "from" => a.map(|a| self.camera.world_to_screen(a.from)),
-                        _ => self.turn_handle(),
+                        "scale" => self.selection_corners_screen().map(|c| c[1]),
+                        _ => self.selection_corners_screen().map(|c| c[1] + (c[1] - c[3]).normalize_or_zero() * 14.0 * self.egui_ctx.pixels_per_point() as f64),
                     };
                     let Some(at) = at else { return log::warn!("test: no such handle") };
                     self.on_cursor_moved(at);
-                    self.on_mouse_button(Left, Pressed);
+                    if arg != "hover" {
+                        self.on_mouse_button(Left, Pressed);
+                    }
                 }
                 "awheel" => self.arrow_wheel(arg.parse().unwrap_or(1.0)),
                 // Pen: "draw", "erase" or "off"; its size (px) and colour (hex).

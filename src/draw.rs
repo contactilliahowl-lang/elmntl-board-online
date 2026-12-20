@@ -31,7 +31,9 @@ pub struct Stroke {
     /// are its outline, which is what apps before 0.7.9 draw.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub fill: u8,
-    /// A filled rectangle's corner radius, as a part of the box's width + height.
+    /// A filled rectangle's corner radius, as a part of the box's width + height. Of a line: how
+    /// far it was turned, as a part of a full turn (`angle`): its points are the turned ones, this
+    /// is only for the box around it. (In here, so that older apps and board servers keep it.)
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub r: f32,
 }
@@ -97,6 +99,15 @@ impl Stroke {
             FILL_ELLIPSE => Turned { c, u: (w[0] - w[2]) * 0.5, v: (w[1] - w[3]) * 0.5 },
             _ => Turned { c, u: (w[1] - w[0]) * 0.5, v: (w[3] - w[0]) * 0.5 },
         })
+    }
+
+    /// How far it was turned (radians).
+    pub fn angle(&self, pos: DVec2, size: DVec2) -> f64 {
+        match self.turned(pos, size) {
+            Some(t) => t.angle(),
+            None if self.fill == 0 => self.r as f64 * std::f64::consts::TAU,
+            None => 0.0,
+        }
     }
 
     /// Where an arrow starts and its tip, if the line is one (`shape_points`: to the tip, one
@@ -175,7 +186,9 @@ pub fn turn(it: &Item, c: DVec2, angle: f64) -> Option<(DVec2, DVec2, Stroke)> {
     let width = s.width(it.size);
     let Some((min, max)) = s.fill_box(it.pos, it.size) else {
         let pts: Vec<DVec2> = s.world(it.pos, it.size).into_iter().map(at).collect();
-        return Some(boxed(&pts, width));
+        let (pos, size, mut turned) = boxed(&pts, width);
+        turned.r = (s.r as f64 + angle / std::f64::consts::TAU).rem_euclid(1.0) as f32;
+        return Some((pos, size, turned));
     };
     let h = (max - min) * 0.5;
     let t = s.turned(it.pos, it.size).unwrap_or(Turned { c: min + h, u: DVec2::new(h.x, 0.0), v: DVec2::new(0.0, h.y) });
@@ -188,6 +201,71 @@ pub fn turn(it: &Item, c: DVec2, angle: f64) -> Option<(DVec2, DVec2, Stroke)> {
     let (pos, size) = (c - half, half * 2.0);
     let part = |v: f64| (v / (size.x + size.y)).clamp(0.0, 1.0) as f32;
     Some((pos, size, Stroke { w: part(width), p: quantize(&pts, pos, size), fill: s.fill, r: part(s.round(it.size)) }))
+}
+
+/// A box that can be turned: the one around a selection (world units).
+#[derive(Clone, Copy, Debug)]
+pub struct TurnBox {
+    pub c: DVec2,
+    /// Half its width and height.
+    pub half: DVec2,
+    /// Radians, clockwise.
+    pub angle: f64,
+}
+
+impl TurnBox {
+    /// Around these items. Turned when all of them are turned the same way, else upright.
+    pub fn around<'a>(items: impl Iterator<Item = &'a Item> + Clone) -> Option<TurnBox> {
+        let angle_of = |it: &Item| it.stroke.as_ref().map_or(0.0, |s| s.angle(it.pos, it.size));
+        let mut angle = angle_of(items.clone().next()?);
+        let same = |a: f64, b: f64| (a - b).sin().abs() < 1e-3 && (a - b).cos() > 0.0;
+        if same(angle, 0.0) || !items.clone().all(|it| same(angle_of(it), angle)) {
+            angle = 0.0;
+        }
+        let back = DVec2::from_angle(-angle);
+        let (mut min, mut max) = (DVec2::INFINITY, DVec2::NEG_INFINITY);
+        let mut add = |p: DVec2, r: f64| {
+            let p = back.rotate(p);
+            (min, max) = (min.min(p - r), max.max(p + r));
+        };
+        for it in items {
+            match it.stroke.as_ref().filter(|_| angle != 0.0) {
+                None => {
+                    add(it.pos, 0.0);
+                    add(it.max(), 0.0);
+                }
+                Some(s) => match s.turned(it.pos, it.size) {
+                    Some(t) => {
+                        add(t.c - t.u - t.v, 0.0);
+                        add(t.c + t.u + t.v, 0.0);
+                    }
+                    None => {
+                        let r = s.width(it.size) * 0.5;
+                        s.points().for_each(|q| add(it.pos + q * it.size, r));
+                    }
+                },
+            }
+        }
+        Some(TurnBox { c: DVec2::from_angle(angle).rotate((min + max) * 0.5), half: (max - min) * 0.5, angle })
+    }
+
+    /// From its middle, in its own directions.
+    pub fn local(&self, p: DVec2) -> DVec2 {
+        DVec2::from_angle(-self.angle).rotate(p - self.c)
+    }
+
+    pub fn world(&self, q: DVec2) -> DVec2 {
+        self.c + DVec2::from_angle(self.angle).rotate(q)
+    }
+
+    pub fn contains(&self, p: DVec2) -> bool {
+        self.local(p).abs().cmple(self.half).all()
+    }
+
+    /// As they were before it was turned: top left, top right, bottom right, bottom left.
+    pub fn corners(&self) -> [DVec2; 4] {
+        [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|s| self.world(self.half * DVec2::from(s)))
+    }
 }
 
 /// The end of an arrow from `a` towards `b` at a multiple of 45 degrees (Shift).
@@ -692,6 +770,36 @@ mod tests {
             assert!((size - p(200.0, 100.0)).length() < 0.05 && (pos - p(-100.0, -50.0)).length() < 0.05, "{pos} {size}");
             assert!((s.turned(pos * 2.0, size * 2.0).unwrap().half() - p(200.0, 100.0)).length() < 0.05);
         }
+    }
+
+    #[test]
+    fn the_box_turns_with_the_drawing() {
+        let (pos, size, s) = make(&[p(0.0, 0.0), p(100.0, 10.0), p(200.0, 0.0), p(150.0, 60.0)], 4.0, 0.01);
+        let line = drawing(pos, size, s);
+        let rect = drawing(p(300.0, 0.0), p(100.0, 50.0), Stroke { w: 1e-6, p: vec![0; 10], fill: FILL_RECT, r: 0.0 });
+        let turned = |it: &Item, deg: f64| {
+            let (pos, size, s) = turn(it, p(7.0, -30.0), deg.to_radians()).unwrap();
+            drawing(pos, size, s.good().expect("can be stored"))
+        };
+        let near = |a: DVec2, b: DVec2| (a - b).length() < 0.05;
+        for it in [&line, &rect] {
+            let was = TurnBox::around([it].into_iter()).unwrap();
+            assert!(was.angle == 0.0 && near(was.c - was.half, it.pos) && near(was.half * 2.0, it.size));
+            // Twice, past half a turn: the same size, at the new angle.
+            let b = TurnBox::around([&turned(&turned(it, 130.0), 75.0)].into_iter()).unwrap();
+            assert!(near(b.half, was.half), "{b:?} {was:?}");
+            assert!((b.angle - 205f64.to_radians()).sin().abs() < 1e-3);
+            assert!(near(b.c, p(7.0, -30.0) + DVec2::from_angle(205f64.to_radians()).rotate(was.c - p(7.0, -30.0))));
+            assert!(near(b.world(b.local(p(1.0, 2.0))), p(1.0, 2.0)) && b.contains(b.c));
+            // All the way round it's upright again.
+            assert_eq!(TurnBox::around([&turned(&turned(it, 130.0), 230.0)].into_iter()).unwrap().angle, 0.0);
+        }
+        // Together: turned the same way they have one turned box, otherwise an upright one.
+        let (a, b) = (turned(&line, 30.0), turned(&rect, 30.0));
+        let both = TurnBox::around([&a, &b].into_iter()).unwrap();
+        let was = TurnBox::around([&line, &rect].into_iter()).unwrap();
+        assert!(near(both.half, was.half) && (both.angle.to_degrees() - 30.0).abs() < 0.05);
+        assert_eq!(TurnBox::around([&a, &rect].into_iter()).unwrap().angle, 0.0);
     }
 
     #[test]

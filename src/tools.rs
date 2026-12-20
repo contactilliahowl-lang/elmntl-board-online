@@ -115,12 +115,7 @@ impl App {
 
     /// Selection bounding box corners in screen space: TL, TR, BR, BL.
     pub fn selection_corners_screen(&self) -> Option<[DVec2; 4]> {
-        if self.selection.is_empty() {
-            return None;
-        }
-        let (min, max) = self.board.bounds(Some(&self.selection))?;
-        let c = |p: DVec2| self.camera.world_to_screen(p);
-        Some([c(min), c(DVec2::new(max.x, min.y)), c(max), c(DVec2::new(min.x, max.y))])
+        Some(self.selection_box()?.corners().map(|p| self.camera.world_to_screen(p)))
     }
 
     /// The side or corner of the selection box at a screen point: dragging it scales.
@@ -128,8 +123,9 @@ impl App {
         if self.editing_arrow().is_some() {
             return None; // (it has handles of its own)
         }
-        let [min, _, max, _] = self.selection_corners_screen()?;
-        box_handle(min, max, screen, self.egui_ctx.pixels_per_point() as f64)
+        let (b, zoom) = (self.selection_box()?, self.camera.zoom);
+        let q = b.local(self.camera.screen_to_world(screen)) * zoom;
+        box_handle(-b.half * zoom, b.half * zoom, q, self.egui_ctx.pixels_per_point() as f64)
     }
 
     /// The selected photo, if it's only one (clips and notes can't be cropped).
@@ -294,10 +290,11 @@ impl App {
 
         // Scale handles take priority over items.
         if let Some(side) = self.handle_at(self.cursor)
-            && let Some((min, max)) = self.board.bounds(Some(&self.selection)) {
+            && let Some(b) = self.selection_box() {
                 // What's opposite stays in place (of a side: its middle).
-                let half = (max - min) * 0.5 * DVec2::new(side.0 as f64, side.1 as f64);
-                let (anchor, diag) = ((min + max) * 0.5 - half, half * 2.0);
+                let half = b.half * DVec2::new(side.0 as f64, side.1 as f64);
+                let anchor = b.world(-half);
+                let diag = b.world(half) - anchor;
                 // (From where it was grabbed, so it doesn't jump.)
                 let grab = (self.camera.screen_to_world(self.cursor) - anchor).dot(diag) / diag.length_squared().max(1e-9);
                 let corner = anchor + diag * grab.max(0.5);
@@ -310,7 +307,9 @@ impl App {
                     .filter(|it| ids.contains(&it.id))
                     .map(|it| (it.id, it.pos, it.size))
                     .collect();
-                self.tool.snap = snap::begin(self.prefs.snap, &mut self.board, self.camera.visible_world(), &ids);
+                // (A turned box has no upright sides that could snap.)
+                let snaps = self.prefs.snap && b.angle == 0.0;
+                self.tool.snap = snap::begin(snaps, &mut self.board, self.camera.visible_world(), &ids);
                 // (Ctrl can also be pressed, or let go, while dragging.)
                 let can = self.online.as_ref().is_none_or(|on| on.can_crop());
                 let photo = self.selected_photo().filter(|_| can).cloned();
@@ -333,8 +332,7 @@ impl App {
 
         // A thin line is hard to hit: when lines are selected, their whole box drags them.
         if hit.is_none() && !shift && !self.cmd() && self.board.items().iter().any(|it| it.stroke.is_some() && self.selection.contains(&it.id))
-            && let Some((min, max)) = self.board.bounds(Some(&self.selection))
-            && world.cmpge(min).all() && world.cmple(max).all()
+            && self.selection_box().is_some_and(|b| b.contains(world))
         {
             self.tool.last_press = None;
             self.tool.drag = Drag::Move { last_world: world, started: false, press_screen: self.cursor, ids: HashSet::new() };

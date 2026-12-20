@@ -1,4 +1,4 @@
-//! Changing a drawing that's on the board: turning it (the round handle by its box), and an
+//! Changing a drawing that's on the board: turning it (by the corners of its box), and an
 //! arrow's ends and thickness (double-click it).
 //!
 //! Nothing new is stored: a turned line is its points turned, a turned filled shape keeps four
@@ -12,12 +12,13 @@ use glam::DVec2;
 
 use crate::app::App;
 use crate::board::{Item, ItemId};
-use crate::draw::{self, Pen};
+use crate::draw::{self, Pen, TurnBox};
 use crate::tools::{DOUBLE_CLICK_DIST, DOUBLE_CLICK_TIME, Drag};
 
-/// The round handle: how far from the box, and how near the mouse has to be (points).
-const HANDLE_OUT: f64 = 26.0;
+/// How near the mouse has to be to an arrow's end (points).
 const HANDLE_REACH: f64 = 12.0;
+/// Outside a corner, this near to it, the selection turns (points; on the corner it scales).
+const TURN_REACH: f64 = 24.0;
 /// With Shift it turns in these steps (degrees).
 const STEP_DEG: f64 = 15.0;
 /// Scrolling on is one undo step.
@@ -25,10 +26,11 @@ const ONE_SCROLL: Duration = Duration::from_millis(800);
 
 /// Drawings being turned.
 pub struct Turning {
-    /// What they turn around, and their box as it was (world).
-    pub center: DVec2,
-    pub bounds: (DVec2, DVec2),
-    /// The direction the handle was grabbed in, and how far it has turned since (radians).
+    /// Their box as it was (world): they turn around its middle.
+    pub bounds: TurnBox,
+    /// The corner it was grabbed by (-1 = left / top, 1 = right / bottom).
+    pub corner: (i8, i8),
+    /// The direction it was grabbed in, and how far it has turned since (radians).
     from: f64,
     pub angle: f64,
     press: DVec2,
@@ -69,6 +71,13 @@ pub struct ShapeEdit {
     last_wheel: Option<Instant>,
 }
 
+impl Turning {
+    /// The box as it is now.
+    pub fn now(&self) -> TurnBox {
+        TurnBox { angle: tidy_angle(self.bounds.angle + self.angle, false), ..self.bounds }
+    }
+}
+
 impl ShapeEdit {
     /// A new line was drawn: the next press isn't the second one of a double-click.
     pub fn drew(&mut self) {
@@ -88,13 +97,12 @@ fn tidy_angle(a: f64, steps: bool) -> f64 {
     if steps { (a / step).round() * step } else { a }
 }
 
-/// Above the middle of the box; below it where there's no room. Always in the window.
-fn handle_spot(min: DVec2, max: DVec2, view: DVec2, ppp: f64) -> DVec2 {
-    let (out, edge) = (HANDLE_OUT * ppp, 16.0 * ppp);
-    let fit = |v: f64, size: f64| v.clamp(edge, (size - edge).max(edge));
-    let x = fit((min.x + max.x) * 0.5, view.x).clamp(min.x, max.x);
-    let y = if min.y - out >= edge { min.y - out } else { max.y + out };
-    DVec2::new(x, fit(y, view.y))
+/// The corner a point is outside of, near enough to turn the box (`q` from its middle, pixels).
+fn turn_corner(half: DVec2, q: DVec2, reach: f64) -> Option<(i8, i8)> {
+    let out = q.abs() - half;
+    let near = out.length() <= reach && out.max_element() > 0.0;
+    let side = |v: f64| if v < 0.0 { -1 } else { 1 };
+    near.then(|| (side(q.x), side(q.y)))
 }
 
 impl App {
@@ -115,26 +123,28 @@ impl App {
         Some(ArrowNow { id, from, tip, width: s.width(it.size) })
     }
 
-    /// Where the handle that turns the selection is (screen pixels): only drawings turn.
-    pub fn turn_handle(&self) -> Option<DVec2> {
+    /// The box around the selection: turned like the drawings in it (world).
+    pub fn selection_box(&self) -> Option<TurnBox> {
+        if self.selection.is_empty() {
+            return None;
+        }
+        TurnBox::around(self.board.items().iter().filter(|it| self.selection.contains(&it.id)))
+    }
+
+    /// The corner of the selection's box that turns it from this screen point: only drawings turn.
+    pub fn turn_corner_at(&self, p: DVec2) -> Option<(i8, i8)> {
         let t = &self.tool;
         let free = matches!(t.drag, Drag::None) && t.pen.is_none() && !t.frame && !t.note && !t.comment;
-        if !free || self.selection.is_empty() || self.editing.is_some() || self.editing_arrow().is_some() {
+        if !free || self.cmd() || self.selection.is_empty() || self.editing.is_some() || self.editing_arrow().is_some() {
             return None;
         }
         if !self.board.items().iter().filter(|it| self.selection.contains(&it.id)).all(|it| it.stroke.is_some()) {
             return None;
         }
-        let [min, _, max, _] = self.selection_corners_screen()?;
-        let view = self.camera.viewport;
-        if max.cmplt(DVec2::ZERO).any() || min.cmpgt(view).any() {
-            return None;
-        }
-        Some(handle_spot(min, max, view, self.egui_ctx.pixels_per_point() as f64))
-    }
-
-    pub fn on_turn_handle(&self, p: DVec2) -> bool {
-        self.turn_handle().is_some_and(|h| self.near(p, h))
+        let (b, zoom) = (self.selection_box()?, self.camera.zoom);
+        let q = b.local(self.camera.screen_to_world(p)) * zoom;
+        let corner = turn_corner(b.half * zoom, q, TURN_REACH * self.egui_ctx.pixels_per_point() as f64)?;
+        self.handle_at(p).is_none().then_some(corner)
     }
 
     /// The end of the arrow being edited at a screen point (true = its tip).
@@ -155,8 +165,7 @@ impl App {
             Some(id) => self.arrow(id).map(|a| a.id),
             None => {
                 let id = *self.selection.iter().next().filter(|_| self.selection.len() == 1)?;
-                let it = self.board.get(id)?;
-                let inside = world.cmpge(it.pos).all() && world.cmple(it.max()).all();
+                let inside = self.selection_box()?.contains(world);
                 self.arrow(id).filter(|_| inside).map(|a| a.id)
             }
         }
@@ -172,12 +181,12 @@ impl App {
             self.tool.drag = Drag::ArrowEnd(ArrowEnd { id: a.id, tip, other, off: world - end, width: a.width, press: p, started: false });
             return true;
         }
-        if self.on_turn_handle(p)
-            && let Some(bounds) = self.board.bounds(Some(&self.selection))
+        if let Some(corner) = self.turn_corner_at(p)
+            && let Some(bounds) = self.selection_box()
         {
-            let center = (bounds.0 + bounds.1) * 0.5;
             let start = self.board.items().iter().filter(|it| self.selection.contains(&it.id)).cloned().collect();
-            self.tool.drag = Drag::Turn(Turning { center, bounds, from: angle_of(world - center), angle: 0.0, press: p, started: false, start });
+            let from = angle_of(world - bounds.c);
+            self.tool.drag = Drag::Turn(Turning { bounds, corner, from, angle: 0.0, press: p, started: false, start });
             return true;
         }
         self.arrow_press()
@@ -224,11 +233,13 @@ impl App {
                     if !std::mem::replace(&mut t.started, true) {
                         self.board.checkpoint();
                     }
-                    if (world - t.center).length() * self.camera.zoom > 2.0 {
-                        t.angle = tidy_angle(angle_of(world - t.center) - t.from, shift);
+                    let d = world - t.bounds.c;
+                    if d.length() * self.camera.zoom > 2.0 {
+                        // (Shift: the angle it ends up at is a step, not how far it was turned.)
+                        t.angle = tidy_angle(t.bounds.angle + angle_of(d) - t.from, shift) - t.bounds.angle;
                     }
                     for was in &t.start {
-                        if let Some((pos, size, s)) = draw::turn(was, t.center, t.angle)
+                        if let Some((pos, size, s)) = draw::turn(was, t.bounds.c, t.angle)
                             && let Some(it) = self.board.get_mut(was.id)
                         {
                             (it.pos, it.size, it.stroke) = (pos, size, Some(Arc::new(s)));
@@ -275,7 +286,11 @@ impl App {
             self.board.checkpoint();
         }
         let px = px.clamp(draw::MIN_SIZE, draw::MAX_SIZE) as f64;
+        let angle = self.board.get(a.id).and_then(|it| it.stroke.as_ref()).map_or(0.0, |s| s.r);
         self.set_arrow(ArrowNow { width: px / self.camera.zoom, ..a });
+        if let Some(s) = self.board.get_mut(a.id).and_then(|it| it.stroke.as_mut()) {
+            Arc::make_mut(s).r = angle; // (its box stays turned)
+        }
     }
 
     /// Ctrl+scroll while an arrow is edited.
@@ -306,14 +321,15 @@ mod tests {
     }
 
     #[test]
-    fn the_handle_is_always_in_the_window() {
-        let view = DVec2::new(1000.0, 800.0);
-        let at = |a: (f64, f64), b: (f64, f64)| handle_spot(DVec2::from(a), DVec2::from(b), view, 1.0);
-        assert_eq!(at((100.0, 200.0), (300.0, 400.0)), DVec2::new(200.0, 174.0));
-        assert_eq!(at((100.0, 10.0), (300.0, 400.0)), DVec2::new(200.0, 426.0)); // no room above
-        let h = at((-5000.0, -5000.0), (5000.0, 5000.0)); // zoomed in on it
-        assert!(h.cmpge(DVec2::ZERO).all() && h.cmple(view).all(), "{h}");
-        let h = at((900.0, 300.0), (3000.0, 400.0)); // half outside
-        assert!(h.x >= 900.0 && h.x <= 1000.0);
+    fn it_turns_from_outside_its_corners() {
+        let half = DVec2::new(100.0, 50.0);
+        let at = |x: f64, y: f64| turn_corner(half, DVec2::new(x, y), 24.0);
+        assert_eq!(at(110.0, 60.0), Some((1, 1)));
+        assert_eq!(at(-110.0, 45.0), Some((-1, 1)));
+        assert_eq!(at(95.0, 45.0), None); // inside: moves it
+        assert_eq!(at(0.0, -60.0), None); // beside the middle of a side
+        assert_eq!(at(130.0, 70.0), None); // too far
+        // A flat line still has its corners.
+        assert_eq!(turn_corner(DVec2::new(100.0, 1.0), DVec2::new(112.0, -3.0), 24.0), Some((1, -1)));
     }
 }

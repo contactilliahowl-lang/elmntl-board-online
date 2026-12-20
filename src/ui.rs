@@ -314,7 +314,7 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         ("Middle / right drag, Space+drag".into(), "Pan"),
         ("Click, Shift+click, drag box".into(), "Select"),
         ("Drag a side or corner".into(), "Scale (keeps the ratio)"),
-        ("Drag the round handle of a drawing".into(), "Turn it (Shift = in steps of 15 degrees)"),
+        ("Drag from just outside a corner of a drawing".into(), "Turn it (Shift = in steps of 15 degrees)"),
         ("Double-click an arrow".into(), "Move its ends, change its thickness (Esc = done)"),
         (format!("{cmd}+drag a side or corner of a photo"), "Crop it (drag back out to undo the crop)"),
         ("Drop one frame of a render".into(), "Adds the whole image sequence as a clip (Refresh loads the frames again, Export saves it as an mp4, with Ctrl you choose where)"),
@@ -359,14 +359,16 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
 fn cursor_icon(app: &App, over_hud: bool) -> CursorIcon {
     match &app.tool.drag {
         Drag::Pan { .. } => CursorIcon::Grabbing,
-        Drag::Scale { crop: Some(c), .. } => side_icon(c.side),
+        Drag::Scale { crop: Some(c), .. } => side_icon(c.side, 0.0),
         Drag::Scale { anchor, corner, .. } => {
-            let d = *corner - *anchor;
-            let sign = |v: f64| if v.abs() < 1e-9 { 0 } else { v.signum() as i8 };
-            side_icon((sign(d.x), sign(d.y)))
+            let angle = app.selection_box().map_or(0.0, |b| b.angle);
+            let d = DVec2::from_angle(-angle).rotate(*corner - *anchor);
+            let sign = |v: f64| if v.abs() < d.length() * 1e-6 { 0 } else { v.signum() as i8 };
+            side_icon((sign(d.x), sign(d.y)), angle)
         }
         Drag::Move { started: true, .. } => CursorIcon::Move,
-        Drag::Turn(_) | Drag::ArrowEnd(_) => CursorIcon::Grabbing,
+        Drag::Turn(_) => CursorIcon::None, // (`draw_turn_cursor`)
+        Drag::ArrowEnd(_) => CursorIcon::Grabbing,
         _ if app.space_down => CursorIcon::Grab,
         // The pen and eraser: only their circle (`draw_pen_cursor`).
         _ if app.tool.pen.is_some_and(|p| p.fill() != 0) && !over_hud => CursorIcon::Crosshair,
@@ -376,18 +378,49 @@ fn cursor_icon(app: &App, over_hud: bool) -> CursorIcon {
         _ if app.tool.note && !over_hud => CursorIcon::Text,
         _ if app.link_at(app.cursor).is_some() || app.comment_link => CursorIcon::PointingHand,
         _ if let Some(typing) = app.comment_card_at(app.cursor) => if typing { CursorIcon::Text } else { CursorIcon::Default },
-        _ if app.on_turn_handle(app.cursor) || app.arrow_end_at(app.cursor).is_some() => CursorIcon::Grab,
-        _ => app.handle_at(app.cursor).or_else(|| app.crop_side_at(app.cursor)).map_or(CursorIcon::Default, side_icon),
+        _ if app.arrow_end_at(app.cursor).is_some() => CursorIcon::Grab,
+        _ if !over_hud && app.turn_corner_at(app.cursor).is_some() => CursorIcon::None,
+        _ => match app.handle_at(app.cursor) {
+            Some(side) => side_icon(side, app.selection_box().map_or(0.0, |b| b.angle)),
+            None => app.crop_side_at(app.cursor).map_or(CursorIcon::Default, |side| side_icon(side, 0.0)),
+        },
     }
 }
 
-/// For dragging this side or corner (-1 = left / top, 1 = right / bottom).
-fn side_icon(side: (i8, i8)) -> CursorIcon {
-    match side {
-        (_, 0) => CursorIcon::ResizeHorizontal,
-        (0, _) => CursorIcon::ResizeVertical,
-        (x, y) if x == y => CursorIcon::ResizeNwSe,
+/// For dragging this side or corner (-1 = left / top, 1 = right / bottom) of a box turned by
+/// `angle`: the nearest of the four directions.
+fn side_icon(side: (i8, i8), angle: f64) -> CursorIcon {
+    let dir = (side.1 as f64).atan2(side.0 as f64) + angle;
+    match (dir / std::f64::consts::FRAC_PI_4).round().rem_euclid(4.0) as i32 {
+        0 => CursorIcon::ResizeHorizontal,
+        1 => CursorIcon::ResizeNwSe,
+        2 => CursorIcon::ResizeVertical,
         _ => CursorIcon::ResizeNeSw,
+    }
+}
+
+/// Outside the corner of a drawing, and while it's turned: a bent arrow with two heads instead of
+/// the mouse (Windows has none for this).
+fn draw_turn_cursor(app: &App, ctx: &egui::Context, ppp: f64) {
+    let (corner, angle) = match &app.tool.drag {
+        Drag::Turn(t) => (t.corner, t.now().angle),
+        _ if !app.cursor_in_window || app.space_down || app.picking() || ctx.is_pointer_over_egui() => return,
+        _ => match (app.turn_corner_at(app.cursor), app.selection_box()) {
+            (Some(c), Some(b)) => (c, b.angle),
+            _ => return,
+        },
+    };
+    const R: f32 = 9.0;
+    let dir = ((corner.1 as f64).atan2(corner.0 as f64) + angle) as f32;
+    let mid = pt(app.cursor, ppp) - Vec2::angled(dir) * R * 0.8;
+    let on = |a: f32, r: f32| mid + Vec2::angled(dir + a) * r;
+    let arc: Vec<Pos2> = (-8..=8).map(|i| on(i as f32 * 0.1, R)).collect();
+    let head = |s: f32| vec![on(s * 0.55, R - 4.2), on(s * 1.05, R), on(s * 0.55, R + 4.2)];
+    let p = ctx.layer_painter(egui::LayerId::background());
+    for stroke in [Stroke::new(4.5, Color32::from_black_alpha(190)), Stroke::new(1.8, Color32::WHITE)] {
+        for line in [arc.clone(), head(1.0), head(-1.0)] {
+            p.add(egui::Shape::line(line, stroke));
+        }
     }
 }
 
@@ -514,6 +547,15 @@ fn draw_guides(app: &App, ctx: &egui::Context, ppp: f64) {
     }
 }
 
+/// The outline of a box on screen (corners from its top left on, clockwise).
+fn box_outline(p: &egui::Painter, corners: [Pos2; 4], turned: bool, stroke: Stroke) {
+    if turned {
+        p.add(egui::Shape::closed_line(corners.to_vec(), stroke));
+    } else {
+        p.rect_stroke(Rect::from_two_pos(corners[0], corners[2]), 0.0, stroke, StrokeKind::Outside);
+    }
+}
+
 fn round_handle(p: &egui::Painter, at: Pos2) {
     p.circle(at, HANDLE_SIZE as f32 * 0.55, Color32::WHITE, Stroke::new(1.5, ACCENT));
 }
@@ -533,11 +575,10 @@ fn draw_selection_overlay(app: &mut App, ctx: &egui::Context, ppp: f64) {
             if max.x < vmin.x || max.y < vmin.y || it.pos.x > vmax.x || it.pos.y > vmax.y {
                 continue;
             }
-            let r = Rect::from_two_pos(
-                pt(app.camera.world_to_screen(it.pos), ppp),
-                pt(app.camera.world_to_screen(max), ppp),
-            );
-            painter.rect_stroke(r, 0.0, Stroke::new(1.0, ACCENT.gamma_multiply(0.7)), StrokeKind::Outside);
+            if let Some(b) = crate::draw::TurnBox::around(std::iter::once(it)) {
+                let corners = b.corners().map(|p| pt(app.camera.world_to_screen(p), ppp));
+                box_outline(&painter, corners, b.angle != 0.0, Stroke::new(1.0, ACCENT.gamma_multiply(0.7)));
+            }
         }
     }
 
@@ -546,35 +587,31 @@ fn draw_selection_overlay(app: &mut App, ctx: &egui::Context, ppp: f64) {
         for end in [a.from, a.tip] {
             round_handle(&painter, pt(app.camera.world_to_screen(end), ppp));
         }
-    } else if let Drag::Turn(t) = &app.tool.drag {
-        // Being turned: the box turns along.
-        let (a, b) = t.bounds;
-        let by = DVec2::from_angle(t.angle);
-        let at = |p: DVec2| pt(app.camera.world_to_screen(t.center + by.rotate(p - t.center)), ppp);
-        painter.add(egui::Shape::closed_line(vec![at(a), at(DVec2::new(b.x, a.y)), at(b), at(DVec2::new(a.x, b.y))], Stroke::new(1.5, ACCENT)));
-        let g = galley(ctx, format!("{:.0}°", t.angle.to_degrees() + 0.0), theme::rubik(13.0), theme::WHITE);
-        let r = Rect::from_min_size(pt(app.cursor, ppp) + Vec2::new(16.0, 14.0), g.size() + Vec2::new(14.0, 8.0));
-        painter.rect_filled(r, 6.0, theme::BG32);
-        painter.galley(r.min + Vec2::new(7.0, 4.0), g, theme::WHITE);
-    } else if let Some(corners) = app.selection_corners_screen() {
-        let r = Rect::from_two_pos(pt(corners[0], ppp), pt(corners[2], ppp));
-        painter.rect_stroke(r, 0.0, Stroke::new(1.5, ACCENT), StrokeKind::Outside);
+    } else if let Some(b) = if let Drag::Turn(t) = &app.tool.drag { Some(t.now()) } else { app.selection_box() } {
+        let turned = b.angle != 0.0;
+        let corners = b.corners().map(|p| pt(app.camera.world_to_screen(p), ppp));
+        box_outline(&painter, corners, turned, Stroke::new(1.5, ACCENT));
         let hs = HANDLE_SIZE as f32;
         for c in corners {
-            let hr = Rect::from_center_size(pt(c, ppp), Vec2::splat(hs));
+            if turned {
+                let at = |i: f32| c + Vec2::angled(b.angle as f32 + (i + 0.5) * std::f32::consts::FRAC_PI_2) * (hs - 1.5) * std::f32::consts::FRAC_1_SQRT_2;
+                let quad = (0..4).map(|i| at(i as f32)).collect();
+                painter.add(egui::Shape::convex_polygon(quad, Color32::WHITE, Stroke::new(1.5, ACCENT)));
+                continue;
+            }
+            let hr = Rect::from_center_size(c, Vec2::splat(hs));
             painter.rect_filled(hr, 1.0, Color32::WHITE);
             painter.rect_stroke(hr, 1.0, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
         }
-        // Drawings can be turned.
-        if let Some(h) = app.turn_handle() {
-            let h = pt(h, ppp);
-            let edge = Pos2::new(h.x, if h.y < r.top() { r.top() } else { r.bottom() });
-            if !r.contains(h) {
-                painter.line_segment([h, edge], Stroke::new(1.5, ACCENT));
-            }
-            round_handle(&painter, h);
-        }
     }
+    // Being turned: how far.
+    if let Drag::Turn(t) = &app.tool.drag {
+        let g = galley(ctx, format!("{:.0}°", t.now().angle.to_degrees() + 0.0), theme::rubik(13.0), theme::WHITE);
+        let r = Rect::from_min_size(pt(app.cursor, ppp) + Vec2::new(16.0, 14.0), g.size() + Vec2::new(14.0, 8.0));
+        painter.rect_filled(r, 6.0, theme::BG32);
+        painter.galley(r.min + Vec2::new(7.0, 4.0), g, theme::WHITE);
+    }
+    draw_turn_cursor(app, ctx, ppp);
 
     // Marquee.
     if let Drag::Marquee { start, current, .. } = &app.tool.drag {
