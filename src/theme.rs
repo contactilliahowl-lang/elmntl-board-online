@@ -34,7 +34,7 @@ pub const BUTTON_FILL: Color32 = rgba(67, 73, 80, 0.25);
 /// The same on glass of its own: as light over the empty board, and dark enough to read over
 /// white (storyboard frames).
 pub const BUTTON_GLASS: Color32 = rgba(30, 32, 35, 0.72);
-/// V2: every panel of the HUD (menu, toolbar, sidebar ...).
+/// V2: every panel of the HUD (top bar, menu, toolbar ...).
 pub const PANEL: Color32 = rgba(0, 0, 0, 0.6);
 /// V2: a tool, a row of a tool list, a tab, at rest.
 pub const ITEM_FILL: Color32 = rgba(0, 0, 0, 0.45);
@@ -42,6 +42,8 @@ pub const ITEM_FILL: Color32 = rgba(0, 0, 0, 0.45);
 pub const LIST_HOVER: Color32 = rgba(0xb3, 0xb3, 0xb3, 0.16);
 pub const ARROW_OPEN: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x2a);
 pub const TAB_ACTIVE: Color32 = rgba(67, 73, 80, 0.35);
+/// Under a tab that's being dragged over the others.
+pub const TAB_HELD: Color32 = Color32::from_rgb(0x15, 0x16, 0x18);
 /// V2: the dot of a live board.
 pub const LIVE: Color32 = Color32::from_rgb(0xc5, 0x99, 0xff);
 /// V2: the soft dark glow behind the toolbar.
@@ -398,7 +400,7 @@ pub struct Icons {
 }
 
 pub const LOGO_SIZE: egui::Vec2 = egui::vec2(153.0, 23.0);
-pub const X_SIZE: egui::Vec2 = egui::vec2(7.96875, 8.0);
+pub const X_SIZE: egui::Vec2 = egui::vec2(6.912, 7.488);
 
 impl Icons {
     pub fn get<'a>(slot: &'a mut Option<Icons>, ctx: &egui::Context) -> &'a Icons {

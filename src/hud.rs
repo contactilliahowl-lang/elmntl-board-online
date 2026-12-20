@@ -1,25 +1,24 @@
-//! The HUD of the "V2" design (docs/DESIGN-V2.md): menu and live bar top left, the toolbar with
-//! its lists and one row above it, the tabs sidebar on the right, logo and zoom in the corners.
+//! The HUD of the "V2" design (docs/DESIGN-V2.md): the menu, the toolbar with its lists and one row
+//! above it, logo and zoom in the corners. The bar at the top (with the tabs) is `topbar`.
 //! What's drawn over the board itself, and all windows, are in `ui`.
 
 use std::time::Duration;
 
 use egui::{Align2, Color32, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
-use crate::app::{App, Link, TabInfo};
+use crate::app::{App, Link};
 use crate::draw::Pen;
 use crate::theme::{self, Glyph};
-use crate::tools::Drag;
-use crate::ui::{Backdrop, UiActions, backdrop, bar_button, cmd_label, elide, follow_look, galley, glass, hover_t, ink_on, rgb32, timeout_shown};
+use crate::ui::{Backdrop, UiActions, backdrop, cmd_label, elide, follow_look, galley, glass, hover_t, rgb32, timeout_shown};
 use crate::video::Tier;
 
 /// Everything keeps this far from the window's edges.
-const EDGE: f32 = 15.0;
+pub const EDGE: f32 = 15.0;
 /// The toolbar, and how much of the window's bottom it takes.
 const BAR_H: f32 = 40.0;
 pub const DOCK_H: f32 = EDGE + BAR_H;
-/// Top of the menu: what's below the menu button and the live bar.
-pub const TOP_H: f32 = 68.0;
+/// Top of the menu, under the top bar.
+const TOP_H: f32 = 68.0;
 
 /// What the HUD remembers from frame to frame.
 pub struct Hud {
@@ -30,31 +29,24 @@ pub struct Hud {
     row: Option<Row>,
     /// Top edge of what's at the bottom centre now (toolbar, its row, an open list).
     top: f32,
-    /// The tabs sidebar: open, and how far (0..1).
-    side_open: bool,
-    side: f32,
-    /// The tabs it last showed (`tabs_key`).
-    side_tabs: (usize, u64),
     /// The open submenu, and when the mouse was last on it or on its row.
     sub: Option<(Sub, f64)>,
     /// The menu's height at full size, as last drawn (`menu_fit`).
     menu_h: f32,
-    /// Right edge of the menu button / live bar.
-    pub top_left: f32,
 }
 
 impl Hud {
     pub fn new() -> Hud {
-        Hud { list: None, last: [0, 2, 1], row: None, top: 0.0, side_open: false, side: 0.0, side_tabs: (0, 0), sub: None, menu_h: 0.0, top_left: 60.0 }
+        Hud { list: None, last: [0, 2, 1], row: None, top: 0.0, sub: None, menu_h: 0.0 }
     }
 }
 
-fn panel(ctx: &egui::Context, tex: &Backdrop, rect: Rect, radius: f32) -> egui::Shape {
+pub(crate) fn panel(ctx: &egui::Context, tex: &Backdrop, rect: Rect, radius: f32) -> egui::Shape {
     glass(ctx, tex, rect, radius, theme::PANEL)
 }
 
 // ---------------------------------------------------------------------------
-// Top left: menu and live bar
+// Top left: the menu
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -149,29 +141,11 @@ fn menu_line(ui: &mut egui::Ui) {
     ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, theme::DARK_GREY.gamma_multiply(0.5)));
 }
 
-/// Top left: the button with three lines, and the menu under it.
+/// Under the button with the three lines (`topbar`).
 pub fn draw_menu(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
     let tex = backdrop(app, true);
     let open = app.file_menu_open;
-    let button = Rect::from_min_size(Pos2::new(EDGE, EDGE), Vec2::splat(45.0));
-    egui::Area::new(egui::Id::unique("menu-button")).fixed_pos(button.min).show(ctx, |ui| {
-        let (rect, mut resp) = ui.allocate_exact_size(button.size(), egui::Sense::click());
-        let t = if open { 1.0 } else { hover_t(ctx, &resp) };
-        let p = ui.painter();
-        p.add(panel(ctx, &tex, rect, 6.0));
-        p.rect_filled(rect, 6.0, theme::BUTTON_FILL.gamma_multiply(t));
-        for y in [-8.5, 0.0, 8.5] {
-            let line = Rect::from_center_size(rect.center() + Vec2::new(0.0, y), Vec2::new(25.0, 2.0));
-            p.rect_filled(line, 0.0, theme::lerp_color(theme::GREY, theme::WHITE, t));
-        }
-        if !open {
-            resp = resp.on_hover_text("Menu: files, studio, recent boards, settings");
-        }
-        if resp.clicked() {
-            app.file_menu_open = !open;
-        }
-    });
-    app.hud.top_left = button.right();
+    let button = crate::topbar::menu_button();
     let shown = ctx.animate_bool_with_time(egui::Id::unique("menu-fade"), open, 0.15);
     if !open {
         app.hud.sub = None;
@@ -436,126 +410,6 @@ fn short_folder(folder: &str) -> String {
     if parts.len() <= 2 { folder.to_string() } else { format!("...\\{}", parts[parts.len() - 2..].join("\\")) }
 }
 
-/// People in the live bar; more are only counted.
-const SHOWN_PEERS: usize = 10;
-
-/// Beside the menu button while the showing board is online: state, who's here, and what to do
-/// when it isn't live.
-pub fn draw_live_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
-    let Some(on) = app.online_here() else { return };
-    let tex = backdrop(app, true);
-    let time = ctx.input(|i| i.time) as f32;
-    let live = on.link == Link::Live;
-    let waiting = on.auto && !live;
-    let server_off = waiting && on.local && !app.studios.iter().any(|s| s.local && s.live());
-    let copy = |what: &str| match on.changes {
-        0 => what.to_string(),
-        1 => format!("{what} · 1 change"),
-        n => format!("{what} · {n} changes"),
-    };
-    let (dot, label) = if live {
-        (theme::LIVE, "Live".to_string())
-    } else if server_off {
-        (theme::GREY, copy("Server is off"))
-    } else if waiting {
-        ctx.request_repaint();
-        let t = if on.ever_live { copy("Reconnecting…") } else { copy("Connecting…") };
-        (theme::LIVE.gamma_multiply(0.45 + 0.4 * (time * 3.0).sin().abs()), t)
-    } else {
-        (theme::GREY, copy("Offline copy"))
-    };
-    let reason = if let Link::Offline(r) = &on.link { Some(r.clone()) } else { None };
-    // Not by choice: say why without hovering.
-    let why = reason.clone().filter(|_| !on.auto && !on.by_choice);
-    let now = std::time::Instant::now();
-    let host = on.local; // (only the host can give a timeout)
-    let right_alt = app.right_alt && host;
-    let following = app.follow.as_ref().map(|f| f.peer);
-
-    let area = egui::Area::new(egui::Id::unique("live-bar")).fixed_pos(Pos2::new(67.0, EDGE)).show(ctx, |ui| {
-        ui.set_max_width(1000.0); // areas start from last frame's size; don't wrap
-        let bg = ui.painter().add(egui::Shape::Noop);
-        let frame = egui::Frame::NONE.inner_margin(egui::Margin { left: 15, right: 15, top: 0, bottom: 0 }).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            ui.horizontal(|ui| {
-                ui.set_height(45.0);
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(9.0, 45.0), egui::Sense::hover());
-                ui.painter().circle_filled(r.center(), 4.5, dot);
-                ui.add_space(6.0);
-                let state = ui.label(egui::RichText::new(label).font(theme::rubik(15.0)).color(theme::WHITE));
-                if let Some(r) = &reason {
-                    resp.on_hover_text(r.as_str());
-                    state.on_hover_text(r.as_str());
-                }
-                if let Some(w) = &why {
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new(w.as_str()).font(theme::rubik(13.0)).color(theme::GREY));
-                }
-                if !on.peers.is_empty() {
-                    ui.add_space(10.0);
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(4.0, 26.0), egui::Sense::hover());
-                    for x in [r.left() + 0.5, r.right() - 0.5] {
-                        ui.painter().vline(x, r.y_range(), Stroke::new(1.0, theme::DARK_GREY));
-                    }
-                    ui.add_space(10.0);
-                    for (i, (id, p)) in on.peers.iter().take(SHOWN_PEERS).enumerate() {
-                        if i > 0 {
-                            ui.add_space(5.0);
-                        }
-                        let timed_out = p.timeout_until.is_some_and(|t| t > now);
-                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(27.0), egui::Sense::click());
-                        let followed = following == Some(*id);
-                        let ring = if followed { 1.0 } else { hover_t(ctx, &resp) };
-                        ui.painter().circle_filled(r.center(), 13.5, p.color);
-                        if timed_out {
-                            ui.painter().circle_stroke(r.center(), 15.0, Stroke::new(2.0, theme::TIMEOUT_RED));
-                            ctx.request_repaint_after(Duration::from_millis(500)); // (to take it off)
-                        } else if ring > 0.0 {
-                            let c = if right_alt { theme::TIMEOUT_RED } else { Color32::WHITE };
-                            ui.painter().circle_stroke(r.center(), 14.5, Stroke::new(1.5, c.gamma_multiply(ring)));
-                        }
-                        let initial: String = p.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, initial, theme::rubik(13.0), ink_on(p.color));
-                        let name = &p.name;
-                        let tip = if timed_out {
-                            format!("{name} is in timeout")
-                        } else if followed {
-                            format!("Stop following {name}")
-                        } else {
-                            let mut tip = format!("{name}: click to follow them and see what they see");
-                            if host {
-                                tip += &format!("\nRight Alt + click: timeout ({} s)", crate::online::proto::TIMEOUT_SECS);
-                            }
-                            tip
-                        };
-                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
-                            if right_alt {
-                                actions.timeout_peer = Some(*id);
-                            } else {
-                                actions.go_to_peer = Some(*id);
-                            }
-                        }
-                    }
-                    if on.peers.len() > SHOWN_PEERS {
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new(format!("+{}", on.peers.len() - SHOWN_PEERS)).font(theme::rubik(13.0)).color(theme::GREY));
-                    }
-                }
-                if server_off {
-                    ui.add_space(12.0);
-                    actions.start_server |= bar_button(ui, "Start server", true).clicked();
-                } else if !live && !waiting && !on.old_copy() {
-                    ui.add_space(12.0);
-                    let push = bar_button(ui, "Push update to main", true).on_hover_text("Connect again and add your changes to the live board");
-                    actions.push_online |= push.clicked();
-                }
-            });
-        });
-        ui.painter().set(bg, panel(ctx, &tex, frame.response.rect, 6.0));
-    });
-    app.hud.top_left = area.response.rect.right();
-}
-
 // ---------------------------------------------------------------------------
 // Bottom: glow, logo, zoom
 // ---------------------------------------------------------------------------
@@ -599,7 +453,7 @@ pub fn draw_glow(app: &mut App, ctx: &egui::Context) {
     theme::half_glow(&painter, Pos2::new(screen.center().x, screen.bottom()), Vec2::new(298.0, 108.0), theme::DOCK_GLOW);
 }
 
-/// Logo bottom left, zoom bottom right (beside the open tabs).
+/// Logo bottom left, zoom bottom right.
 pub fn draw_corners(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
     let logo = theme::Icons::get(&mut app.icons, ctx).logo.clone();
     // (Not under the toolbar when the window is narrow.)
@@ -611,7 +465,7 @@ pub fn draw_corners(app: &mut App, ctx: &egui::Context, actions: &mut UiActions)
     }
 
     let tex = backdrop(app, true);
-    egui::Area::new(egui::Id::unique("zoom")).anchor(Align2::RIGHT_BOTTOM, [-EDGE - SIDE_W * app.hud.side, -EDGE]).show(ctx, |ui| {
+    egui::Area::new(egui::Id::unique("zoom")).anchor(Align2::RIGHT_BOTTOM, [-EDGE, -EDGE]).show(ctx, |ui| {
         let font = theme::rubik(11.5);
         let num = galley(ctx, format!("{:.0}", app.camera.zoom * 100.0), font.clone(), theme::WHITE);
         let pct = galley(ctx, "%", font, theme::GREY);
@@ -1197,241 +1051,6 @@ pub fn draw_messages(app: &App, ctx: &egui::Context, lines: Vec<(String, Color32
     });
 }
 
-// ---------------------------------------------------------------------------
-// Right: the tabs
-// ---------------------------------------------------------------------------
-
-const SIDE_W: f32 = 70.0;
-const HANDLE: Vec2 = Vec2::new(20.0, 170.0);
-const TAB_W: f32 = 40.0;
-/// Longest tab label before it's shortened with "…".
-const TAB_NAME_MAX: f32 = 220.0;
-const TAB_GAP: f32 = 15.0;
-
-/// Right edge: only a handle; with the mouse on it the tabs slide in over the board, and out again
-/// when the mouse leaves them. Tabs that don't fit are scrolled (mouse wheel, or switching tabs
-/// brings the active one into view).
-pub fn draw_sidebar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
-    // Only boards with a file get a tab; the untitled board has none.
-    let tabs: Vec<_> = app.tab_infos().into_iter().filter(|t| t.path.is_some() || t.team).collect();
-    let n = tabs.len();
-    if n == 0 {
-        (app.tab_drag, app.hud.side_open, app.hud.side) = (None, false, 0.0);
-        return;
-    }
-    let id = egui::Id::unique("tabs");
-    let layer = egui::LayerId::new(egui::Order::Foreground, id);
-    let screen = ctx.content_rect();
-    // (Not under a window that's open, and not while something is dragged past it.)
-    let on_it = ctx.pointer_hover_pos().is_some_and(|p| ctx.layer_id_at(p) == Some(layer));
-    let busy = !matches!(app.tool.drag, Drag::None) || ctx.input(|i| i.pointer.any_down());
-    let was_open = app.hud.side_open;
-    let open = app.tab_drag.is_some() || (on_it && (was_open || !busy));
-    if open && !was_open {
-        ctx.move_to_top(layer);
-    }
-    app.hud.side_open = open;
-    let side = ctx.animate_bool_with_time_and_easing(id.with("open"), open, 0.16, egui::emath::easing::cubic_out);
-    app.hud.side = side;
-
-    let body = Rect::from_min_max(Pos2::new((screen.right() - SIDE_W * side).round(), screen.top()), screen.max);
-    let handle = Rect::from_min_size(Pos2::new(body.left() - HANDLE.x, (screen.center().y - HANDLE.y * 0.5).round()), HANDLE);
-    let whole = if side > 0.0 { Rect::from_min_max(Pos2::new(handle.left(), screen.top()), screen.max) } else { handle };
-    let tex = backdrop(app, true);
-    let x_tex = theme::Icons::get(&mut app.icons, ctx).x.clone();
-    let mut drag = app.tab_drag.take();
-    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(whole.min).constrain(false).show(ctx, |ui| {
-        ui.allocate_exact_size(whole.size(), egui::Sense::click());
-        let p = ui.painter();
-        // (Round on the left only: the rest of it is cut off.)
-        let long = Rect::from_min_max(handle.min, handle.max + Vec2::new(20.0, 0.0));
-        p.with_clip_rect(handle).add(panel(ctx, &tex, long, 20.0));
-        p.rect_filled(Rect::from_center_size(handle.center(), Vec2::new(2.4, 93.0)), 1.2, theme::WHITE.gamma_multiply(0.5));
-        if side <= 0.0 {
-            return;
-        }
-        p.add(panel(ctx, &tex, body, 0.0));
-
-        let names: Vec<String> = tabs.iter().map(|t| elide(ctx, &t.name, theme::rubik(16.0), TAB_NAME_MAX)).collect();
-        let heights: Vec<f32> = names.iter().map(|nm| tab_height(ctx, nm)).collect();
-        let fits = |first: usize, upto: usize| heights[first..=upto].iter().sum::<f32>() + TAB_GAP * (upto - first) as f32 <= screen.height() - 2.0 * EDGE;
-        // The one that has to be in view: the dragged one, else the showing board's when that's new.
-        let key = (n, tabs.iter().find(|t| t.active).map_or(0, |t| t.id));
-        let fresh = key != app.hud.side_tabs || !was_open;
-        app.hud.side_tabs = key;
-        let dragged = drag.as_ref().and_then(|d| tabs.iter().position(|t| t.id == d.id));
-        let mut first = app.tab_scroll.min(n - 1);
-        if let Some(a) = dragged.or_else(|| tabs.iter().position(|t| t.active && fresh)) {
-            first = first.min(a);
-            while first < a && !fits(first, a) {
-                first += 1;
-            }
-        }
-        let wheel = ctx.input(|i| i.smooth_scroll_delta.y);
-        if wheel < -20.0 && first + 1 < n {
-            first += 1;
-        } else if wheel > 20.0 && first > 0 {
-            first -= 1;
-        }
-        // Don't leave empty space when scrolled.
-        while first > 0 && fits(first - 1, n - 1) {
-            first -= 1;
-        }
-        app.tab_scroll = first;
-        let shown: Vec<usize> = (first..n).take_while(|&i| i == first || fits(first, i)).collect();
-        let used = shown.iter().map(|&i| heights[i]).sum::<f32>() + TAB_GAP * (shown.len() - 1) as f32;
-        let top = Pos2::new(body.left() + (SIDE_W - TAB_W) * 0.5, (screen.center().y - used * 0.5).max(screen.top() + EDGE).round());
-        let strip = Strip { tabs: &tabs, names: &names, heights: &heights, shown: &shown, x_tex: &x_tex };
-        tab_strip(ui, top, strip, &mut drag, actions);
-    });
-    app.tab_drag = drag;
-}
-
-/// A tab is being dragged.
-pub struct TabDrag {
-    /// `TabInfo::id`
-    id: u64,
-    /// Where on the tab it's held (from its top edge).
-    grab: f32,
-    /// It last went on to a tab that wasn't in view.
-    moved: f64,
-}
-
-struct Strip<'a> {
-    tabs: &'a [TabInfo],
-    /// Shortened, and how high those tabs are.
-    names: &'a [String],
-    heights: &'a [f32],
-    /// Which of them are in view.
-    shown: &'a [usize],
-    x_tex: &'a egui::TextureHandle,
-}
-
-/// The tabs under each other. One that's dragged follows the mouse and the others glide out of its way.
-fn tab_strip(ui: &mut egui::Ui, top: Pos2, s: Strip, drag: &mut Option<TabDrag>, actions: &mut UiActions) {
-    let ctx = ui.ctx().clone();
-    let count = s.shown.len();
-    let more_below = s.shown.last().is_some_and(|&l| l + 1 < s.tabs.len());
-    let more_above = s.shown.first().is_some_and(|&f| f > 0);
-    // Where each one belongs (from the top of the column).
-    let mut place = Vec::with_capacity(count);
-    let mut used = 0.0;
-    for (k, &i) in s.shown.iter().enumerate() {
-        used += if k > 0 { TAB_GAP } else { 0.0 };
-        place.push(used);
-        used += s.heights[i];
-    }
-    let (pointer, down, time) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down(), i.time));
-    if !down {
-        *drag = None;
-    }
-    // The dragged one last: it's above the others.
-    let held = drag.as_ref().and_then(|d| s.shown.iter().position(|&i| s.tabs[i].id == d.id));
-    for k in (0..count).filter(|k| Some(*k) != held).chain(held) {
-        let i = s.shown[k];
-        let (t, h) = (&s.tabs[i], s.heights[i]);
-        let id = egui::Id::unique("board-tab").with(t.id);
-        let y = match (drag.as_mut().filter(|_| Some(k) == held), pointer) {
-            (Some(d), Some(p)) => {
-                let y = (p.y - d.grab - top.y).clamp(0.0, (used - h).max(0.0));
-                let middle = |k: usize| place[k] + s.heights[s.shown[k]] * 0.5;
-                // Held at the end of the column: on to those that aren't in view, one by one.
-                let on = time - d.moved > 0.25;
-                let to = if k + 1 < count && y + h > middle(k + 1) {
-                    Some(i + 1)
-                } else if k > 0 && y < middle(k - 1) {
-                    Some(i - 1)
-                } else if k + 1 == count && more_below && on && p.y > top.y + used - 10.0 {
-                    d.moved = time;
-                    Some(i + 1)
-                } else if k == 0 && more_above && on && p.y < top.y + 10.0 {
-                    d.moved = time;
-                    Some(i - 1)
-                } else {
-                    None
-                };
-                actions.move_tab = to.map(|to| (t.slot, s.tabs[to].slot));
-                ctx.request_repaint();
-                ctx.animate_value_with_time(id.with("y"), y, 0.0) // it glides to its place from here
-            }
-            _ => ctx.animate_value_with_time(id.with("y"), place[k], 0.15),
-        };
-        let rect = Rect::from_min_size(top + Vec2::new(0.0, y), Vec2::new(TAB_W, h));
-        let body = ui.interact(rect, id, egui::Sense::click_and_drag());
-        // The last ones fade when there are more below.
-        let fade = match count - 1 - k {
-            _ if !more_below || count < 3 || Some(k) == held => 1.0,
-            0 => 0.2,
-            1 => 0.56,
-            _ => 1.0,
-        };
-        let tab = board_tab(ui, body, &s.names[i], t.active, t.dirty, s.x_tex, fade);
-        if tab.body.drag_started_by(egui::PointerButton::Primary) && s.tabs.len() > 1 {
-            let from = ctx.input(|i| i.pointer.press_origin()).map_or(0.0, |p| p.y - rect.top());
-            *drag = Some(TabDrag { id: t.id, grab: from, moved: time });
-        }
-        if tab.close.clicked() || tab.body.middle_clicked() {
-            actions.close_tab = Some(t.slot);
-        } else if tab.body.clicked() && !t.active {
-            actions.switch_tab = Some(t.slot);
-        }
-        if drag.is_some() {
-            continue; // no tips in the way
-        }
-        let mut tip = match &t.path {
-            Some(p) => p.display().to_string(),
-            None => format!("Not saved yet ({}+S)", cmd_label()),
-        };
-        if t.saving {
-            tip.push_str("\nsaving…");
-        }
-        if t.dirty {
-            tip.push_str("\nunsaved changes");
-        }
-        tab.body.on_hover_text(tip);
-        tab.close.on_hover_text(format!("Close ({}+W)", cmd_label()));
-    }
-}
-
-/// Height of a tab with this (already shortened) name: 15 + x + 15 + name + 15.
-fn tab_height(ctx: &egui::Context, name: &str) -> f32 {
-    (45.0 + theme::X_SIZE.y + galley(ctx, name, theme::rubik(16.0), theme::WHITE).size().x).round()
-}
-
-struct TabResponse {
-    body: egui::Response,
-    close: egui::Response,
-}
-
-/// "Sidebar/Tabs": 40 wide, rounded 10, the close "x" on top, the name turned (it reads upwards).
-/// Unsaved changes show a dot where the "x" is (the "x" comes back on hover).
-fn board_tab(ui: &mut egui::Ui, body: egui::Response, name: &str, active: bool, dirty: bool, x_tex: &egui::TextureHandle, opacity: f32) -> TabResponse {
-    let fade = |c: Color32| c.gamma_multiply(opacity);
-    let ctx = ui.ctx().clone();
-    let rect = body.rect;
-    let t = hover_t(&ctx, &body);
-    let x_rect = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 15.0 + theme::X_SIZE.y * 0.5), theme::X_SIZE);
-    let close = ui.interact(x_rect.expand(9.0), body.id.with("close"), egui::Sense::click());
-
-    let p = ui.painter();
-    let fill = if active { theme::TAB_ACTIVE } else { theme::lerp_color(theme::ITEM_FILL, theme::BUTTON_FILL, t) };
-    p.rect_filled(rect, 10.0, fade(fill));
-    let color = fade(theme::lerp_color(theme::WHITE, Color32::WHITE, t));
-    let g = galley(&ctx, name, theme::rubik(16.0), Color32::PLACEHOLDER);
-    // (Turned about its top left corner, which is at the bottom left now. On whole pixels.)
-    let ppp = ctx.pixels_per_point();
-    let snap = |v: f32| (v * ppp).round() / ppp;
-    let at = Pos2::new(snap(rect.center().x - g.size().y * 0.5), snap(rect.bottom() - 15.0));
-    p.add(egui::epaint::TextShape::new(at, g, color).with_angle(-std::f32::consts::FRAC_PI_2));
-
-    if dirty && !close.hovered() && !body.hovered() {
-        p.circle_filled(x_rect.center(), 3.5, fade(theme::WHITE));
-    } else {
-        theme::paint_icon(p, x_tex, x_rect, fade(theme::lerp_color(theme::WHITE, Color32::WHITE, hover_t(&ctx, &close))));
-    }
-    TabResponse { body, close }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1447,66 +1066,6 @@ mod tests {
         assert_eq!(row_wanted(true, true, true, true), None);
     }
 
-    /// The tabs with a fake mouse.
-    struct Clicks {
-        ctx: egui::Context,
-        time: f64,
-        tabs: Vec<TabInfo>,
-        drag: Option<TabDrag>,
-        clicked: Option<usize>,
-    }
-
-    impl Clicks {
-        fn frame(&mut self, events: Vec<egui::Event>) {
-            self.time += 0.02;
-            let raw = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 1000.0))),
-                time: Some(self.time),
-                events,
-                ..Default::default()
-            };
-            let mut actions = UiActions::default();
-            let mut out = self.ctx.run_ui(raw, |ui| {
-                let names: Vec<String> = self.tabs.iter().map(|t| t.name.clone()).collect();
-                let heights = vec![100.0; names.len()];
-                let shown: Vec<usize> = (0..names.len()).collect();
-                let x = ui.ctx().load_texture("x", egui::ColorImage::example(), Default::default());
-                egui::Area::new(egui::Id::unique("tabs")).fixed_pos(Pos2::new(20.0, 50.0)).show(ui.ctx(), |ui| {
-                    ui.allocate_exact_size(Vec2::new(40.0, 900.0), egui::Sense::hover());
-                    let strip = Strip { tabs: &self.tabs, names: &names, heights: &heights, shown: &shown, x_tex: &x };
-                    tab_strip(ui, Pos2::new(20.0, 50.0), strip, &mut self.drag, &mut actions);
-                });
-            });
-            out.textures_delta.clear();
-            self.clicked = self.clicked.or(actions.switch_tab);
-            if let Some((from, to)) = actions.move_tab {
-                let t = self.tabs.remove(from);
-                self.tabs.insert(to, t);
-                (0..).zip(&mut self.tabs).for_each(|(i, t)| t.slot = i);
-            }
-        }
-
-        fn button(&mut self, y: f32, pressed: bool) {
-            let pos = Pos2::new(40.0, y);
-            self.frame(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
-        }
-
-        fn drag(&mut self, from: f32, to: f32) {
-            self.frame(vec![egui::Event::PointerMoved(Pos2::new(40.0, from))]);
-            self.button(from, true);
-            for i in 1..=20 {
-                self.frame(vec![egui::Event::PointerMoved(Pos2::new(40.0, from + (to - from) * i as f32 / 20.0))]);
-            }
-            self.button(to, false);
-            self.frame(vec![]);
-            assert!(self.drag.is_none());
-        }
-
-        fn order(&self) -> String {
-            self.tabs.iter().map(|t| t.name.as_str()).collect()
-        }
-    }
-
     #[test]
     fn the_menu_fits_whatever_is_in_it() {
         assert_eq!(menu_fit(0.0, 700.0), 1.0);
@@ -1514,39 +1073,5 @@ mod tests {
         for full in [701.0, 900.0, 2500.0] {
             assert!(full * menu_fit(full, 700.0) <= 700.01, "{full}");
         }
-    }
-
-    #[test]
-    fn tabs_are_dragged_like_in_a_browser() {
-        let ctx = egui::Context::default();
-        theme::install_fonts(&ctx);
-        let tab = |slot: usize, name: &str| TabInfo {
-            slot,
-            id: slot as u64 + 10,
-            name: name.into(),
-            dirty: false,
-            active: slot == 0,
-            saving: false,
-            path: None,
-            team: true,
-        };
-        let tabs = ["a", "b", "c", "d"].iter().enumerate().map(|(i, n)| tab(i, n)).collect();
-        let mut ui = Clicks { ctx, time: 0.0, tabs, drag: None, clicked: None };
-        for _ in 0..3 {
-            ui.frame(vec![]);
-        }
-        // Tabs are 100 high with 15 between them, from y = 50 on.
-        ui.drag(90.0, 205.0);
-        assert_eq!(ui.order(), "bacd");
-        ui.drag(90.0, 900.0); // past the end
-        assert_eq!(ui.order(), "acdb");
-        ui.drag(435.0, 190.0);
-        assert_eq!(ui.order(), "abcd");
-        ui.drag(90.0, 110.0); // not far enough
-        assert_eq!((ui.order(), ui.clicked), ("abcd".to_string(), None));
-        // A click still switches.
-        ui.button(220.0, true);
-        ui.button(220.0, false);
-        assert_eq!(ui.clicked, Some(1));
     }
 }

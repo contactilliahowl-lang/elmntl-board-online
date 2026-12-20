@@ -252,16 +252,14 @@ pub struct App {
     next_doc_id: u64,
     /// While quitting: tabs whose Save / Don't Save question is already answered.
     quit_answered: HashSet<u64>,
-    /// First tab shown in the tab bar (scrolls when there are more tabs than fit).
-    pub tab_scroll: usize,
+    /// The tabs in the top bar: how far they're scrolled, and the one that's being dragged.
+    pub tab_row: crate::topbar::TabRow,
     /// Open files + active tab last written to session.json (rewritten when it changes).
     session_sig: String,
-    /// Menu, toolbar and sidebar: what's open (`hud.rs`).
+    /// Menu and toolbar: what's open (`hud.rs`).
     pub hud: crate::hud::Hud,
     /// The colour circles above a note (nothing: not there).
     pub note_colors: egui::Rect,
-    /// The tab that's being dragged.
-    pub tab_drag: Option<crate::hud::TabDrag>,
     /// Recently opened/saved boards, newest first ("Recent" menu).
     pub recent: Vec<PathBuf>,
     /// Open "Save / Don't Save / Cancel" dialog: what to do after, and its answer.
@@ -469,10 +467,9 @@ impl App {
             active_tab: 0,
             next_doc_id: 1,
             quit_answered: HashSet::new(),
-            tab_scroll: 0,
+            tab_row: Default::default(),
             hud: crate::hud::Hud::new(),
             note_colors: egui::Rect::NOTHING,
-            tab_drag: None,
             session_sig: String::new(),
             recent: crate::recent::load(),
             unsaved_dialog: None,

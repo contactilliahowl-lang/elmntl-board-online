@@ -151,11 +151,10 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     draw_guides(app, &ctx, ppp);
     draw_video_badges(app, &ctx, ppp, visible);
 
+    crate::topbar::draw(app, &ctx, &mut actions);
     hud::draw_menu(app, &ctx, &mut actions);
-    hud::draw_live_bar(app, &ctx, &mut actions);
     draw_pen_cursor(app, &ctx, ppp);
     hud::draw_dock(app, &ctx, &mut actions);
-    hud::draw_sidebar(app, &ctx, &mut actions);
     hud::draw_corners(app, &ctx, &mut actions);
     draw_notification(app, &ctx, &mut actions);
     if app.crop.is_none() {
@@ -858,7 +857,7 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
         return; // (it would stick to the window's edge, far from its clip)
     }
     // No room below: it stays in the window, over the clip and above the toolbar.
-    let y = (br.y + 8.0).min(screen.bottom() - hud::DOCK_H - bar_h - 8.0).max(screen.top() + 8.0);
+    let y = (br.y + 8.0).min(screen.bottom() - hud::DOCK_H - bar_h - 8.0).max(crate::topbar::BOTTOM + 8.0);
 
     egui::Area::new(egui::Id::unique("playback-bar")).fixed_pos(Pos2::new(x, y)).constrain(false).order(egui::Order::Foreground).show(
         ctx,
@@ -929,9 +928,8 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
         Pos2::new(br.x - label_w, tl.y - theme::BTN_H - 8.0)
     };
     let x = pos.x.min(screen.right() - label_w - 8.0).max(screen.left() + 8.0);
-    // (In the corner: below the menu and the live bar, not on them.)
-    let top = if x < app.hud.top_left + 8.0 { hud::TOP_H } else { 8.0 };
-    let pos = Pos2::new(x, pos.y.min(screen.bottom() - hud::DOCK_H - theme::BTN_H - 8.0).max(screen.top() + top));
+    // (Below the top bar, not on it.)
+    let pos = Pos2::new(x, pos.y.min(screen.bottom() - hud::DOCK_H - theme::BTN_H - 8.0).max(crate::topbar::BOTTOM + 8.0));
     egui::Area::new(egui::Id::unique("crop-button")).fixed_pos(pos).constrain(false).order(egui::Order::Foreground).show(ctx, |ui| {
         ui.multiply_opacity(shown);
         ui.spacing_mut().item_spacing.x = 8.0;

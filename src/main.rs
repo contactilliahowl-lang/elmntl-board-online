@@ -46,6 +46,7 @@ mod theme;
 mod render;
 mod server_app;
 mod tools;
+mod topbar;
 mod prefs;
 mod snap;
 mod splash;
