@@ -1003,17 +1003,11 @@ fn row_area<R>(
     (rect, out.inner)
 }
 
-/// While drawing: the pen's colours and its size (Alt+click picks any other colour).
+/// While drawing: the pen's colours, nothing else (Alt+click picks any other colour).
 fn pen_row(app: &mut App, ctx: &egui::Context, tex: &Backdrop, bottom: Pos2, shown: f32, live: bool) -> Rect {
     const STEP: f32 = 15.0;
-    let label = match app.tool.pen {
-        Some(Pen::Arrow) => format!("{:.0} px", app.prefs.shape_size),
-        Some(Pen::Rect) => format!("round {:.0}", app.prefs.shape_round),
-        Some(Pen::Ellipse) => String::new(),
-        _ => format!("{:.0} px", app.prefs.pen_size),
-    };
     let n = crate::draw::COLORS.len() as f32;
-    let width = 12.0 + n * STEP + if label.is_empty() { 0.0 } else { 46.0 };
+    let width = 12.0 + n * STEP;
     let now = app.prefs.pen_color;
     let (rect, ()) = row_area(ctx, tex, "pen", bottom, width, (shown, live), |ui, rect| {
         let cell = |i: f32| Rect::from_center_size(Pos2::new(rect.left() + 6.0 + STEP * (i + 0.5), rect.center().y), Vec2::new(STEP, ROW));
@@ -1029,7 +1023,6 @@ fn pen_row(app: &mut App, ctx: &egui::Context, tex: &Backdrop, bottom: Pos2, sho
                 app.set_pen_color(c);
             }
         }
-        ui.painter().text(Pos2::new(rect.right() - 9.0, rect.center().y), Align2::RIGHT_CENTER, label, theme::rubik(9.0), theme::GREY);
     });
     rect
 }
