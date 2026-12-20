@@ -361,11 +361,11 @@ fn lit_button(w: usize) -> egui::ColorImage {
 }
 
 impl ToolIcons {
-    /// The button of the tool in use.
-    pub fn paint_lit(&self, p: &Painter, rect: Rect) {
+    /// The button of the tool in use. `t`: how much of it shows (0..1).
+    pub fn paint_lit(&self, p: &Painter, rect: Rect, t: f32) {
         let ppp = p.ctx().pixels_per_point();
         let min = Pos2::new((rect.left() * ppp).round() / ppp, (rect.top() * ppp).round() / ppp);
-        paint_icon(p, &self.lit.0, Rect::from_min_size(min, egui::Vec2::splat(self.lit.1)), Color32::WHITE);
+        paint_icon(p, &self.lit.0, Rect::from_min_size(min, egui::Vec2::splat(self.lit.1)), Color32::WHITE.gamma_multiply(t));
     }
 
     /// `tint`: its colour at the top and at the bottom. `ink`: the pen's colour, a dot on its icon.

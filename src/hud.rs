@@ -745,22 +745,28 @@ fn row_wanted(list_open: bool, can_align: bool, pen_draws: bool) -> Option<Row> 
     }
 }
 
+/// The purple of the tool in use fades in, and out on the one before it, over this long.
+const LIT_SECS: f32 = 0.25;
+
 /// "Toolbar/item": 30 x 30, dark; under the mouse it glows at the edges, in use it's purple ("SELECTED TOOL").
-fn item(ui: &mut egui::Ui, icons: &theme::ToolIcons, rect: Rect, name: &str, on: bool, tip: String, icon: impl FnOnce(&egui::Painter, Pos2)) -> bool {
+fn item(ui: &mut egui::Ui, icons: &theme::ToolIcons, rect: Rect, name: &str, on: bool, tip: String, icon: impl FnOnce(&egui::Painter, Pos2, f32)) -> bool {
     let resp = ui.interact(rect, egui::Id::unique(("dock", name)), egui::Sense::click());
-    let t = hover_t(ui.ctx(), &resp);
+    // (The same curve both ways: switching back halfway doesn't jump.)
+    let lit = ui.ctx().animate_bool_with_time_and_easing(resp.id.with("lit"), on, LIT_SECS, egui::emath::easing::cubic_in_out);
     let p = ui.painter();
     let grey = Color32::from_gray;
     let soft = 1.0 / ui.ctx().pixels_per_point();
-    if on {
-        icons.paint_lit(p, rect);
-    } else {
-        p.rect_filled(rect, theme::ITEM_RADIUS, theme::ITEM_FILL);
+    let t = hover_t(ui.ctx(), &resp) * (1.0 - lit);
+    if lit < 1.0 {
+        p.rect_filled(rect, theme::ITEM_RADIUS, theme::ITEM_FILL.gamma_multiply(1.0 - lit));
         if t > 0.0 {
             p.add(theme::rounded_fan(rect, theme::ITEM_RADIUS, soft, grey(0x1c).gamma_multiply(t), |_| grey(0x37).gamma_multiply(t)));
         }
     }
-    icon(p, rect.center());
+    if lit > 0.0 {
+        icons.paint_lit(p, rect, lit);
+    }
+    icon(p, rect.center(), lit);
     resp.on_hover_text(tip).clicked()
 }
 
@@ -791,14 +797,15 @@ pub fn draw_dock(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
         };
         if clips {
             let playing = app.any_video_playing();
-            if item(ui, &icons, cell(30.0, 5.0), "pause-all", false, clips_tip(app, playing), |p, c| play_icon(p, c, playing)) {
+            if item(ui, &icons, cell(30.0, 5.0), "pause-all", false, clips_tip(app, playing), |p, c, _| play_icon(p, c, playing)) {
                 actions.pause_all = Some(playing);
             }
         }
         let button = |ui: &mut egui::Ui, app: &mut App, rect: Rect, name: &str, tool: Tool| {
             let on = now == tool;
-            let tint = if on { theme::ICON_LIT } else { [theme::WHITE; 2] };
-            if item(ui, &icons, rect, name, on, tool.tip(), |p, c| icons.paint(p, tool.glyph(), c, true, tint, ink)) {
+            if item(ui, &icons, rect, name, on, tool.tip(), |p, c, lit| {
+                icons.paint(p, tool.glyph(), c, true, theme::ICON_LIT.map(|to| theme::lerp_color(theme::WHITE, to, lit)), ink);
+            }) {
                 if on { Tool::Select } else { tool }.pick(app);
                 app.hud.list = None;
             }
