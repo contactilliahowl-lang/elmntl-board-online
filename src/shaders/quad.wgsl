@@ -117,7 +117,7 @@ fn blob(p: vec2<f32>, centre: vec2<f32>, half: vec2<f32>, reach: f32) -> f32 {
 }
 
 // Dot clouds: a 6 px halftone grid (faint everywhere), and two drifting clouds where the dots
-// are bright, bigger in their middle. Kind 1 also draws the card under them (rounded corners).
+// are bright, bigger in their middle. Kind 1 also draws the card under them (square corners).
 fn clouds(in: VOut) -> vec4<f32> {
     let t = in.fx.z;
     let sp = max(in.fx.w, 2.0);
@@ -148,21 +148,17 @@ fn clouds(in: VOut) -> vec4<f32> {
         let m = a + b - a * b;
         let r = radius[i] * s;
         let dot_ = 1.0 - smoothstep(r - 0.5, r + 0.5, dist);
-        clear *= 1.0 - dot_ * m * 0.5; // white dots at half strength
+        clear *= 1.0 - dot_ * m * 0.3; // dim white dots
     }
     let breathe = 0.55 + 0.45 * (0.5 - 0.5 * cos(2.0 * PI * t / 1.9));
     let cloud = (1.0 - clear) * breathe;
     let r0 = 0.7 * s;
-    let faint = (1.0 - smoothstep(r0 - 0.5, r0 + 0.5, dist)) * 0.1;
+    let faint = (1.0 - smoothstep(r0 - 0.5, r0 + 0.5, dist)) * 0.06;
     let dots = 1.0 - (1.0 - cloud) * (1.0 - faint);
 
     if (in.fx.y < 1.5) {
-        // The card: its colour, rounded corners, the dots on top.
-        let rr = min(12.0 * s, min(in.size.x, in.size.y) * 0.5);
-        let q = abs(px - in.size * 0.5) - (in.size * 0.5 - rr);
-        let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - rr;
-        let inside = clamp(0.5 - d, 0.0, 1.0);
-        return vec4<f32>(mix(in.color.rgb, vec3<f32>(1.0), dots), in.color.a * inside);
+        // The card: its colour, the dots on top.
+        return vec4<f32>(mix(in.color.rgb, vec3<f32>(1.0), dots), in.color.a);
     }
     return vec4<f32>(1.0, 1.0, 1.0, dots * in.color.a);
 }

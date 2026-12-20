@@ -329,6 +329,8 @@ pub struct App {
     waiting: Vec<arrivals::Waiting>,
     /// Downloaded items that come into focus from a blur (instead of the short fade).
     revealing: HashSet<ItemId>,
+    /// A card under each arriving picture, in its shape.
+    cards: Vec<arrivals::Card>,
     last_frame: Instant,
     start: Instant,
     animating: bool,
@@ -519,6 +521,7 @@ impl App {
             last_fade: Instant::now(),
             waiting: Vec::new(),
             revealing: HashSet::new(),
+            cards: Vec::new(),
             last_frame: Instant::now(),
             start: Instant::now(),
             animating: false,
@@ -1453,8 +1456,10 @@ impl App {
                 None => true, // deleted meanwhile
             };
             // Give up waiting after 20 s (shows normally, loading grey and all).
+            let ready = ready && self.card_ready(id);
             if ready || now - added > Duration::from_secs(20) {
-                let start = now.max(self.last_fade + FADE_STAGGER);
+                let stagger = if self.revealing.contains(&id) { arrivals::REVEAL_STAGGER } else { FADE_STAGGER };
+                let start = now.max(self.last_fade + stagger);
                 self.last_fade = start;
                 self.fade_start.insert(id, start);
                 self.fade_queue.remove(i);
@@ -1531,6 +1536,18 @@ impl App {
                     _ => (BatchKey::White, rgb_hex(LOADING_COLOR, lin)),
                 }
             };
+            let rect = |pos: DVec2, size: DVec2| {
+                let (p, s) = (self.camera.world_to_screen(pos), size * self.camera.zoom);
+                [p.x as f32, p.y as f32, s.x as f32, s.y as f32]
+            };
+            // Just downloaded: its card (dot clouds) under it, in its shape.
+            if !self.cards.is_empty()
+                && let Some(card) = self.arrival_card(it.id, rect(it.pos, it.size))
+            {
+                instances.push(card);
+                let end = instances.len() as u32;
+                batches.push((BatchKey::White, end - 1..end));
+            }
             let mut color = color;
             if !self.fade_start.is_empty() || !self.fade_queue.is_empty() {
                 let a = self.fade_alpha(it.id);
@@ -1539,10 +1556,6 @@ impl App {
                 }
                 color[3] *= a;
             }
-            let rect = |pos: DVec2, size: DVec2| {
-                let (p, s) = (self.camera.world_to_screen(pos), size * self.camera.zoom);
-                [p.x as f32, p.y as f32, s.x as f32, s.y as f32]
-            };
             let i = instances.len() as u32;
             // While it's being cropped, what's cut off shows faintly.
             let cropping = key == BatchKey::Media(it.media) && self.cropping() == Some(it.id);
@@ -1574,7 +1587,7 @@ impl App {
             if let Some((_, _, dots)) = reveal
                 && dots > 0.0
             {
-                instances.push(self.reveal_dots(rect, dots * color[3].min(1.0)));
+                instances.push(self.reveal_dots(it.id, rect, dots * color[3].min(1.0)));
                 let end = instances.len() as u32;
                 batches.push((BatchKey::White, end - 1..end));
             }
