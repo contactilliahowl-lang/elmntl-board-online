@@ -34,26 +34,24 @@ pub const BUTTON_FILL: Color32 = rgba(67, 73, 80, 0.25);
 /// The same on glass of its own: as light over the empty board, and dark enough to read over
 /// white (storyboard frames).
 pub const BUTTON_GLASS: Color32 = rgba(30, 32, 35, 0.72);
-/// Tabs container (top right). Rounded 25.
-pub const TABS_PANEL: Color32 = rgba(0x1e, 0x1f, 0x20, 0.65);
-/// Tab "default" variant (other boards): flat dark.
-pub const TAB_DEFAULT: Color32 = rgba(7, 6, 9, 0.42);
-/// Tab "active" variant (the showing board): dark at the top to #2e313b at the bottom.
-pub const TAB_ACTIVE_TOP: Color32 = rgba(7, 6, 9, 0.54);
-pub const TAB_ACTIVE_BOTTOM: Color32 = Color32::from_rgb(0x2e, 0x31, 0x3b);
+/// V2: every panel of the HUD (menu, toolbar, sidebar ...).
+pub const PANEL: Color32 = rgba(0, 0, 0, 0.6);
+/// V2: a tool, a row of a tool list, a tab, at rest.
+pub const ITEM_FILL: Color32 = rgba(0, 0, 0, 0.45);
+/// V2: a row of a tool list under the mouse, the arrow of the open list, the showing board's tab.
+pub const LIST_HOVER: Color32 = rgba(0xb3, 0xb3, 0xb3, 0.16);
+pub const ARROW_OPEN: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x2a);
+pub const TAB_ACTIVE: Color32 = rgba(67, 73, 80, 0.35);
+/// V2: the dot of a live board.
+pub const LIVE: Color32 = Color32::from_rgb(0xc5, 0x99, 0xff);
+/// V2: the soft dark glow behind the toolbar.
+pub const DOCK_GLOW: Color32 = Color32::from_rgb(0x14, 0x14, 0x14);
+/// Zoom pill: as readable over a white picture.
+pub const ZOOM_FILL: Color32 = rgba(0, 0, 0, 0.45);
 /// Zoom pill border.
 pub const ZOOM_BORDER: Color32 = rgba(130, 135, 140, 0.25);
 /// Height of the bottom darkening strip.
 pub const STRIP_H: f32 = 181.0;
-/// Bottom darkening, resting (sampled from the design's "Downloading" component, Default
-/// variant, top to bottom): neutral dark.
-pub const STRIP_DARK: [(f32, Color32); 5] = [
-    (0.0, rgba(0, 0, 0, 0.0)),
-    (0.25, rgba(4, 4, 4, 0.25)),
-    (0.5, rgba(10, 10, 10, 0.5)),
-    (0.75, rgba(16, 16, 16, 0.75)),
-    (1.0, rgba(22, 22, 22, 0.98)),
-];
 /// In timeout (`app/timeout.rs`): red, breathing, on top of the dark.
 pub const STRIP_RED: [(f32, Color32); 5] = [
     (0.0, rgba(0, 0, 0, 0.0)),
@@ -82,8 +80,6 @@ pub const STRIP_PURPLE: [(f32, Color32); 5] = [
 ];
 /// Buttons and tabs.
 pub const BTN_H: f32 = 40.0;
-
-pub const BAR_H: f32 = 30.0;
 
 pub fn rubik(size: f32) -> FontId {
     FontId::proportional(size) // Rubik is the first proportional font
@@ -207,10 +203,29 @@ pub fn gradient_at(stops: &[(f32, Color32)], t: f32) -> Color32 {
 
 /// Rounded rectangle (convex) whose colour depends on the screen y (`color_at(y)`).
 pub fn rounded_mesh(rect: Rect, radius: f32, color_at: impl Fn(f32) -> Color32) -> Mesh {
+    rounded_fan(rect, radius, color_at(rect.center().y), color_at)
+}
+
+/// The upper half of a soft round glow: `color` in the middle, nothing at `radius`.
+pub fn half_glow(painter: &Painter, center: Pos2, radius: egui::Vec2, color: Color32) {
+    const N: u32 = 32;
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(center, color);
+    for i in 0..=N {
+        let a = std::f32::consts::PI * (1.0 + i as f32 / N as f32);
+        mesh.colored_vertex(center + egui::vec2(a.cos() * radius.x, a.sin() * radius.y), Color32::TRANSPARENT);
+        if i > 0 {
+            mesh.add_triangle(0, i, i + 1);
+        }
+    }
+    painter.add(mesh);
+}
+
+/// Rounded rectangle from one colour in the middle to the ones along its edge (by their y).
+pub fn rounded_fan(rect: Rect, radius: f32, center: Color32, color_at: impl Fn(f32) -> Color32) -> Mesh {
     let r = radius.min(rect.height() * 0.5).min(rect.width() * 0.5);
     let mut mesh = Mesh::default();
-    let c = rect.center();
-    mesh.colored_vertex(c, color_at(c.y));
+    mesh.colored_vertex(rect.center(), center);
     const SEG: usize = 10;
     let corners = [
         (Pos2::new(rect.right() - r, rect.bottom() - r), 0.0f32),
@@ -247,11 +262,57 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 pub const LOGO_SVG: &str = include_str!("../assets/ui/logo.svg");
 pub const X_SVG: &str = include_str!("../assets/ui/tab-x.svg");
 
+/// The tools' icons, in the order of `TOOL_SVGS`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Glyph {
+    Select,
+    Frame,
+    Pen,
+    Eraser,
+    Arrow,
+    Circle,
+    Square,
+    Note,
+    Comment,
+}
+const TOOL_SVGS: [&str; 9] = [
+    include_str!("../assets/ui/tool-select.svg"),
+    include_str!("../assets/ui/tool-frame.svg"),
+    include_str!("../assets/ui/tool-pen.svg"),
+    include_str!("../assets/ui/tool-eraser.svg"),
+    include_str!("../assets/ui/tool-arrow.svg"),
+    include_str!("../assets/ui/tool-circle.svg"),
+    include_str!("../assets/ui/tool-square.svg"),
+    include_str!("../assets/ui/tool-note.svg"),
+    include_str!("../assets/ui/tool-comment.svg"),
+];
+/// Their size in the toolbar and in its lists, over the size they're drawn in (24).
+const TOOL_SCALES: [f32; 2] = [18.0 / 24.0, 12.0 / 24.0];
+
+/// Every tool's icon for the toolbar and for its lists, with its size in points.
+pub struct ToolIcons(Vec<[(egui::TextureHandle, egui::Vec2); 2]>);
+
+impl ToolIcons {
+    /// `ink`: the pen's colour, a dot on its icon.
+    pub fn paint(&self, p: &Painter, glyph: Glyph, center: Pos2, big: bool, tint: Color32, ink: Color32) {
+        let (tex, size) = &self.0[glyph as usize][if big { 0 } else { 1 }];
+        let ppp = p.ctx().pixels_per_point();
+        let min = center - *size * 0.5;
+        let min = Pos2::new((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp);
+        paint_icon(p, tex, Rect::from_min_size(min, *size), tint);
+        if glyph == Glyph::Pen {
+            let k = TOOL_SCALES[if big { 0 } else { 1 }];
+            p.circle_filled(min + egui::vec2(20.07, 20.11) * k, 3.93 * k, ink);
+        }
+    }
+}
+
 /// Icons rasterized for the current display scale. Drawn white; tint when painting.
 pub struct Icons {
     pub ppp: f32,
     pub logo: egui::TextureHandle,
     pub x: egui::TextureHandle,
+    pub tools: Arc<ToolIcons>,
 }
 
 pub const LOGO_SIZE: egui::Vec2 = egui::vec2(153.0, 23.0);
@@ -266,7 +327,16 @@ impl Icons {
                 let h = (size.y * ppp).round().max(1.0) as usize;
                 ctx.load_texture(name, svg_mask(svg, w, h), egui::TextureOptions::LINEAR)
             };
-            *slot = Some(Icons { ppp, logo: tex("logo", LOGO_SVG, LOGO_SIZE), x: tex("tab-x", X_SVG, X_SIZE) });
+            let tools = TOOL_SVGS.map(|svg| {
+                let (w, h) = view_box(svg).unwrap_or((24.0, 24.0));
+                TOOL_SCALES.map(|k| {
+                    // (Whole pixels, so it stays sharp.)
+                    let size = (egui::vec2(w, h) * k * ppp).round() / ppp;
+                    (tex("tool", svg, size), size)
+                })
+            });
+            let tools = Arc::new(ToolIcons(tools.into()));
+            *slot = Some(Icons { ppp, logo: tex("logo", LOGO_SVG, LOGO_SIZE), x: tex("tab-x", X_SVG, X_SIZE), tools });
         }
         slot.as_ref().expect("just set")
     }
@@ -278,7 +348,7 @@ pub fn paint_icon(painter: &Painter, tex: &egui::TextureHandle, rect: Rect, tint
     painter.image(tex.id(), rect, uv, tint);
 }
 
-/// Fill the `<path d="...">` shapes of a simple SVG (absolute M/L/H/V/Z commands, which is
+/// Fill the `<path d="...">` shapes of a simple SVG (absolute M/L/H/V/C/Z commands, which is
 /// what Figma exports for these icons) into a white alpha mask of `w` x `h` pixels,
 /// stretched to the viewBox like `preserveAspectRatio="none"`.
 pub fn svg_mask(svg: &str, w: usize, h: usize) -> egui::ColorImage {
@@ -382,7 +452,7 @@ fn path_data(svg: &str) -> Vec<&str> {
     out
 }
 
-/// Polygons of an absolute M/L/H/V/Z path. Other commands end the current polygon.
+/// Polygons of an absolute M/L/H/V/C/Z path (curves become short lines). Other commands end the current polygon.
 fn parse_path(d: &str) -> Vec<Vec<(f32, f32)>> {
     let mut polys = Vec::new();
     let mut cur: Vec<(f32, f32)> = Vec::new();
@@ -414,6 +484,19 @@ fn parse_path(d: &str) -> Vec<Vec<(f32, f32)>> {
                 for &y in nums.iter() {
                     pos.1 = y;
                     cur.push(*pos);
+                }
+            }
+            'C' => {
+                for c in nums.chunks_exact(6) {
+                    let (p0, p1, p2, p3) = (*pos, (c[0], c[1]), (c[2], c[3]), (c[4], c[5]));
+                    const STEPS: usize = 12;
+                    for k in 1..=STEPS {
+                        let t = k as f32 / STEPS as f32;
+                        let s = 1.0 - t;
+                        let (a, b, c, d) = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t);
+                        cur.push((a * p0.0 + b * p1.0 + c * p2.0 + d * p3.0, a * p0.1 + b * p1.1 + c * p2.1 + d * p3.1));
+                    }
+                    *pos = p3;
                 }
             }
             'Z' => {
@@ -491,6 +574,20 @@ mod tests {
         assert!(img.pixels()[2 * 306 + 2].a() > 200);
         // Gap between letters is empty.
         assert_eq!(img.pixels()[20 * 306 + 43].a(), 0);
+    }
+
+    #[test]
+    fn tools_rasterize() {
+        for (i, svg) in TOOL_SVGS.iter().enumerate() {
+            let img = svg_mask(svg, 72, 72);
+            let filled = img.pixels().iter().filter(|p| p.a() > 128).count();
+            assert!(filled > 72 * 72 / 12 && filled < 72 * 72 / 2, "{i}: {filled}");
+        }
+        // The circle: a ring with nothing in it.
+        let img = svg_mask(TOOL_SVGS[Glyph::Circle as usize], 72, 72);
+        let at = |x: usize, y: usize| img.pixels()[y * 72 + x].a();
+        assert!(at(36, 3) > 200 && at(3, 36) > 200 && at(36, 68) > 200 && at(68, 36) > 200);
+        assert_eq!((at(36, 36), at(2, 2)), (0, 0));
     }
 
     #[test]

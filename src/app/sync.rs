@@ -595,19 +595,6 @@ impl App {
         self.online = Some(on);
     }
 
-    /// Disconnect: the board stays open as a copy on this PC.
-    pub fn leave_online(&mut self) {
-        let Some(mut on) = self.online.take() else { return };
-        on.auto = false;
-        on.by_choice = true;
-        on.retry_at = None;
-        on.lost();
-        on.link = Link::Offline("Offline copy".into());
-        self.save_team(&mut on);
-        self.online = Some(on);
-        self.set_status("Disconnected: your changes stay in your copy until you push them");
-    }
-
     /// The showing board is being closed or emptied: save its team copy and disconnect.
     pub(super) fn end_session(&mut self) {
         if let Some(mut on) = self.online.take() {

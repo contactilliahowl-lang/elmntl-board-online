@@ -152,10 +152,10 @@ impl App {
         if on {
             self.set_pen(None);
             self.set_frame_tool(false);
+            self.tool.note = false;
             self.tool.comment = true; // (those turn it off)
             self.finish_comment();
             self.selection.clear();
-            self.show_tools(true);
         }
         self.window.request_redraw();
     }

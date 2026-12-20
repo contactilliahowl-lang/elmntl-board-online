@@ -625,7 +625,7 @@ impl App {
                 }
                 "shift" => self.mods = if arg == "1" { winit::keyboard::ModifiersState::SHIFT } else { Default::default() },
                 "look" => {} // (time for a picture)
-                "tools" => self.show_tools(arg == "1"),
+                "tools" => {} // (they always show now; old test scripts still say it)
                 "dup" => self.duplicate_selection(),
                 "align" => {
                     if let Some(k) = crate::align::Align::from_name(arg) {
@@ -697,6 +697,9 @@ impl App {
                         d.tab = crate::prefs::Tab::Profile;
                     }
                 }
+                // The update button, as if a new version were there (nothing to download behind it).
+                "pill" => self.updater.state = crate::update::State::Available { version: arg.into(), url: String::new(), size: 0 },
+                "hud" => self.prefs.hud = arg.parse().unwrap_or(100),
                 "closeprefs" => self.prefs_dialog = None,
                 "name" => self.set_profile_name(arg),
                 "skin" => self.profile.skin = Some(arg.into()),
@@ -706,8 +709,16 @@ impl App {
                     self.cursor_in_window = true;
                 }
                 // A click in the HUD or a popup (x,y in points).
-                "tap" => {
-                    let pos = egui::pos2(uv.x as f32, uv.y as f32);
+                // ("tapat:u,v,dx,dy": that many points from a place of the window.)
+                "tap" | "tapat" => {
+                    let n: Vec<f32> = arg.split(',').filter_map(|n| n.parse().ok()).collect();
+                    let pos = match n[..] {
+                        [u, v, dx, dy] => {
+                            let screen = self.egui_ctx.content_rect();
+                            screen.min + screen.size() * egui::vec2(u, v) + egui::vec2(dx, dy)
+                        }
+                        _ => egui::pos2(uv.x as f32, uv.y as f32),
+                    };
                     let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
                     self.egui_state.egui_input_mut().events.extend([egui::Event::PointerMoved(pos), button(true), button(false)]);
                 }

@@ -138,6 +138,7 @@ impl App {
         if on {
             self.set_pen(None);
             self.tool.comment = false;
+            self.tool.note = false;
             self.commit_edit();
             self.selection.clear();
         }

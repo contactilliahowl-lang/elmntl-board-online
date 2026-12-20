@@ -310,9 +310,9 @@ impl App {
         if pen.is_some() {
             self.tool.frame = false;
             self.tool.comment = false;
+            self.tool.note = false;
             self.commit_edit();
             self.selection.clear();
-            self.show_tools(true);
         }
         self.window.request_redraw();
     }

@@ -27,8 +27,6 @@ pub struct Prefs {
     pub splash: bool,
     /// Zooming eases, a thrown view glides on, flying to places. Off: the view is there at once.
     pub smooth: bool,
-    /// The storyboard tools on the left are open.
-    pub tools: bool,
     /// Moving and resizing snap to the edges of other things (`snap.rs`).
     pub snap: bool,
     /// The pen's colour (sRGB) and size, and the eraser's size (pixels on screen).
@@ -41,11 +39,18 @@ pub struct Prefs {
     pub shape_size: f32,
     /// Frames per second for image sequences (the last one picked).
     pub seq_fps: u32,
+    /// Size of everything around the board (menu, toolbar, windows ...) in percent: `App::hud_zoom`.
+    pub hud: u32,
 }
+
+/// The sizes there are.
+pub const HUD_SIZES: std::ops::RangeInclusive<u32> = 50..=200;
+/// A new size is used once it hasn't changed for this long: "+" stays under the mouse until then.
+const HUD_WAIT: f64 = 0.6;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { splash: true, smooth: true, tools: false, snap: true, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0, shape_round: 0.0, shape_size: 4.0, seq_fps: 30 }
+        Prefs { splash: true, smooth: true, snap: true, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0, shape_round: 0.0, shape_size: 4.0, seq_fps: 30, hud: 100 }
     }
 }
 
@@ -161,11 +166,13 @@ pub enum Tab {
 pub struct Dialog {
     pub tab: Tab,
     name: String,
+    /// The size that was just set, and when (not in use yet).
+    hud: Option<(u32, f64)>,
 }
 
 impl Dialog {
     pub fn new(name: &str) -> Dialog {
-        Dialog { tab: Tab::General, name: name.to_string() }
+        Dialog { tab: Tab::General, name: name.to_string(), hud: None }
     }
 }
 
@@ -208,10 +215,19 @@ pub fn draw(app: &mut App, ctx: &egui::Context) {
         });
         ui.add_space(10.0);
         match d.tab {
-            Tab::General => general(app, ui),
+            Tab::General => general(app, ui, &mut d),
             Tab::Profile => profile(app, ui, &mut d),
         }
     });
+    if let Some((size, at)) = d.hud {
+        let (busy, time) = ctx.input(|i| (i.pointer.any_down(), i.time));
+        if close || resp.should_close() || (!busy && time - at > HUD_WAIT) {
+            app.prefs.hud = size;
+            d.hud = None;
+        } else {
+            ctx.request_repaint();
+        }
+    }
     if app.prefs != before {
         app.prefs.save();
         app.motion.smooth = app.prefs.smooth;
@@ -242,11 +258,51 @@ fn tab_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     resp
 }
 
-fn general(app: &mut App, ui: &mut egui::Ui) {
+fn general(app: &mut App, ui: &mut egui::Ui, d: &mut Dialog) {
     let p = &mut app.prefs;
     toggle(ui, "Show splash screen", "The greeting when the app starts", &mut p.splash);
     toggle(ui, "Smooth movement", "Zoom and panning glide to a stop. Off = reduced motion", &mut p.smooth);
     toggle(ui, "Snap to edges", "Moving and resizing pull onto the edges and centres of other things", &mut p.snap);
+    hud_size(ui, p.hud, &mut d.hud);
+}
+
+/// Interface size: "-", the number (click it to type, or drag it), "+".
+fn hud_size(ui: &mut egui::Ui, used: u32, new: &mut Option<(u32, f64)>) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::hover());
+    let ctx = ui.ctx().clone();
+    let p = ui.painter();
+    p.galley(r.min + Vec2::new(0.0, 8.0), galley(&ctx, "Interface size", theme::rubik(15.0), theme::WHITE), theme::WHITE);
+    let about = "Menu, toolbar, tabs, text and windows, all together";
+    p.galley(r.min + Vec2::new(0.0, 30.0), galley(&ctx, about, theme::rubik(12.5), theme::GREY), theme::GREY);
+    let before = new.map_or(used, |n| n.0);
+    let mut size = before;
+    let cell = |x: f32, w: f32| Rect::from_min_size(Pos2::new(r.right() - x, r.center().y - 14.0), Vec2::new(w, 28.0));
+    for (x, sign) in [(134.0, -1), (28.0, 1)] {
+        let cell = cell(x, 28.0);
+        let resp = ui.interact(cell, egui::Id::unique(("hud-size", sign)), Sense::click());
+        let t = hover_t(&ctx, &resp);
+        let p = ui.painter();
+        p.rect_filled(cell, 8.0, theme::BUTTON_FILL.gamma_multiply(0.6 + 0.4 * t));
+        let s = Stroke::new(1.5, theme::lerp_color(theme::GREY, Color32::WHITE, t));
+        let c = cell.center();
+        p.line_segment([c - Vec2::new(4.5, 0.0), c + Vec2::new(4.5, 0.0)], s);
+        if sign > 0 {
+            p.line_segment([c - Vec2::new(0.0, 4.5), c + Vec2::new(0.0, 4.5)], s);
+        }
+        if resp.clicked() {
+            // (On to the next ten.)
+            size = if sign > 0 { size / 10 * 10 + 10 } else { (size - 1) / 10 * 10 };
+        }
+    }
+    ui.scope(|ui| {
+        ui.style_mut().override_font_id = Some(theme::rubik(14.0));
+        let number = egui::DragValue::new(&mut size).range(HUD_SIZES).suffix(" %").update_while_editing(false);
+        ui.put(cell(101.0, 68.0), number).on_hover_text("Click to type a number, or drag it");
+    });
+    size = size.clamp(*HUD_SIZES.start(), *HUD_SIZES.end());
+    if size != before {
+        *new = Some((size, ctx.input(|i| i.time)));
+    }
 }
 
 /// A setting with a switch; the whole row can be clicked.

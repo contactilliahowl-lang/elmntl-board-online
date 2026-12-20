@@ -5,14 +5,14 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use glam::DVec2;
 
-use crate::app::{App, TabInfo};
+use crate::app::App;
 use crate::board::{Item, MediaId};
 use crate::notes;
 use crate::theme;
 use crate::ffmpeg;
+use crate::hud;
 use crate::draw::Pen;
 use crate::tools::{Drag, HANDLE_SIZE};
-use crate::video::Tier;
 
 /// Selection, handles, note editor frame: the lilac of the active tab.
 pub const ACCENT: Color32 = theme::LILAC;
@@ -57,7 +57,7 @@ pub struct UiActions {
     pub crop_close: bool,
     /// Online: share this board / open the join dialog / join a studio (link, name) / open
     /// one of its boards (id) / the live version of an opened file / forget a studio / start
-    /// this PC's server / open a team copy / go offline / push offline changes / save as
+    /// this PC's server / open a team copy / push offline changes / save as
     /// .elmb / copy the studio link.
     pub share_online: bool,
     pub join_dialog: bool,
@@ -69,7 +69,6 @@ pub struct UiActions {
     pub forget_studio: Option<usize>,
     pub start_server: bool,
     pub open_team_copy: Option<std::path::PathBuf>,
-    pub leave_online: bool,
     pub push_online: bool,
     pub save_local_copy: bool,
     pub copy_link: Option<String>,
@@ -117,7 +116,6 @@ impl UiActions {
             || self.get_extension
             || self.join.is_some()
             || self.open_team_copy.is_some()
-            || self.leave_online
             || self.push_online
             || self.save_local_copy
             || self.copy_link.is_some()
@@ -131,7 +129,7 @@ impl UiActions {
     }
 }
 
-fn cmd_label() -> &'static str {
+pub(crate) fn cmd_label() -> &'static str {
     if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" }
 }
 
@@ -146,21 +144,20 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     if dim > 0.0 {
         ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.content_rect(), 0.0, Color32::from_black_alpha((dim * 255.0) as u8));
     }
-    draw_bottom(app, &ctx, &mut actions); // its darkening strip goes under the overlays
+    hud::draw_glow(app, &ctx); // (goes under the overlays)
     draw_frames(app, &ctx, ppp);
     crate::comments::draw(app, &ctx, ppp);
     draw_selection_overlay(app, &ctx, ppp);
     draw_guides(app, &ctx, ppp);
     draw_video_badges(app, &ctx, ppp, visible);
 
-    draw_file_panel(app, &ctx, &mut actions);
-    draw_activity(app, &ctx, &mut actions);
-    draw_tools(app, &ctx);
-    draw_pen_colors(app, &ctx);
+    hud::draw_menu(app, &ctx, &mut actions);
+    hud::draw_live_bar(app, &ctx, &mut actions);
     draw_pen_cursor(app, &ctx, ppp);
-    draw_online_bar(app, &ctx, &mut actions); // (tabs get the room it leaves)
-    draw_tabs(app, &ctx, &mut actions);
-    draw_notification(app, &ctx);
+    hud::draw_dock(app, &ctx, &mut actions);
+    hud::draw_sidebar(app, &ctx, &mut actions);
+    hud::draw_corners(app, &ctx, &mut actions);
+    draw_notification(app, &ctx, &mut actions);
     if app.crop.is_none() {
         draw_playback_bar(app, &ctx, ppp, &mut actions);
     }
@@ -183,7 +180,7 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .anchor(Align2::RIGHT_TOP, [-15.0, 100.0])
+            .anchor(Align2::RIGHT_TOP, [-35.0, 15.0])
             .show(&ctx, |ui| help_grid(ui, cmd));
         app.show_help = open;
     }
@@ -234,7 +231,7 @@ pub struct Backdrop {
     layers: Vec<Vec<(f32, Color32)>>,
 }
 
-fn backdrop(app: &App, heavy: bool) -> Backdrop {
+pub(crate) fn backdrop(app: &App, heavy: bool) -> Backdrop {
     let tex = if heavy { app.glass_heavy.or(app.glass_tex) } else { app.glass_tex };
     Backdrop { tex, strip: app.strip.0, layers: app.strip.1.clone() }
 }
@@ -294,565 +291,8 @@ fn glass_button(ui: &mut egui::Ui, b: &Backdrop, label: &str, width: f32) -> egu
     resp
 }
 
-/// Top left: the File button (on its own while closed). Open, a glass panel grows around
-/// it into the menu:
-/// New / Open / Save / Save a copy, a line, then recent boards (name left, folder right).
-fn draw_file_panel(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
-    const ROW_H: f32 = 29.0;
-    const GAP: f32 = 19.0;
-    let open = app.file_menu_open;
-    let cmd = cmd_label();
-    let items: [(&str, String); 4] = [
-        ("New project", format!("{cmd}+N")),
-        ("Open file", format!("{cmd}+O")),
-        ("Save file", format!("{cmd}+S")),
-        ("Save a copy", format!("{cmd}+Shift+S")),
-    ];
-    // The menu fades in/out; the File button itself never changes (the closed button is
-    // always drawn, and the open panel draws the very same button over it).
-    let shown = ctx.animate_bool_with_time(egui::Id::unique("file-panel-fade"), open, 0.18);
-    let recent: Vec<(String, String, std::path::PathBuf, bool)> = if shown > 0.0 {
-        app.recent
-            .iter()
-            .map(|p| {
-                let name = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                let folder = p.parent().map(|f| short_folder(&f.display().to_string())).unwrap_or_default();
-                (name, folder, p.clone(), p.is_file())
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    // Width: at least the design's 333 px, wider for long names.
-    let font = theme::rubik(14.0);
-    let mut width: f32 = 333.0;
-    for (name, folder, _, _) in &recent {
-        let w = galley(ctx, name.as_str(), font.clone(), theme::WHITE).size().x
-            + GAP
-            + galley(ctx, folder.as_str(), font.clone(), theme::GREY).size().x;
-        width = width.max(w);
-    }
-    width = width.min(ctx.content_rect().width() - 70.0);
-
-    let tex = backdrop(app, true);
-    // The button at (29, 30). The open panel starts 15 px further out, so its copy of
-    // the button sits exactly on top of this one.
-    egui::Area::new(egui::Id::unique("file-button")).fixed_pos(Pos2::new(29.0, 30.0)).show(ctx, |ui| {
-        let mut resp = glass_button(ui, &tex, "File", 75.0);
-        if !open {
-            resp = resp.on_hover_text("New, open, save, recent boards");
-        }
-        if resp.clicked() {
-            app.file_menu_open = !open;
-        }
-        app.file_button_rect = resp.rect;
-    });
-    app.file_panel_right = app.file_button_rect.right();
-    if shown <= 0.0 {
-        return;
-    }
-    let area = egui::Area::new(egui::Id::unique("file-panel"))
-        .fixed_pos(Pos2::new(14.0, 15.0))
-        .order(egui::Order::Foreground)
-        .interactable(open) // fading out: just a picture
-        .show(ctx, |ui| {
-            ui.multiply_opacity(shown);
-            ui.set_max_width(width + 30.0);
-            let bg = ui.painter().add(egui::Shape::Noop);
-            let margin = egui::Margin { left: 15, right: 15, top: 15, bottom: 6 };
-            let frame = egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                if glass_button(ui, &tex, "File", 75.0).clicked() {
-                    app.file_menu_open = false;
-                }
-                ui.add_space(9.5);
-                let row = |ui: &mut egui::Ui, left: &str, right: &str, dim: bool| -> egui::Response {
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), egui::Sense::click());
-                    let hot = hover_t(ui.ctx(), &resp);
-                    let p = ui.painter();
-                    if hot > 0.0 {
-                        p.rect_filled(rect.expand2(Vec2::new(8.0, -1.0)), 6.0, theme::BUTTON_FILL.gamma_multiply(hot));
-                    }
-                    let rest = if dim { theme::GREY } else { theme::WHITE };
-                    let main = theme::lerp_color(rest, Color32::WHITE, hot);
-                    let g = galley(ui.ctx(), left, font.clone(), main);
-                    let lw = g.size().x;
-                    p.galley(Pos2::new(rect.left(), rect.center().y - g.size().y * 0.5), g, main);
-                    if !right.is_empty() {
-                        let g2 = galley(ui.ctx(), right, font.clone(), theme::GREY);
-                        // Folder right-aligned; never closer than GAP to the name.
-                        let x = (rect.right() - g2.size().x).max(rect.left() + lw + GAP);
-                        p.galley(Pos2::new(x, rect.center().y - g2.size().y * 0.5), g2, theme::GREY);
-                    }
-                    resp
-                };
-                for (i, (label, keys)) in items.iter().enumerate() {
-                    if row(ui, label, "", false).on_hover_text(keys.as_str()).clicked() {
-                        match i {
-                            0 => actions.new_board = true,
-                            1 => actions.open = true,
-                            2 => actions.save = true,
-                            _ => actions.save_as = true,
-                        }
-                        app.file_menu_open = false;
-                    }
-                }
-                // Online: share this board, the studios' boards, join.
-                if app.online_here().is_none()
-                    && row(ui, "Share online", "", false)
-                        .on_hover_text("Teammates with your studio link can open this board and work on it live")
-                        .clicked()
-                {
-                    actions.share_online = true;
-                    app.file_menu_open = false;
-                }
-                if row(ui, "Join studio", "", false)
-                    .on_hover_text("Paste a studio link once: its boards show up in this menu")
-                    .clicked()
-                {
-                    actions.join_dialog = true;
-                    app.file_menu_open = false;
-                }
-                if !crate::grab::installed()
-                    && row(ui, "Download Chrome extension", "", false)
-                        .on_hover_text("Optional: buttons to save media while you browse, and to send Behance media to the board.\nPasting post links onto a board works without it")
-                        .clicked()
-                {
-                    actions.get_extension = true;
-                    app.file_menu_open = false;
-                }
-                if row(ui, "Preferences", "", false).on_hover_text("Splash screen, smooth movement, your name, color and cursor").clicked() {
-                    actions.prefs = true;
-                    app.file_menu_open = false;
-                }
-                if row(ui, app.updater.ask_label(), concat!("V", env!("CARGO_PKG_VERSION")), false).clicked() {
-                    actions.check_updates = true; // (the menu stays: the answer shows right here)
-                }
-                let line = |ui: &mut egui::Ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(width, 19.0), egui::Sense::hover());
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(Pos2::new(r.left(), r.top() + 9.0), Vec2::new(width, 1.0)),
-                        0.0,
-                        theme::DARK_GREY,
-                    );
-                };
-                let mut close = false;
-                for (i, st) in app.studios.iter().enumerate() {
-                    line(ui);
-                    let title = if st.local { "Studio boards (this PC)" } else { "Studio boards" };
-                    let state = match &st.link {
-                        crate::app::Link::Live => "",
-                        _ if st.refused => "not connected",
-                        _ if st.local => "server is off",
-                        _ => "connecting…",
-                    };
-                    let resp = row(ui, title, state, true);
-                    match &st.link {
-                        _ if st.local => {
-                            let tip = if st.live() { "Click to open the board server's window" } else { "Click to start the board server" };
-                            if resp.on_hover_text(tip).clicked() {
-                                actions.start_server = true;
-                                close = true;
-                            }
-                        }
-                        link => {
-                            let why = match link {
-                                crate::app::Link::Offline(r) => format!("{r}\n"),
-                                _ => String::new(),
-                            };
-                            resp.on_hover_text(format!("{why}Right-click: remove this studio from the menu")).context_menu(|ui| {
-                                if ui.button("Remove studio").clicked() {
-                                    actions.forget_studio = Some(i);
-                                    ui.close();
-                                }
-                            });
-                        }
-                    }
-                    if st.live() && st.boards.is_empty() {
-                        row(ui, "No shared boards yet", "", true);
-                    }
-                    for b in &st.boards {
-                        let people = match b.people.len() {
-                            0 => String::new(),
-                            1..=2 => b.people.join(", "),
-                            n => format!("{}, {} +{}", b.people[0], b.people[1], n - 2),
-                        };
-                        let tip = match b.people.len() {
-                            0 => format!("{} files", b.files),
-                            _ => format!("{} files. Here now: {}", b.files, b.people.join(", ")),
-                        };
-                        if row(ui, &b.name, &people, false).on_hover_text(tip).clicked() {
-                            actions.open_live = Some(b.id.clone());
-                            close = true;
-                        }
-                    }
-                }
-                if close {
-                    app.file_menu_open = false;
-                }
-                // Divider.
-                let (r, _) = ui.allocate_exact_size(Vec2::new(width, 19.0), egui::Sense::hover());
-                ui.painter().rect_filled(
-                    Rect::from_min_size(Pos2::new(r.left(), r.top() + 9.0), Vec2::new(width, 1.0)),
-                    0.0,
-                    theme::DARK_GREY,
-                );
-                if recent.is_empty() {
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(width, ROW_H), egui::Sense::hover());
-                    ui.painter().text(r.left_center(), Align2::LEFT_CENTER, "No recent boards yet", font.clone(), theme::GREY);
-                }
-                for (name, folder, path, exists) in &recent {
-                    let tip = if *exists { format!("{}\nRight-click: show in its folder", path.display()) } else { format!("{} - not found", path.display()) };
-                    let resp = row(ui, name, folder, !exists).on_hover_text(tip);
-                    if resp.clicked() {
-                        actions.open_recent = Some(path.clone());
-                        app.file_menu_open = false;
-                    } else if resp.secondary_clicked() && *exists {
-                        crate::install::show_in_folder(path);
-                        app.file_menu_open = false;
-                    }
-                }
-                if !recent.is_empty() && row(ui, "Clear recents", "", true).on_hover_text("Only the list: no board is deleted").clicked() {
-                    actions.clear_recent = true;
-                }
-            });
-            ui.painter().set(bg, glass(ctx, &tex, frame.response.rect, 10.0, theme::FILE_PANEL));
-        });
-
-    if !open {
-        return;
-    }
-    // Close on Esc or a click anywhere outside the panel.
-    let menu_rect = area.response.rect;
-    let (pressed, pos, esc) =
-        ctx.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos(), i.key_pressed(egui::Key::Escape)));
-    let outside = pos.is_some_and(|p| !menu_rect.contains(p));
-    if esc || (pressed && outside) {
-        app.file_menu_open = false;
-    }
-    // Tabs make room for the closed button only (the open menu floats over them).
-    app.file_panel_right = app.file_button_rect.right();
-}
-
-/// Bottom left: Pause all / Play all (when the board has clips), then the align buttons
-/// (while 2 or more things are selected, `align.rs`).
-fn draw_activity(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
-    let s = app.video_stats;
-    app.top_right_width = 0.0; // nothing left of the tabs any more
-    let can_align = app.editing.is_none() && app.align_units().len() >= 2;
-    let align_shown = ctx.animate_bool_with_time(egui::Id::unique("align-shown"), can_align, HOVER_SECS);
-    if s.videos == 0 && align_shown == 0.0 {
-        return;
-    }
-    // Bottom left, centred on the bottom row with the zoom pill and the logo.
-    let tex = backdrop(app, true);
-    egui::Area::new(egui::Id::unique("activity")).anchor(Align2::LEFT_BOTTOM, [29.0, -(BOTTOM_ROW - theme::BTN_H * 0.5)]).show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            ui.set_min_height(theme::BTN_H);
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            if s.videos > 0 {
-                let playing: usize = s.playing.iter().sum();
-                let mut detail = format!("{playing} of {} clips playing", s.videos);
-                for t in [Tier::P180, Tier::P360, Tier::Full, Tier::Max] {
-                    let n = s.playing[t as usize];
-                    if n > 0 {
-                        detail.push_str(&format!("\n{}: {n}", t.label()));
-                    }
-                }
-                let any_playing = app.any_video_playing();
-                let label = if any_playing { "Pause all" } else { "Play all" };
-                // Same width for both labels, so the button doesn't jump.
-                let font16 = theme::rubik(16.0);
-                let w = ["Pause all", "Play all"]
-                    .iter()
-                    .map(|l| galley(ctx, *l, font16.clone(), theme::WHITE).size().x + 30.0)
-                    .fold(0.0, f32::max);
-                if glass_button(ui, &tex, label, w).on_hover_text(format!("Shift+P\n{detail}")).clicked() {
-                    actions.pause_all = Some(any_playing);
-                }
-                if align_shown > 0.0 {
-                    ui.add_space(10.0);
-                }
-            }
-            if align_shown > 0.0 {
-                let picked = ui.scope(|ui| {
-                    ui.multiply_opacity(align_shown);
-                    align_row(ui, &tex)
-                });
-                if let Some(kind) = picked.inner.filter(|_| can_align) {
-                    app.align(kind);
-                }
-            }
-        });
-    });
-}
-
-/// The align buttons in one glass row: left, centre, right | top, middle, bottom | space
-/// across, down | tidy up.
-fn align_row(ui: &mut egui::Ui, b: &Backdrop) -> Option<crate::align::Align> {
-    use crate::align::Align;
-    const CELL: f32 = 34.0;
-    const SEP: f32 = 9.0;
-    let ctx = ui.ctx().clone();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(CELL * 9.0 + SEP * 3.0 + 6.0, theme::BTN_H), egui::Sense::hover());
-    ui.painter().add(glass(&ctx, b, rect, 10.0, theme::BUTTON_GLASS));
-    let mut x = rect.left() + 3.0;
-    let mut picked = None;
-    for (i, kind) in Align::ALL.into_iter().enumerate() {
-        if matches!(i, 3 | 6 | 8) {
-            let sx = x + SEP * 0.5;
-            ui.painter().line_segment([Pos2::new(sx, rect.top() + 12.0), Pos2::new(sx, rect.bottom() - 12.0)], Stroke::new(1.0, theme::DARK_GREY));
-            x += SEP;
-        }
-        let cell = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(CELL, theme::BTN_H));
-        x += CELL;
-        let icon = move |p: &egui::Painter, c: Pos2, col: Color32| align_icon(p, c, col, kind);
-        if tool_button(ui, cell, &format!("align-{}", kind.name()), false, kind.tip(), &icon) {
-            picked = Some(kind);
-        }
-    }
-    picked
-}
-
-/// A line for the edge (or the centre) and two bars against it; space = two lines with a
-/// box between; tidy = a 2 x 2 grid. Top / middle / bottom / down are the same turned.
-fn align_icon(p: &egui::Painter, c: Pos2, col: Color32, kind: crate::align::Align) {
-    use crate::align::Align::*;
-    let s = Stroke::new(1.3, col);
-    let turned = matches!(kind, Top | Middle | Bottom | SpaceY);
-    let at = |x: f32, y: f32| if turned { c + Vec2::new(y, x) } else { c + Vec2::new(x, y) };
-    let line = |x: f32| p.line_segment([at(x, -8.0), at(x, 8.0)], s);
-    let bar = |x0: f32, x1: f32, y0: f32, y1: f32| p.rect_stroke(Rect::from_two_pos(at(x0, y0), at(x1, y1)), 1.0, s, StrokeKind::Middle);
-    match kind {
-        Left | Top => {
-            line(-7.0);
-            bar(-4.0, 7.0, -5.5, -1.5);
-            bar(-4.0, 2.0, 1.5, 5.5);
-        }
-        Center | Middle => {
-            line(0.0);
-            bar(-6.5, 6.5, -5.5, -1.5);
-            bar(-3.5, 3.5, 1.5, 5.5);
-        }
-        Right | Bottom => {
-            line(7.0);
-            bar(-7.0, 4.0, -5.5, -1.5);
-            bar(-2.0, 4.0, 1.5, 5.5);
-        }
-        SpaceX | SpaceY => {
-            line(-8.0);
-            line(8.0);
-            bar(-2.5, 2.5, -5.0, 5.0);
-        }
-        Tidy => {
-            for (x, y) in [(-4.0, -4.0), (4.0, -4.0), (-4.0, 4.0), (4.0, 4.0)] {
-                p.rect_filled(Rect::from_center_size(c + Vec2::new(x, y), Vec2::splat(5.0)), 1.0, col);
-            }
-        }
-    }
-}
-
-/// Longest tab label before it's shortened with "…".
-const TAB_NAME_MAX: f32 = 220.0;
-const TAB_GAP: f32 = 10.0;
-/// The tabs get at least this much of the top row beside the live bar.
-const TABS_LEAST: f32 = 260.0;
-
-/// Top right: the board tabs in a glass container. Tabs that don't fit are scrolled
-/// (mouse wheel over the tabs, or switching tabs brings the active one into view); the
-/// last two visible tabs fade out when more are hidden to the right.
-fn draw_tabs(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
-    // Only boards with a file get a tab; the untitled board has none.
-    let tabs: Vec<_> = app.tab_infos().into_iter().filter(|t| t.path.is_some() || t.team).collect();
-    let n = tabs.len();
-    if n == 0 {
-        app.tabs_panel_width = 0.0;
-        app.tab_drag = None;
-        return;
-    }
-    let x_tex = theme::Icons::get(&mut app.icons, ctx).x.clone();
-    // The one that has to be in view: the dragged one, else the showing board's.
-    let dragged = app.tab_drag.as_ref().and_then(|d| tabs.iter().position(|t| t.id == d.id));
-    let active_vis = dragged.or(tabs.iter().position(|t| t.active));
-    let font = theme::rubik(16.0);
-    let names: Vec<String> = tabs.iter().map(|t| elide(ctx, &t.name, font.clone(), TAB_NAME_MAX)).collect();
-    let widths: Vec<f32> = names.iter().map(|nm| tab_width(ctx, nm)).collect();
-    // Room: from the File button (or the live bar beside it) to the right edge, minus paddings.
-    let left = app.file_panel_right + if app.online_bar.1 { app.online_bar.0 } else { 0.0 };
-    let avail = (ctx.content_rect().width() - left - 20.0 - app.top_right_width - 15.0 - 30.0).max(150.0);
-
-    // Scroll so the active tab is visible.
-    let fits_from = |first: usize, upto: usize| -> bool {
-        widths[first..=upto].iter().sum::<f32>() + TAB_GAP * (upto - first) as f32 <= avail
-    };
-    let mut first = app.tab_scroll.min(n - 1);
-    if let Some(a) = active_vis {
-        if a < first {
-            first = a;
-        }
-        while first < a && !fits_from(first, a) {
-            first += 1;
-        }
-    }
-    // Mouse wheel over the tabs scrolls them.
-    if app.tabs_rect.is_positive() && ctx.pointer_hover_pos().is_some_and(|p| app.tabs_rect.contains(p)) {
-        let wheel = ctx.input(|i| i.smooth_scroll_delta.y + i.smooth_scroll_delta.x);
-        if wheel < -20.0 && first + 1 < n {
-            first += 1;
-        } else if wheel > 20.0 && first > 0 {
-            first -= 1;
-        }
-    }
-    // Don't leave empty space when scrolled.
-    while first > 0 && fits_from(first - 1, n - 1) {
-        first -= 1;
-    }
-    app.tab_scroll = first;
-
-    let mut shown = Vec::new();
-    let mut used = 0.0;
-    for i in first..n {
-        let w = widths[i] + if shown.is_empty() { 0.0 } else { TAB_GAP };
-        if used + w > avail && !shown.is_empty() {
-            break;
-        }
-        used += w;
-        shown.push(i);
-    }
-    let tex = backdrop(app, false);
-    let mut drag = app.tab_drag.take();
-    let area = egui::Area::new(egui::Id::unique("tabs")).anchor(Align2::RIGHT_TOP, [-15.0, 15.0]).show(ctx, |ui| {
-        ui.set_max_width(used + 30.0);
-        let bg = ui.painter().add(egui::Shape::Noop);
-        let frame = egui::Frame::NONE.inner_margin(egui::Margin::same(15)).show(ui, |ui| {
-            let strip = Strip { tabs: &tabs, names: &names, widths: &widths, shown: &shown, x_tex: &x_tex };
-            tab_strip(ui, strip, &mut drag, actions);
-        });
-        ui.painter().set(bg, glass(ctx, &tex, frame.response.rect, 25.0, theme::TABS_PANEL));
-    });
-    app.tab_drag = drag;
-    app.tabs_rect = area.response.rect;
-    app.tabs_panel_width = area.response.rect.width();
-}
-
-/// A tab is being dragged.
-pub struct TabDrag {
-    /// `TabInfo::id`
-    id: u64,
-    /// Where on the tab it's held (from its left edge).
-    grab: f32,
-    /// It last went on to a tab that wasn't in view.
-    moved: f64,
-}
-
-struct Strip<'a> {
-    tabs: &'a [TabInfo],
-    /// Shortened, and how wide those tabs are.
-    names: &'a [String],
-    widths: &'a [f32],
-    /// Which of them are in view.
-    shown: &'a [usize],
-    x_tex: &'a egui::TextureHandle,
-}
-
-/// The tabs in a row. One that's dragged follows the mouse and the others glide out of its way.
-fn tab_strip(ui: &mut egui::Ui, s: Strip, drag: &mut Option<TabDrag>, actions: &mut UiActions) {
-    let ctx = ui.ctx().clone();
-    let count = s.shown.len();
-    let hidden_right = s.shown.last().is_some_and(|&l| l + 1 < s.tabs.len());
-    let hidden_left = s.shown.first().is_some_and(|&f| f > 0);
-    // Where each one belongs (from the left edge of the row).
-    let mut place = Vec::with_capacity(count);
-    let mut used = 0.0;
-    for (k, &i) in s.shown.iter().enumerate() {
-        used += if k > 0 { TAB_GAP } else { 0.0 };
-        place.push(used);
-        used += s.widths[i];
-    }
-    let (row, _) = ui.allocate_exact_size(Vec2::new(used, theme::BTN_H), egui::Sense::hover());
-    let (pointer, down, time) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down(), i.time));
-    if !down {
-        *drag = None;
-    }
-    // The dragged one last: it's above the others.
-    let held = drag.as_ref().and_then(|d| s.shown.iter().position(|&i| s.tabs[i].id == d.id));
-    for k in (0..count).filter(|k| Some(*k) != held).chain(held) {
-        let i = s.shown[k];
-        let (t, w) = (&s.tabs[i], s.widths[i]);
-        let id = egui::Id::unique("board-tab").with(t.id);
-        let x = match (drag.as_mut().filter(|_| Some(k) == held), pointer) {
-            (Some(d), Some(p)) => {
-                let x = (p.x - d.grab - row.left()).clamp(0.0, (used - w).max(0.0));
-                let middle = |k: usize| place[k] + s.widths[s.shown[k]] * 0.5;
-                // Held at the end of the row: on to those that aren't in view, one by one.
-                let on = time - d.moved > 0.25;
-                let to = if k + 1 < count && x + w > middle(k + 1) {
-                    Some(i + 1)
-                } else if k > 0 && x < middle(k - 1) {
-                    Some(i - 1)
-                } else if k + 1 == count && hidden_right && on && p.x > row.right() - 10.0 {
-                    d.moved = time;
-                    Some(i + 1)
-                } else if k == 0 && hidden_left && on && p.x < row.left() + 10.0 {
-                    d.moved = time;
-                    Some(i - 1)
-                } else {
-                    None
-                };
-                actions.move_tab = to.map(|to| (t.slot, s.tabs[to].slot));
-                ctx.request_repaint();
-                ctx.animate_value_with_time(id.with("x"), x, 0.0) // it glides to its place from here
-            }
-            _ => ctx.animate_value_with_time(id.with("x"), place[k], 0.15),
-        };
-        let rect = Rect::from_min_size(row.min + Vec2::new(x, 0.0), Vec2::new(w, theme::BTN_H));
-        let body = ui.interact(rect, id, egui::Sense::click_and_drag());
-        // Second-to-last visible tab at 56 %, last at 20 % when more are hidden.
-        let fade = if !hidden_right || count < 3 || Some(k) == held {
-            1.0
-        } else if k == count - 1 {
-            0.2
-        } else if k == count - 2 {
-            0.56
-        } else {
-            1.0
-        };
-        let tab = board_tab(ui, body, &s.names[i], t.active, t.dirty, s.x_tex, fade);
-        if tab.body.drag_started_by(egui::PointerButton::Primary) && s.tabs.len() > 1 {
-            let from = ctx.input(|i| i.pointer.press_origin()).map_or(0.0, |p| p.x - rect.left());
-            *drag = Some(TabDrag { id: t.id, grab: from, moved: time });
-        }
-        if tab.close.clicked() || tab.body.middle_clicked() {
-            actions.close_tab = Some(t.slot);
-        } else if tab.body.clicked() && !t.active {
-            actions.switch_tab = Some(t.slot);
-        }
-        if drag.is_some() {
-            continue; // no tips in the way
-        }
-        let mut tip = match &t.path {
-            Some(p) => p.display().to_string(),
-            None => format!("Not saved yet ({}+S)", cmd_label()),
-        };
-        if t.saving {
-            tip.push_str("\nsaving…");
-        }
-        if t.dirty {
-            tip.push_str("\nunsaved changes");
-        }
-        tab.body.on_hover_text(tip);
-        tab.close.on_hover_text(format!("Close ({}+W)", cmd_label()));
-    }
-}
-
-/// Width of a tab with this (already shortened) name: 15 + name + 25 + x + 15.
-fn tab_width(ctx: &egui::Context, name: &str) -> f32 {
-    15.0 + galley(ctx, name, theme::rubik(16.0), theme::WHITE).size().x + 25.0 + theme::X_SIZE.x + 15.0
-}
-
 /// Shorten `text` with "…" so it fits in `max` points.
-fn elide(ctx: &egui::Context, text: &str, font: FontId, max: f32) -> String {
+pub(crate) fn elide(ctx: &egui::Context, text: &str, font: FontId, max: f32) -> String {
     if galley(ctx, text, font.clone(), theme::WHITE).size().x <= max {
         return text.to_string();
     }
@@ -866,45 +306,6 @@ fn elide(ctx: &egui::Context, text: &str, font: FontId, max: f32) -> String {
         }
     }
     "…".into()
-}
-
-struct TabResponse {
-    body: egui::Response,
-    close: egui::Response,
-}
-
-/// "Tab" component: 40 tall, rounded 10, name + close "x", 15 px padding, 25 px gap.
-/// Active (the showing board): dark-to-grey gradient, grey "x". Default: flat dark,
-/// white "x". Unsaved changes show a dot where the "x" is (the "x" comes back on hover).
-fn board_tab(ui: &mut egui::Ui, body: egui::Response, name: &str, active: bool, dirty: bool, x_tex: &egui::TextureHandle, opacity: f32) -> TabResponse {
-    let fade = |c: Color32| c.gamma_multiply(opacity);
-    let g = galley(ui.ctx(), name, theme::rubik(16.0), theme::WHITE);
-    let rect = body.rect;
-    let body_t = hover_t(ui.ctx(), &body);
-    let text_color = fade(if active { theme::WHITE } else { theme::lerp_color(theme::WHITE, Color32::WHITE, body_t) });
-    let x_rect = Rect::from_center_size(
-        Pos2::new(rect.right() - 15.0 - theme::X_SIZE.x * 0.5, rect.center().y),
-        theme::X_SIZE,
-    );
-    let close = ui.interact(x_rect.expand(6.0), body.id.with("close"), egui::Sense::click());
-
-    let p = ui.painter();
-    if active {
-        theme::rounded_vgradient(p, rect, 10.0, fade(theme::TAB_ACTIVE_TOP), fade(theme::TAB_ACTIVE_BOTTOM));
-    } else {
-        p.rect_filled(rect, 10.0, fade(theme::TAB_DEFAULT));
-    }
-    p.galley(Pos2::new(rect.left() + 15.0, rect.center().y - g.size().y * 0.5), g, text_color);
-
-    if dirty && !close.hovered() && !body.hovered() {
-        p.circle_filled(x_rect.center(), 3.5, fade(if active { theme::GREY } else { theme::WHITE }));
-    } else {
-        let close_t = hover_t(ui.ctx(), &close);
-        let rest = if active { theme::GREY } else { theme::WHITE };
-        let tint = theme::lerp_color(rest, Color32::WHITE, close_t);
-        theme::paint_icon(p, x_tex, x_rect, fade(tint));
-    }
-    TabResponse { body, close }
 }
 
 fn help_grid(ui: &mut egui::Ui, cmd: &str) {
@@ -928,7 +329,7 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         (format!("{cmd}+Z / {cmd}+Shift+Z"), "Undo / redo"),
         (format!("{cmd}+A / {cmd}+D"), "Select all / duplicate"),
         ("Delete".into(), "Delete selection"),
-        ("T".into(), "New note (or edit the selected note)"),
+        ("T".into(), "New note at the mouse (or edit the selected note)"),
         ("R".into(), "Storyboard frame: click to place it (Shift+click: several)"),
         (format!("{cmd}+drag a box"), "Select frames only"),
         ("B".into(), "Pen: Shift = straight line, Alt+click = pick its colour"),
@@ -969,6 +370,7 @@ fn cursor_icon(app: &App, over_hud: bool) -> CursorIcon {
         _ if app.tool.pen.is_some() && !over_hud => CursorIcon::None,
         _ if app.tool.pen.is_some() => CursorIcon::Default,
         _ if app.tool.frame || app.tool.comment => CursorIcon::Crosshair,
+        _ if app.tool.note && !over_hud => CursorIcon::Text,
         _ if app.link_at(app.cursor).is_some() || app.comment_link => CursorIcon::PointingHand,
         _ if let Some(typing) = app.comment_card_at(app.cursor) => if typing { CursorIcon::Text } else { CursorIcon::Default },
         _ => app.handle_at(app.cursor).or_else(|| app.crop_side_at(app.cursor)).map_or(CursorIcon::Default, side_icon),
@@ -1012,177 +414,6 @@ fn draw_video_badges(app: &App, ctx: &egui::Context, ppp: f64, visible: &[Item])
             painter.text(r.center(), Align2::CENTER_CENTER, "loading video…", FontId::proportional(13.0), Color32::GRAY);
         }
     }
-}
-
-/// Bottom of the window: the darkening strip (purple while downloading), the "Download
-/// media from socials" card (left), the zoom pill (centre), version + logo (right).
-/// Pause all, the zoom pill and the logo share one centre line, this far above the
-/// window's bottom edge.
-const BOTTOM_ROW: f32 = 35.0;
-
-/// One full breath of the purple download glow (half up, half down).
-const BREATH_SECS: f32 = 2.5;
-/// One breath of the red timeout strip.
-const TIMEOUT_BREATH: f32 = 1.6;
-
-fn draw_bottom(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
-    let screen = ctx.content_rect();
-
-    // Darkening strip, under everything else of the HUD. While downloading, the design's
-    // purple variant fades in on top of it.
-    let strip = Rect::from_min_max(Pos2::new(screen.left(), screen.bottom() - theme::STRIP_H), screen.max);
-    let painter = ctx.layer_painter(egui::LayerId::background());
-    let purple = if let Some(t0) = app.grab.busy_since {
-        (t0.elapsed().as_secs_f32() / 0.6).min(1.0)
-    } else if let Some(t0) = app.grab.idle_since {
-        1.0 - (t0.elapsed().as_secs_f32() / 0.9).min(1.0)
-    } else {
-        0.0
-    };
-    // Breathing while it's on: 1.25 s brighter, 1.25 s dimmer (55..100 %).
-    let breath = if purple > 0.0 {
-        let phase = (ctx.input(|i| i.time) as f32 / BREATH_SECS) * std::f32::consts::TAU;
-        0.775 + 0.225 * phase.cos()
-    } else {
-        1.0
-    };
-    let purple_glow = purple * breath;
-    // Resting: neutral dark. Downloading (design's variant 2): the bluish dark + purple.
-    let dark: Vec<(f32, Color32)> = theme::STRIP_DARK
-        .iter()
-        .zip(theme::STRIP_DOWNLOADING.iter())
-        .map(|(&(t, a), &(_, b))| (t, theme::lerp_color(a, b, purple)))
-        .collect();
-    theme::vgradient(&painter, strip, &dark);
-    let mut layers = vec![dark];
-    if purple > 0.0 {
-        let stops: Vec<(f32, Color32)> =
-            theme::STRIP_PURPLE.iter().map(|&(t, c)| (t, c.gamma_multiply(purple_glow))).collect();
-        theme::vgradient(&painter, strip, &stops);
-        layers.push(stops);
-        ctx.request_repaint(); // fading / breathing
-    }
-    // In timeout: red, breathing faster.
-    let red = timeout_shown(app, ctx);
-    if red > 0.0 {
-        let phase = (ctx.input(|i| i.time) as f32 / TIMEOUT_BREATH) * std::f32::consts::TAU;
-        let glow = red * (0.7 + 0.3 * phase.cos());
-        let stops: Vec<(f32, Color32)> = theme::STRIP_RED.iter().map(|&(t, c)| (t, c.gamma_multiply(glow))).collect();
-        theme::vgradient(&painter, strip, &stops);
-        layers.push(stops);
-    }
-    app.strip = (strip, layers);
-
-    // Centre bottom: the zoom pill, or "Stop following" while following someone.
-    let tex = backdrop(app, true);
-    let follow = follow_look(app, ctx);
-    let place = egui::vec2(0.0, -(BOTTOM_ROW - theme::BAR_H * 0.5));
-    if let Some((name, color, shown)) = &follow {
-        let on = app.follow.is_some();
-        egui::Area::new(egui::Id::unique("stop-following")).anchor(Align2::CENTER_BOTTOM, place).interactable(on).show(ctx, |ui| {
-            ui.multiply_opacity(*shown);
-            let dark = Color32::from_rgb(0x14, 0x12, 0x22);
-            let g = galley(ctx, format!("Stop following @{name}"), theme::rubik(13.0), dark);
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 30.0, theme::BAR_H), egui::Sense::click());
-            let fill = theme::lerp_color(*color, Color32::WHITE, hover_t(ctx, &resp) * 0.5);
-            ui.painter().rect_filled(rect, theme::BAR_H * 0.5, fill);
-            ui.painter().galley(rect.center() - g.size() * 0.5, g, dark);
-            if resp.on_hover_text("Or press Esc, or just move around yourself").clicked() {
-                actions.stop_following = true;
-            }
-        });
-    }
-    let zoom_shown = 1.0 - follow.map_or(0.0, |f| f.2);
-    egui::Area::new(egui::Id::unique("zoom")).anchor(Align2::CENTER_BOTTOM, place).interactable(zoom_shown >= 1.0).show(ctx, |ui| {
-        ui.multiply_opacity(zoom_shown);
-        let font = theme::rubik(14.0);
-        let num = galley(ctx, format!("{:.0}", app.camera.zoom * 100.0), font.clone(), theme::WHITE);
-        let pct = galley(ctx, "%", font.clone(), theme::GREY);
-        let pad = 17.862;
-        let gap = 2.0;
-        // Fixed width, sized for the widest possible number (max zoom is 6400 %: 4 digits),
-        // so the pill doesn't change size while zooming.
-        let widest = (0..10)
-            .map(|d| galley(ctx, d.to_string().repeat(4), font.clone(), theme::WHITE).size().x)
-            .fold(0.0, f32::max);
-        let w = pad * 2.0 + widest + gap + pct.size().x;
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, theme::BAR_H), egui::Sense::click());
-        let p = ui.painter();
-        let radius = theme::BAR_H * 0.5;
-        p.add(glass(ctx, &tex, rect, radius, Color32::TRANSPARENT));
-        // rgba(155,170,190,0.11) at the bottom (0.25 hovered) to nearly clear at the top.
-        let glow = (28.0 + 36.0 * hover_t(ctx, &resp)).round() as u8;
-        theme::rounded_vgradient(p, rect, radius, Color32::from_black_alpha(3), Color32::from_rgba_unmultiplied(155, 170, 190, glow));
-        p.rect_stroke(rect, radius, Stroke::new(1.0, theme::ZOOM_BORDER), StrokeKind::Inside);
-        // The number + "%" sit centred in the pill.
-        let x = rect.center().x - (num.size().x + gap + pct.size().x) * 0.5;
-        let y = rect.center().y;
-        let nw = num.size();
-        p.galley(Pos2::new(x, y - nw.y * 0.5), num, theme::WHITE);
-        p.galley(Pos2::new(x + nw.x + gap, y - pct.size().y * 0.5), pct, theme::GREY);
-
-        let mut tip = format!("Zoom · click to fit (F) · 0 = 100%\n{} items", app.board.len());
-        if !app.selection.is_empty() {
-            tip.push_str(&format!(" ({} selected)", app.selection.len()));
-        }
-        tip.push_str(&format!(
-            "\n{:.0} fps (capped at {:.0}) · slowest frame {:.0} ms",
-            app.fps,
-            crate::app::MAX_FPS,
-            app.worst_ms
-        ));
-        if resp.on_hover_text(tip).clicked() {
-            actions.fit = true;
-        }
-    });
-
-    // App update available: a lilac pill left of the version.
-    let update_label = match &app.updater.state {
-        crate::update::State::Available { version, .. } => Some(format!("Update to V{version}")),
-        crate::update::State::Downloading { .. } => {
-            ctx.request_repaint_after(Duration::from_millis(250));
-            Some(format!("Updating {:.0}%", app.updater.progress().unwrap_or(0.0) * 100.0))
-        }
-        crate::update::State::Installed => Some("Restarting…".into()),
-        _ => None,
-    };
-    if let Some(label) = update_label {
-        let ver_w = galley(ctx, concat!("V", env!("CARGO_PKG_VERSION")), theme::rubik(12.0), theme::GREY).size().x + 20.0;
-        let right = 16.0 + theme::LOGO_SIZE.x + 15.0 + ver_w + 6.0;
-        let clickable = matches!(app.updater.state, crate::update::State::Available { .. });
-        egui::Area::new(egui::Id::unique("update-pill"))
-            .anchor(Align2::RIGHT_BOTTOM, [-right, -(BOTTOM_ROW - theme::BAR_H * 0.5)])
-            .show(ctx, |ui| {
-                let g = galley(ctx, label, theme::rubik(13.0), Color32::from_rgb(0x14, 0x12, 0x22));
-                let sense = if clickable { egui::Sense::click() } else { egui::Sense::hover() };
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 26.0, theme::BAR_H), sense);
-                let t = hover_t(ctx, &resp);
-                ui.painter().rect_filled(rect, theme::BAR_H * 0.5, theme::lerp_color(theme::LILAC, Color32::WHITE, t));
-                ui.painter().galley(rect.center() - g.size() * 0.5, g, Color32::from_rgb(0x14, 0x12, 0x22));
-                if clickable
-                    && resp.on_hover_text("Download the new version and restart (you'll be asked to save first)").clicked()
-                {
-                    actions.update = true;
-                }
-            });
-    }
-
-    // Version + logo (bottom right).
-    let logo = theme::Icons::get(&mut app.icons, ctx).logo.clone();
-    egui::Area::new(egui::Id::unique("logo"))
-        .anchor(Align2::RIGHT_BOTTOM, [-16.0, -(BOTTOM_ROW - theme::BAR_H * 0.5)])
-        .interactable(false)
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                let g = galley(ctx, concat!("V", env!("CARGO_PKG_VERSION")), theme::rubik(12.0), theme::GREY);
-                let (r, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 20.0, theme::BAR_H), egui::Sense::hover());
-                ui.painter().galley(r.center() - g.size() * 0.5, g, theme::GREY);
-                ui.add_space(15.0);
-                let (r, _) = ui.allocate_exact_size(Vec2::new(theme::LOGO_SIZE.x, theme::BAR_H), egui::Sense::hover());
-                theme::paint_icon(ui.painter(), &logo, Rect::from_center_size(r.center(), theme::LOGO_SIZE), Color32::WHITE);
-            });
-        });
 }
 
 /// What's going on in the background (saving, loading, proxies, ffmpeg).
@@ -1241,14 +472,14 @@ fn work_notes(app: &App) -> (Vec<String>, Option<String>) {
     (notes, ff_missing)
 }
 
-/// The notification area, centred above the zoom pill: just text, no box (the design's
-/// area is a place, not a box). Status messages (5 s) and background work, one per line.
-fn draw_notification(app: &App, ctx: &egui::Context) {
+/// Above the toolbar: status messages (5 s) and background work.
+fn draw_notification(app: &App, ctx: &egui::Context, actions: &mut UiActions) {
     let mut lines: Vec<(String, Color32)> = Vec::new();
     if let Some((msg, t)) = &app.status
-        && t.elapsed() < Duration::from_secs(5) {
-            lines.push((msg.clone(), theme::LILAC));
-        }
+        && t.elapsed() < Duration::from_secs(5)
+    {
+        lines.push((msg.clone(), theme::LILAC));
+    }
     let (notes, ff_missing) = work_notes(app);
     if let Some(m) = ff_missing {
         lines.push((m, Color32::from_rgb(0xff, 0x80, 0x60)));
@@ -1257,34 +488,7 @@ fn draw_notification(app: &App, ctx: &egui::Context) {
         lines.push((notes.join(" · "), theme::LILAC.gamma_multiply(0.7)));
         ctx.request_repaint_after(Duration::from_millis(250)); // counts change as work finishes
     }
-    if lines.is_empty() {
-        return;
-    }
-    let max_w = (ctx.content_rect().width() - 80.0).clamp(300.0, 900.0);
-    let galleys: Vec<_> =
-        lines.into_iter().map(|(t, c)| ctx.fonts_mut(|f| f.layout(t, theme::rubik(14.0), c, max_w))).collect();
-    let w = galleys.iter().map(|g| g.size().x).fold(0.0, f32::max);
-    let h: f32 = galleys.iter().map(|g| g.size().y).sum::<f32>() + 4.0 * (galleys.len() - 1) as f32;
-    egui::Area::new(egui::Id::unique("notification"))
-        .anchor(Align2::CENTER_BOTTOM, [0.0, -(BOTTOM_ROW + theme::BAR_H * 0.5 + 12.0)])
-        .interactable(false)
-        .show(ctx, |ui| {
-            ui.set_max_width(max_w); // areas start from last frame's size; don't squeeze the text
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
-            let mut y = rect.top();
-            for g in galleys {
-                let x = rect.center().x - g.size().x * 0.5;
-                let gh = g.size().y;
-                ui.painter().galley(Pos2::new(x, y), g, theme::LILAC);
-                y += gh + 4.0;
-            }
-        });
-}
-
-/// Last two folder names (e.g. "ELMNTL_WORKS\Boards") so long paths don't stretch the menu.
-fn short_folder(folder: &str) -> String {
-    let parts: Vec<&str> = folder.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
-    if parts.len() <= 2 { folder.to_string() } else { format!("...\\{}", parts[parts.len() - 2..].join("\\")) }
+    hud::draw_messages(app, ctx, lines, actions);
 }
 
 /// The snapping guides of the drag going on (`snap.rs`): thin lines across what lines up.
@@ -1346,7 +550,7 @@ fn draw_selection_overlay(app: &mut App, ctx: &egui::Context, ppp: f64) {
 }
 
 // ---------------------------------------------------------------------------
-// Storyboard: frames, tools, note colours
+// Storyboard: frames, note colours
 // ---------------------------------------------------------------------------
 
 /// The frames' numbers, and where the frame tool would put the next one.
@@ -1370,198 +574,8 @@ fn draw_frames(app: &App, ctx: &egui::Context, ppp: f64) {
     }
 }
 
-type ToolIcon<'a> = &'a dyn Fn(&egui::Painter, Pos2, Color32);
-
-fn tool_button(ui: &mut egui::Ui, rect: Rect, name: &str, on: bool, tip: &str, icon: ToolIcon) -> bool {
-    let resp = ui.interact(rect, egui::Id::unique(("tool", name)), egui::Sense::click());
-    let t = hover_t(ui.ctx(), &resp);
-    let p = ui.painter();
-    if on {
-        p.rect_filled(rect.shrink(4.0), 8.0, theme::TAB_ACTIVE_BOTTOM);
-    } else if t > 0.0 {
-        p.rect_filled(rect.shrink(4.0), 8.0, theme::BUTTON_FILL.gamma_multiply(1.6 * t));
-    }
-    icon(p, rect.center(), if on { theme::LILAC } else { theme::lerp_color(theme::GREY, theme::WHITE, t) });
-    resp.on_hover_text(tip).clicked()
-}
-
-/// On the left: a button that opens and closes the storyboard tools under it.
-fn draw_tools(app: &mut App, ctx: &egui::Context) {
-    const B: f32 = theme::BTN_H;
-    let tex = backdrop(app, true);
-    let open = ctx.animate_bool_with_time(egui::Id::unique("tools-open"), app.prefs.tools, 0.16);
-    let at = Pos2::new(29.0, (ctx.content_rect().center().y - 1.5 * B).round().max(90.0));
-    egui::Area::new(egui::Id::unique("tools")).fixed_pos(at).show(ctx, |ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(B, B + 8.0 * B * open), egui::Sense::click());
-        ui.painter().add(glass(ctx, &tex, rect, 10.0, theme::BUTTON_GLASS));
-        let cell = |i: f32| Rect::from_min_size(rect.min + Vec2::new(0.0, i * B), Vec2::splat(B));
-        let tip = if app.prefs.tools { "Hide the storyboard tools" } else { "Storyboard tools" };
-        let sheets = |p: &egui::Painter, c: Pos2, col: Color32| {
-            for (x, y) in [(-5.0, -4.0), (5.0, -4.0), (-5.0, 4.0), (5.0, 4.0)] {
-                let r = Rect::from_center_size(c + Vec2::new(x, y), Vec2::new(7.0, 5.0));
-                p.rect_stroke(r, 1.0, Stroke::new(1.3, col), StrokeKind::Middle);
-            }
-        };
-        if tool_button(ui, cell(0.0), "toggle", false, tip, &sheets) {
-            app.show_tools(!app.prefs.tools);
-            app.tool.frame = false;
-        }
-        if open < 1.0 {
-            return;
-        }
-        let arrow = |p: &egui::Painter, c: Pos2, col: Color32| {
-            let at = |x: f32, y: f32| c + Vec2::new(x, y);
-            p.add(egui::Shape::closed_line(vec![at(-4.5, -7.0), at(-4.5, 6.5), at(-0.9, 3.0), at(5.5, 3.0)], Stroke::new(1.4, col)));
-        };
-        let normal = !app.tool.frame && app.tool.pen.is_none() && !app.tool.comment;
-        if tool_button(ui, cell(1.0), "select", normal, "Select and move (V)", &arrow) {
-            app.set_frame_tool(false);
-            app.set_pen(None);
-            app.set_comment_tool(false);
-        }
-        let sheet = |p: &egui::Painter, c: Pos2, col: Color32| {
-            p.rect_stroke(Rect::from_center_size(c, Vec2::new(18.0, 11.0)), 1.0, Stroke::new(1.5, col), StrokeKind::Middle);
-        };
-        if tool_button(ui, cell(2.0), "frame", app.tool.frame, "Frame, 1920 x 1080 (R). Shift+click places several", &sheet) {
-            app.set_frame_tool(!app.tool.frame);
-        }
-        let ink = rgb32(app.prefs.pen_color);
-        let pen = move |p: &egui::Painter, c: Pos2, col: Color32| {
-            let at = |x: f32, y: f32| c + Vec2::new(x, y);
-            p.add(egui::Shape::closed_line(vec![at(-6.5, 6.5), at(-6.0, 3.0), at(3.5, -6.5), at(6.5, -3.5), at(-3.0, 6.0)], Stroke::new(1.3, col)));
-            p.circle_filled(at(6.0, 6.0), 2.6, ink);
-        };
-        let on = app.tool.pen == Some(Pen::Draw);
-        if tool_button(ui, cell(3.0), "pen", on, "Pen (B). Ctrl+scroll = size, Shift = straight line, Alt+click = pick a colour", &pen) {
-            app.set_pen(if on { None } else { Some(Pen::Draw) });
-        }
-        let eraser = |p: &egui::Painter, c: Pos2, col: Color32| {
-            let at = |x: f32, y: f32| c + Vec2::new(x, y);
-            p.add(egui::Shape::closed_line(vec![at(-7.0, 2.0), at(1.0, -6.0), at(7.0, 0.0), at(-1.0, 8.0)], Stroke::new(1.3, col)));
-            p.line_segment([at(-3.0, -2.0), at(3.0, 4.0)], Stroke::new(1.3, col));
-        };
-        let on = app.tool.pen == Some(Pen::Erase);
-        if tool_button(ui, cell(4.0), "eraser", on, "Eraser (E): takes away whole lines. Ctrl+scroll = size", &eraser) {
-            app.set_pen(if on { None } else { Some(Pen::Erase) });
-        }
-        let square = |p: &egui::Painter, c: Pos2, col: Color32| {
-            p.rect_stroke(Rect::from_center_size(c, Vec2::splat(13.0)), 3.0, Stroke::new(1.4, col), StrokeKind::Middle);
-        };
-        let circle = |p: &egui::Painter, c: Pos2, col: Color32| {
-            p.circle_stroke(c, 7.0, Stroke::new(1.4, col));
-        };
-        let arrow_icon = |p: &egui::Painter, c: Pos2, col: Color32| {
-            let at = |x: f32, y: f32| c + Vec2::new(x, y);
-            let s = Stroke::new(1.4, col);
-            p.line_segment([at(-6.0, 6.0), at(6.0, -6.0)], s);
-            p.add(egui::Shape::line(vec![at(-0.5, -6.0), at(6.0, -6.0), at(6.0, 0.5)], s));
-        };
-        for (i, (pen, name, tip, icon)) in [
-            (Pen::Rect, "rect", "Rectangle (Shift+R). Ctrl+scroll = rounder corners, Shift = square", &square as ToolIcon),
-            (Pen::Ellipse, "ellipse", "Circle (O). Shift = perfectly round", &circle),
-            (Pen::Arrow, "arrow", "Arrow (L). Ctrl+scroll = thickness, Shift = straight", &arrow_icon),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let on = app.tool.pen == Some(pen);
-            if tool_button(ui, cell(5.0 + i as f32), name, on, tip, icon) {
-                app.set_pen(if on { None } else { Some(pen) });
-            }
-        }
-        let bubble = |p: &egui::Painter, c: Pos2, col: Color32| {
-            let at = |x: f32, y: f32| c + Vec2::new(x, y);
-            let s = Stroke::new(1.3, col);
-            p.add(egui::Shape::closed_line(vec![at(-7.0, -6.0), at(7.0, -6.0), at(7.0, 3.5), at(-1.0, 3.5), at(-5.0, 7.0), at(-5.0, 3.5), at(-7.0, 3.5)], s));
-        };
-        let on = app.tool.comment;
-        if tool_button(ui, cell(8.0), "comment", on, "Comment (C): drag a box over what it's about", &bubble) {
-            app.set_comment_tool(!on);
-        }
-    });
-}
-
-fn rgb32([r, g, b]: [u8; 3]) -> Color32 {
+pub(crate) fn rgb32([r, g, b]: [u8; 3]) -> Color32 {
     Color32::from_rgb(r, g, b)
-}
-
-/// Beside the tool strip while the pen is on: its colours, your own one, and its size.
-fn draw_pen_colors(app: &mut App, ctx: &egui::Context) {
-    const B: f32 = theme::BTN_H;
-    const STEP: f32 = 24.0;
-    if !app.tool.pen.is_some_and(Pen::draws) || !app.prefs.tools {
-        return;
-    }
-    let strip = Pos2::new(29.0, (ctx.content_rect().center().y - 1.5 * B).round().max(90.0));
-    let n = crate::draw::COLORS.len() as f32 + 1.0;
-    let size = Vec2::new(n * STEP + 10.0 + 52.0, B);
-    let at = Pos2::new(strip.x + B + 8.0, strip.y + 3.0 * B);
-    let rect = Rect::from_min_size(at, size);
-    let tex = backdrop(app, true);
-    let now = app.prefs.pen_color;
-    egui::Area::new(egui::Id::unique("pen-colors")).fixed_pos(at).show(ctx, |ui| {
-        ui.allocate_exact_size(size, egui::Sense::click());
-        ui.painter().add(glass(ctx, &tex, rect, 10.0, theme::BUTTON_GLASS));
-        let center = |i: f32| Pos2::new(rect.left() + 5.0 + STEP * (i + 0.5), rect.center().y);
-        for (i, c) in crate::draw::COLORS.into_iter().enumerate() {
-            let at = center(i as f32);
-            let resp = ui.interact(Rect::from_center_size(at, Vec2::new(STEP, B)), egui::Id::unique(("pen-color", i)), egui::Sense::click());
-            let t = hover_t(ctx, &resp);
-            let p = ui.painter();
-            p.circle(at, 6.5 + t, rgb32(c), Stroke::new(1.0, Color32::from_white_alpha(40)));
-            if c == now {
-                p.circle_stroke(at, 9.5, Stroke::new(1.5, theme::LILAC));
-            }
-            if resp.on_hover_text(format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])).clicked() {
-                app.set_pen_color(c);
-            }
-        }
-        // Your own colour (Alt+click on anything picks one too): a colour wheel, opens a picker.
-        let at = center(n - 1.0);
-        let resp = ui.interact(Rect::from_center_size(at, Vec2::new(STEP, B)), egui::Id::unique("pen-own"), egui::Sense::click());
-        let t = hover_t(ctx, &resp);
-        let p = ui.painter();
-        let r = 6.5 + t;
-        for i in 0..12 {
-            let a = |k: f32| (i as f32 + k) / 12.0 * std::f32::consts::TAU;
-            let hue = egui::ecolor::Hsva::new(i as f32 / 12.0, 0.75, 1.0, 1.0);
-            let pts = vec![at, at + Vec2::angled(a(0.0)) * r, at + Vec2::angled(a(0.5)) * r, at + Vec2::angled(a(1.05)) * r];
-            p.add(egui::Shape::convex_polygon(pts, Color32::from(hue), Stroke::NONE));
-        }
-        if !crate::draw::COLORS.contains(&now) {
-            p.circle_filled(at, 3.5, rgb32(now));
-            p.circle_stroke(at, 9.5, Stroke::new(1.5, theme::LILAC));
-        }
-        let open_id = egui::Id::unique("pen-own-open");
-        let mut open = ctx.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
-        let resp = resp.on_hover_text("Your own colour. Alt+click picks one from the screen");
-        if resp.clicked() {
-            open = !open;
-        }
-        if open {
-            let mut c = rgb32(now);
-            let area = egui::Area::new(egui::Id::unique("pen-own-picker")).fixed_pos(Pos2::new(at.x - 20.0, rect.bottom() + 8.0)).order(egui::Order::Foreground);
-            let shown = area.show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque))
-            });
-            if shown.inner.inner {
-                app.set_pen_color([c.r(), c.g(), c.b()]);
-            }
-            // A click anywhere else closes it.
-            let away = ctx.input(|i| i.pointer.any_pressed()) && !shown.response.contains_pointer() && !resp.contains_pointer();
-            if away {
-                open = false;
-            }
-        }
-        ctx.data_mut(|d| d.insert_temp(open_id, open));
-        let label = match app.tool.pen {
-            Some(Pen::Arrow) => format!("{:.0} px", app.prefs.shape_size),
-            Some(Pen::Rect) => format!("round {:.0}", app.prefs.shape_round),
-            Some(Pen::Ellipse) => String::new(),
-            _ => format!("{:.0} px", app.prefs.pen_size),
-        };
-        ui.painter().text(Pos2::new(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, label, theme::rubik(13.0), theme::GREY);
-    });
 }
 
 /// With the pen or eraser: a circle as big as it is, instead of the mouse pointer (under the panels).
@@ -1605,7 +619,7 @@ fn draw_note_colors(app: &mut App, ctx: &egui::Context, ppp: f64) {
     let size = Vec2::new(notes::COLORS.len() as f32 * STEP + 10.0, H);
     let above = a.y - 12.0 - H;
     let y = if above >= screen.top() + 8.0 { above } else { b.y + 12.0 };
-    let at = Pos2::new(a.x.clamp(8.0, (screen.right() - size.x - 8.0).max(8.0)), y.clamp(8.0, (screen.bottom() - H - 8.0).max(8.0)));
+    let at = Pos2::new(a.x.clamp(8.0, (screen.right() - size.x - 8.0).max(8.0)), y.clamp(8.0, (screen.bottom() - hud::DOCK_H - H - 8.0).max(8.0)));
     let rect = Rect::from_min_size(at, size);
     app.note_colors = rect;
     let tex = backdrop(app, true);
@@ -1760,8 +774,8 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
     if !screen.intersects(Rect::from_min_max(tl, br)) {
         return; // (it would stick to the window's edge, far from its clip)
     }
-    // No room below: it stays in the window, over the clip.
-    let y = (br.y + 8.0).min(screen.bottom() - bar_h - 8.0).max(screen.top() + 8.0);
+    // No room below: it stays in the window, over the clip and above the toolbar.
+    let y = (br.y + 8.0).min(screen.bottom() - hud::DOCK_H - bar_h - 8.0).max(screen.top() + 8.0);
 
     egui::Area::new(egui::Id::unique("playback-bar")).fixed_pos(Pos2::new(x, y)).constrain(false).order(egui::Order::Foreground).show(
         ctx,
@@ -1834,9 +848,9 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
         Pos2::new(br.x - label_w, tl.y - theme::BTN_H - 8.0)
     };
     let x = pos.x.min(screen.right() - label_w - 8.0).max(screen.left() + 8.0);
-    // (In the corner: below the board's menu, not on it.)
-    let top = if x + label_w > screen.right() - 160.0 { 94.0 } else { 8.0 };
-    let pos = Pos2::new(x, pos.y.min(screen.bottom() - theme::BTN_H - 8.0).max(screen.top() + top));
+    // (In the corner: below the menu and the live bar, not on them.)
+    let top = if x < app.hud.top_left + 8.0 { hud::TOP_H } else { 8.0 };
+    let pos = Pos2::new(x, pos.y.min(screen.bottom() - hud::DOCK_H - theme::BTN_H - 8.0).max(screen.top() + top));
     egui::Area::new(egui::Id::unique("crop-button")).fixed_pos(pos).constrain(false).order(egui::Order::Foreground).show(ctx, |ui| {
         ui.multiply_opacity(shown);
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -2317,7 +1331,7 @@ pub(crate) fn ink_on(c: Color32) -> Color32 {
 }
 
 /// Who we're following (or just were): name, colour, and how visible that is (it fades).
-fn follow_look(app: &App, ctx: &egui::Context) -> Option<(String, Color32, f32)> {
+pub(crate) fn follow_look(app: &App, ctx: &egui::Context) -> Option<(String, Color32, f32)> {
     let id = egui::Id::unique("follow-look");
     let now = app.follow.as_ref().map(|f| (f.name.clone(), f.color));
     let shown = ctx.animate_bool_with_time(id.with("fade"), now.is_some(), 0.18);
@@ -2342,7 +1356,7 @@ fn draw_follow_frame(app: &App, ctx: &egui::Context) {
 }
 
 /// How much of a timeout shows (it fades in and out); keeps the frames coming meanwhile.
-fn timeout_shown(app: &App, ctx: &egui::Context) -> f32 {
+pub(crate) fn timeout_shown(app: &App, ctx: &egui::Context) -> f32 {
     let on = app.timed_out().is_some();
     let shown = ctx.animate_bool_with_time(egui::Id::unique("timeout-look"), on, 0.25);
     if shown > 0.0 {
@@ -2352,7 +1366,7 @@ fn timeout_shown(app: &App, ctx: &egui::Context) -> f32 {
 }
 
 /// In timeout (`app/timeout.rs`): a red frame around the window and "TIMEOUT" with the
-/// seconds left in the middle (the strip at the bottom breathes red, `draw_bottom`).
+/// seconds left in the middle (the strip at the bottom breathes red, `hud::draw_glow`).
 fn draw_timeout(app: &App, ctx: &egui::Context) {
     let shown = timeout_shown(app, ctx);
     if shown <= 0.0 {
@@ -2419,9 +1433,6 @@ pub(crate) fn bar_button(ui: &mut egui::Ui, label: &str, accent: bool) -> egui::
     resp
 }
 
-/// People in the online bar; more are only counted.
-const SHOWN_PEERS: usize = 10;
-
 /// Like `bar_button`, for deleting: turns red under the mouse (half see-through red, red text).
 pub(crate) fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     const RED: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
@@ -2465,148 +1476,6 @@ pub(crate) fn size_text(bytes: u64) -> String {
         mb if mb > 0.0 => format!("{:.0} KB", (mb * 1000.0).max(1.0)),
         _ => "empty".to_string(),
     }
-}
-
-/// Beside the File button while the showing board is online: state, who's here, and its actions.
-/// Under it when the window is too narrow for the bar and some tabs.
-fn draw_online_bar(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
-    use crate::app::Link;
-    let Some(on) = app.online_here() else {
-        app.online_bar = (0.0, true);
-        return;
-    };
-    let tex = backdrop(app, true);
-    let time = ctx.input(|i| i.time) as f32;
-    let live = on.link == Link::Live;
-    let waiting = on.auto && !live;
-    let server_off = waiting && on.local && !app.studios.iter().any(|s| s.local && s.live());
-    let copy = |what: &str| match on.changes {
-        0 => what.to_string(),
-        1 => format!("{what} · 1 change"),
-        n => format!("{what} · {n} changes"),
-    };
-    let (dot, label) = if live {
-        (theme::LILAC, "Live".to_string())
-    } else if server_off {
-        (theme::GREY, copy("Server is off"))
-    } else if waiting {
-        ctx.request_repaint();
-        let t = if on.ever_live { copy("Reconnecting…") } else { copy("Connecting…") };
-        (theme::LILAC.gamma_multiply(0.45 + 0.4 * (time * 3.0).sin().abs()), t)
-    } else {
-        (theme::GREY, copy("Offline copy"))
-    };
-    let reason = match &on.link {
-        Link::Offline(r) => Some(r.clone()),
-        _ => None,
-    };
-    // Not by choice: say why without hovering.
-    let why = reason.clone().filter(|_| !on.auto && !on.by_choice);
-    let now = std::time::Instant::now();
-    let peers: Vec<(u32, String, Color32, bool)> =
-        on.peers.iter().map(|(id, p)| (*id, p.name.clone(), p.color, p.timeout_until.is_some_and(|t| t > now))).collect();
-    let host = on.local; // (only the host can give a timeout)
-    let right_alt = app.right_alt && host;
-    let old_copy = on.old_copy();
-    let following = app.follow.as_ref().map(|f| f.peer);
-    let link = live.then(|| (on.addr.clone(), on.code.clone()));
-
-    let beside = app.file_panel_right + 12.0;
-    let fits = beside + app.online_bar.0 + TABS_LEAST < ctx.content_rect().width();
-    let at = if fits { Pos2::new(beside, 30.0) } else { Pos2::new(29.0, 82.0) };
-    let area = egui::Area::new(egui::Id::unique("online-bar")).fixed_pos(at).show(ctx, |ui| {
-        ui.set_max_width(1000.0); // areas start from last frame's size; don't wrap
-        let bg = ui.painter().add(egui::Shape::Noop);
-        let frame = egui::Frame::NONE.inner_margin(egui::Margin { left: 14, right: 6, top: 6, bottom: 6 }).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
-            ui.horizontal(|ui| {
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(10.0, 28.0), egui::Sense::hover());
-                ui.painter().circle_filled(r.center(), 4.0, dot);
-                let state = ui.label(egui::RichText::new(label).font(theme::rubik(14.0)).color(theme::WHITE));
-                if let Some(r) = &reason {
-                    resp.on_hover_text(r.as_str());
-                    state.on_hover_text(r.as_str());
-                }
-                if let Some(w) = &why {
-                    ui.label(egui::RichText::new(w.as_str()).font(theme::rubik(13.0)).color(theme::GREY));
-                }
-                if !peers.is_empty() {
-                    ui.add_space(4.0);
-                    for (id, name, color, timed_out) in peers.iter().take(SHOWN_PEERS) {
-                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::click());
-                        let t = hover_t(ctx, &resp);
-                        let followed = following == Some(*id);
-                        let ring = if followed { 1.0 } else { t };
-                        if *timed_out {
-                            ui.painter().circle_stroke(r.center(), 13.0, Stroke::new(2.0, theme::TIMEOUT_RED));
-                            ctx.request_repaint_after(std::time::Duration::from_millis(500)); // (to take it off)
-                        } else if ring > 0.0 {
-                            let c = if right_alt { theme::TIMEOUT_RED } else { Color32::WHITE };
-                            ui.painter().circle_stroke(r.center(), 12.5, Stroke::new(1.5, c.gamma_multiply(ring)));
-                        }
-                        ui.painter().circle_filled(r.center(), 11.0, *color);
-                        let initial: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, initial, theme::rubik(12.0), ink_on(*color));
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let tip = if *timed_out {
-                            format!("{name} is in timeout")
-                        } else if followed {
-                            format!("Stop following {name}")
-                        } else {
-                            let mut tip = format!("{name}: click to follow them and see what they see");
-                            if host {
-                                tip += &format!("\nRight Alt + click: timeout ({} s)", crate::online::proto::TIMEOUT_SECS);
-                            }
-                            tip
-                        };
-                        if resp.on_hover_text(tip).clicked() {
-                            if right_alt {
-                                actions.timeout_peer = Some(*id);
-                            } else {
-                                actions.go_to_peer = Some(*id);
-                            }
-                        }
-                    }
-                    if peers.len() > SHOWN_PEERS {
-                        ui.label(egui::RichText::new(format!("+{}", peers.len() - SHOWN_PEERS)).font(theme::rubik(13.0)).color(theme::GREY));
-                    }
-                }
-                ui.add_space(4.0);
-                if live || waiting {
-                    if server_off && bar_button(ui, "Start server", true).clicked() {
-                        actions.start_server = true;
-                    }
-                    if let Some((addr, code)) = &link
-                        && bar_button(ui, "Copy link", false).on_hover_text("The studio link: teammates paste it once").clicked()
-                    {
-                        actions.copy_link = Some(app.studio_link(addr, code));
-                    }
-                    if bar_button(ui, "Disconnect", false)
-                        .on_hover_text("Keep working on your own copy; push your changes to the live board later")
-                        .clicked()
-                    {
-                        actions.leave_online = true;
-                    }
-                } else {
-                    if !old_copy
-                        && bar_button(ui, "Push update to main", true)
-                            .on_hover_text("Connect again and add your changes to the live board")
-                            .clicked()
-                    {
-                        actions.push_online = true;
-                    }
-                    if bar_button(ui, "Save local copy", false)
-                        .on_hover_text("Save your version as a normal .elmb board (nothing goes to the server)")
-                        .clicked()
-                    {
-                        actions.save_local_copy = true;
-                    }
-                }
-            });
-        });
-        ui.painter().set(bg, glass(ctx, &tex, frame.response.rect, 12.0, theme::FILE_PANEL));
-    });
-    app.online_bar = (area.response.rect.width(), fits);
 }
 
 /// An .elmb that was shared was opened: the live board is the current version.
@@ -2889,97 +1758,4 @@ fn draw_join(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Real mouse input on the tabs, without a window.
-    struct Clicks {
-        ctx: egui::Context,
-        time: f64,
-        tabs: Vec<TabInfo>,
-        drag: Option<TabDrag>,
-        clicked: Option<usize>,
-    }
-
-    impl Clicks {
-        fn frame(&mut self, events: Vec<egui::Event>) {
-            self.time += 0.02;
-            let raw = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
-                time: Some(self.time),
-                events,
-                ..Default::default()
-            };
-            let mut actions = UiActions::default();
-            let mut out = self.ctx.run_ui(raw, |ui| {
-                let names: Vec<String> = self.tabs.iter().map(|t| t.name.clone()).collect();
-                let widths = vec![100.0; names.len()];
-                let shown: Vec<usize> = (0..names.len()).collect();
-                let x = ui.ctx().load_texture("x", egui::ColorImage::example(), Default::default());
-                egui::Area::new(egui::Id::unique("tabs")).fixed_pos(Pos2::new(50.0, 20.0)).show(ui.ctx(), |ui| {
-                    let strip = Strip { tabs: &self.tabs, names: &names, widths: &widths, shown: &shown, x_tex: &x };
-                    tab_strip(ui, strip, &mut self.drag, &mut actions);
-                });
-            });
-            out.textures_delta.clear();
-            self.clicked = self.clicked.or(actions.switch_tab);
-            if let Some((from, to)) = actions.move_tab {
-                let t = self.tabs.remove(from);
-                self.tabs.insert(to, t);
-                (0..).zip(&mut self.tabs).for_each(|(i, t)| t.slot = i);
-            }
-        }
-
-        fn button(&mut self, x: f32, pressed: bool) {
-            let pos = Pos2::new(x, 40.0);
-            self.frame(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
-        }
-
-        fn drag(&mut self, from: f32, to: f32) {
-            self.frame(vec![egui::Event::PointerMoved(Pos2::new(from, 40.0))]);
-            self.button(from, true);
-            for i in 1..=20 {
-                self.frame(vec![egui::Event::PointerMoved(Pos2::new(from + (to - from) * i as f32 / 20.0, 40.0))]);
-            }
-            self.button(to, false);
-            self.frame(vec![]);
-            assert!(self.drag.is_none());
-        }
-
-        fn order(&self) -> String {
-            self.tabs.iter().map(|t| t.name.as_str()).collect()
-        }
-    }
-
-    #[test]
-    fn tabs_are_dragged_like_in_a_browser() {
-        let ctx = egui::Context::default();
-        theme::install_fonts(&ctx);
-        let tab = |slot: usize, name: &str| TabInfo {
-            slot,
-            id: slot as u64 + 10,
-            name: name.into(),
-            dirty: false,
-            active: slot == 0,
-            saving: false,
-            path: None,
-            team: true,
-        };
-        let tabs = ["a", "b", "c", "d"].iter().enumerate().map(|(i, n)| tab(i, n)).collect();
-        let mut ui = Clicks { ctx, time: 0.0, tabs, drag: None, clicked: None };
-        for _ in 0..3 {
-            ui.frame(vec![]);
-        }
-        // Tabs are 100 wide with 10 between them, from x = 50 on.
-        ui.drag(80.0, 190.0);
-        assert_eq!(ui.order(), "bacd");
-        ui.drag(80.0, 900.0); // past the end
-        assert_eq!(ui.order(), "acdb");
-        ui.drag(410.0, 180.0);
-        assert_eq!(ui.order(), "abcd");
-        ui.drag(80.0, 100.0); // not far enough
-        assert_eq!((ui.order(), ui.clicked), ("abcd".to_string(), None));
-        // A click still switches.
-        ui.button(190.0, true);
-        ui.button(190.0, false);
-        assert_eq!(ui.clicked, Some(1));
-    }
 }

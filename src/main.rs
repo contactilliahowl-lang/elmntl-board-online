@@ -28,6 +28,7 @@ mod ffmpeg;
 mod frames;
 mod gpu;
 mod grab;
+mod hud;
 mod grab_setup;
 mod inbox;
 mod logfile;

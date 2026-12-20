@@ -256,18 +256,12 @@ pub struct App {
     pub tab_scroll: usize,
     /// Open files + active tab last written to session.json (rewritten when it changes).
     session_sig: String,
-    /// Width of the top-right status/Pause-all group (tabs stop before it).
-    pub top_right_width: f32,
-    /// Right edge of the File panel, and the tabs container (last frame), for HUD layout.
-    pub file_panel_right: f32,
+    /// Menu, toolbar and sidebar: what's open (`hud.rs`).
+    pub hud: crate::hud::Hud,
     /// The colour circles above a note (nothing: not there).
     pub note_colors: egui::Rect,
-    pub tabs_panel_width: f32,
-    pub tabs_rect: egui::Rect,
     /// The tab that's being dragged.
-    pub tab_drag: Option<ui::TabDrag>,
-    /// Width of the live bar, and whether it's beside the File button (or under it: no room).
-    pub online_bar: (f32, bool),
+    pub tab_drag: Option<crate::hud::TabDrag>,
     /// Recently opened/saved boards, newest first ("Recent" menu).
     pub recent: Vec<PathBuf>,
     /// Open "Save / Don't Save / Cancel" dialog: what to do after, and its answer.
@@ -283,8 +277,6 @@ pub struct App {
 
     pub show_help: bool,
     pub file_menu_open: bool,
-    /// Where the File button was last frame (clicks on it don't count as "outside the menu").
-    pub file_button_rect: egui::Rect,
     /// Logo and tab icons, rasterized for the current display scale.
     pub icons: Option<crate::theme::Icons>,
     note_raster: Rasterizer,
@@ -416,6 +408,7 @@ impl App {
 
         let egui_ctx = egui::Context::default();
         crate::theme::install_fonts(&egui_ctx);
+        egui_ctx.options_mut(|o| o.zoom_with_keyboard = false); // (`hud_zoom` says how big)
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -475,13 +468,9 @@ impl App {
             next_doc_id: 1,
             quit_answered: HashSet::new(),
             tab_scroll: 0,
-            top_right_width: 0.0,
+            hud: crate::hud::Hud::new(),
             note_colors: egui::Rect::NOTHING,
-            file_panel_right: 120.0,
-            tabs_panel_width: 0.0,
-            tabs_rect: egui::Rect::NOTHING,
             tab_drag: None,
-            online_bar: (0.0, true),
             session_sig: String::new(),
             recent: crate::recent::load(),
             unsaved_dialog: None,
@@ -493,7 +482,6 @@ impl App {
             title: String::new(),
             show_help: false,
             file_menu_open: false,
-            file_button_rect: egui::Rect::NOTHING,
             icons: None,
             note_raster: Rasterizer::new(),
             note_tex: HashMap::new(),
@@ -865,6 +853,7 @@ impl App {
         stages.mark("build");
 
         // UI pass.
+        self.egui_ctx.set_zoom_factor(self.hud_zoom());
         let raw_input = self.egui_state.take_egui_input(&self.window);
         let ctx = self.egui_ctx.clone();
         let mut actions = ui::UiActions::default();
@@ -1102,9 +1091,6 @@ impl App {
         }
         if let Some(p) = a.open_team_copy {
             self.open_team_copy(&p);
-        }
-        if a.leave_online {
-            self.leave_online();
         }
         if a.push_online {
             self.push_online();
@@ -1707,11 +1693,29 @@ impl App {
         self.window.request_redraw();
     }
 
-    pub fn show_tools(&mut self, on: bool) {
-        if self.prefs.tools != on {
-            self.prefs.tools = on;
-            self.prefs.save();
-        }
+    /// How big everything around the board is drawn (1 = normal): the preferences' size, as far as
+    /// the preferences window still fits, to change it back.
+    fn hud_zoom(&self) -> f32 {
+        let screen = self.camera.viewport / self.window.scale_factor();
+        let (min, max) = crate::prefs::HUD_SIZES.into_inner();
+        let fits = (screen.x / 560.0).min(screen.y / 470.0) as f32;
+        (self.prefs.hud.clamp(min, max) as f32 / 100.0).min(fits).max(min as f32 / 100.0)
+    }
+
+    /// Back to the normal mouse.
+    pub fn select_tool(&mut self) {
+        self.set_frame_tool(false);
+        self.set_pen(None);
+        self.set_comment_tool(false);
+        self.tool.note = false;
+    }
+
+    /// The toolbar's "Text note": the next click starts one there (the T key needs no click).
+    pub fn set_note_tool(&mut self) {
+        self.select_tool();
+        self.commit_edit();
+        self.selection.clear();
+        self.tool.note = true;
     }
 
     /// The colour the circles show: of the note being typed, or the selected ones (if it's

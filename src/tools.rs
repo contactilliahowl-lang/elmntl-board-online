@@ -60,6 +60,9 @@ pub struct ToolState {
     edit_on_release: Option<ItemId>,
     /// The next click puts a storyboard frame there.
     pub frame: bool,
+    /// The next click starts a text note there, once the button is up again (see `edit_on_release`).
+    pub note: bool,
+    note_on_release: bool,
     /// The pen or the eraser instead of the normal mouse (see `draw`).
     pub pen: Option<Pen>,
     /// The next drag marks an area to comment on (`comments`).
@@ -71,7 +74,7 @@ pub struct ToolState {
 
 impl ToolState {
     pub fn new() -> Self {
-        Self { drag: Drag::None, click_item: None, last_press: None, edit_on_release: None, frame: false, pen: None, comment: false, snap: None, guides: Vec::new() }
+        Self { drag: Drag::None, click_item: None, last_press: None, edit_on_release: None, frame: false, note: false, note_on_release: false, pen: None, comment: false, snap: None, guides: Vec::new() }
     }
 }
 
@@ -117,7 +120,7 @@ impl App {
     /// The side or corner of the selection box at a screen point: dragging it scales.
     pub fn handle_at(&self, screen: DVec2) -> Option<(i8, i8)> {
         let [min, _, max, _] = self.selection_corners_screen()?;
-        box_handle(min, max, screen, self.window.scale_factor())
+        box_handle(min, max, screen, self.egui_ctx.pixels_per_point() as f64)
     }
 
     /// The selected photo, if it's only one (clips and notes can't be cropped).
@@ -135,7 +138,7 @@ impl App {
         }
         let it = self.selected_photo()?;
         let (a, b) = (self.camera.world_to_screen(it.pos), self.camera.world_to_screen(it.max()));
-        let r = HANDLE_SIZE * self.window.scale_factor() * 0.75;
+        let r = HANDLE_SIZE * self.egui_ctx.pixels_per_point() as f64 * 0.75;
         if screen.cmplt(a - r).any() || screen.cmpgt(b + r).any() {
             return None;
         }
@@ -198,6 +201,11 @@ impl App {
                 self.tool.click_item = None;
                 self.tool.snap = None;
                 self.tool.guides.clear();
+                if button == MouseButton::Left && std::mem::take(&mut self.tool.note_on_release) {
+                    self.tool.note = false;
+                    self.start_new_note(self.camera.screen_to_world(self.cursor));
+                    return;
+                }
                 // Double-clicked a note (and didn't drag it): edit it now that the button is up.
                 if let Some(id) = self.tool.edit_on_release.take()
                     && button == MouseButton::Left
@@ -223,6 +231,12 @@ impl App {
         if self.tool.frame {
             self.tool.last_press = None;
             self.place_frame();
+            return;
+        }
+
+        if self.tool.note {
+            self.tool.last_press = None;
+            self.tool.note_on_release = true;
             return;
         }
 
@@ -585,16 +599,12 @@ impl App {
             KeyCode::KeyL if !cmd => self.set_pen(Some(Pen::Arrow)),
             KeyCode::KeyR if !cmd => {
                 self.set_frame_tool(true);
-                self.show_tools(true);
             }
             KeyCode::KeyB if !cmd => self.set_pen(Some(Pen::Draw)),
             KeyCode::KeyE if !cmd => self.set_pen(Some(Pen::Erase)),
             KeyCode::KeyC if !cmd => self.set_comment_tool(!self.tool.comment),
-            KeyCode::KeyV if !cmd => {
-                self.set_frame_tool(false);
-                self.set_pen(None);
-                self.set_comment_tool(false);
-            }
+            KeyCode::KeyV if !cmd => self.select_tool(),
+            KeyCode::Escape if self.tool.note => self.select_tool(),
             KeyCode::Escape if self.tool.comment => self.set_comment_tool(false),
             KeyCode::Escape if self.tool.frame => self.set_frame_tool(false),
             KeyCode::Escape if self.tool.pen.is_some() => self.set_pen(None),

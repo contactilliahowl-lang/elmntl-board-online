@@ -1,5 +1,5 @@
-//! Align, space evenly and tidy up the selection, like in Figma (buttons bottom left,
-//! `ui::draw_activity`).
+//! Align, space evenly and tidy up the selection, like in Figma (buttons above the
+//! toolbar, `hud::align_row`).
 //!
 //! What's aligned are units: a selected frame together with what lies on it, or a selected
 //! item on its own. The math works on their boxes only and gives one offset per unit.
