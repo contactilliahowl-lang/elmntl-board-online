@@ -25,7 +25,7 @@ pub const TOP_H: f32 = 68.0;
 pub struct Hud {
     /// The open tool list (`GROUPS`), and the tool each group's button stands for.
     list: Option<usize>,
-    last: [usize; 3],
+    last: [usize; GROUPS.len()],
     /// What the row above the toolbar shows.
     row: Option<Row>,
     /// Top edge of what's at the bottom centre now (toolbar, its row, an open list).
@@ -662,6 +662,9 @@ enum Tool {
 /// The tools behind one button each, with a list.
 const GROUPS: [&[Tool]; 3] = [&[Tool::Pencil, Tool::Eraser], &[Tool::Arrow, Tool::Circle, Tool::Square], &[Tool::Note, Tool::Comment]];
 
+/// The list of the frame's formats, after those of `GROUPS`.
+const FORMATS: usize = GROUPS.len();
+
 impl Tool {
     fn now(app: &App) -> Tool {
         match app.tool.pen {
@@ -709,7 +712,7 @@ impl Tool {
     fn text(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Tool::Select => ("Select", "V", "Select and move things"),
-            Tool::Frame => ("Frame", "R", "1920 x 1080. Shift+click places several"),
+            Tool::Frame => ("Frame", "R", "Shift+click places several"),
             Tool::Pencil => ("Pencil", "B", "Ctrl+scroll = size, Shift = straight line, Alt+click = pick a colour"),
             Tool::Eraser => ("Eraser", "E", "Takes away whole lines. Ctrl+scroll = size"),
             Tool::Arrow => ("Arrow", "L", "Ctrl+scroll = thickness, Shift = straight"),
@@ -720,8 +723,11 @@ impl Tool {
         }
     }
 
-    fn tip(self) -> String {
+    fn tip(self, app: &App) -> String {
         let (name, key, more) = self.text();
+        if self == Tool::Frame {
+            return format!("{name} {} ({key})\n{more}", app.frame_format().0);
+        }
         format!("{name} ({key})\n{more}")
     }
 }
@@ -732,15 +738,18 @@ enum Row {
     /// The pen's colours and size.
     Pen,
     Align,
+    /// The thickness of the arrow being edited.
+    Arrow,
 }
 
 /// Aligning wins: choosing a pen drops the selection, so what's selected now was picked later.
 /// An open list takes the row's place.
-fn row_wanted(list_open: bool, can_align: bool, pen_draws: bool) -> Option<Row> {
-    match (list_open, can_align, pen_draws) {
-        (true, _, _) => None,
-        (_, true, _) => Some(Row::Align),
-        (_, _, true) => Some(Row::Pen),
+fn row_wanted(list_open: bool, can_align: bool, arrow: bool, pen_draws: bool) -> Option<Row> {
+    match (list_open, can_align, arrow, pen_draws) {
+        (true, ..) => None,
+        (_, true, ..) => Some(Row::Align),
+        (_, _, true, _) => Some(Row::Arrow),
+        (.., true) => Some(Row::Pen),
         _ => None,
     }
 }
@@ -783,9 +792,9 @@ pub fn draw_dock(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
         }
     }
     let clips = app.video_stats.videos > 0;
-    let width = 216.0 + if clips { 35.0 } else { 0.0 };
+    let width = 228.0 + if clips { 35.0 } else { 0.0 };
     let bar = Rect::from_min_size(Pos2::new((screen.center().x - width * 0.5).round(), screen.bottom() - DOCK_H), Vec2::new(width, BAR_H));
-    let mut arrows = [Rect::NOTHING; 3];
+    let mut arrows = [Rect::NOTHING; GROUPS.len() + 1];
     egui::Area::new(egui::Id::unique("toolbar")).fixed_pos(bar.min).constrain(false).show(ctx, |ui| {
         ui.allocate_exact_size(bar.size(), egui::Sense::click());
         ui.painter().add(panel(ctx, &tex, bar, 10.0));
@@ -803,7 +812,7 @@ pub fn draw_dock(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
         }
         let button = |ui: &mut egui::Ui, app: &mut App, rect: Rect, name: &str, tool: Tool| {
             let on = now == tool;
-            if item(ui, &icons, rect, name, on, tool.tip(), |p, c, lit| {
+            if item(ui, &icons, rect, name, on, tool.tip(app), |p, c, lit| {
                 icons.paint(p, tool.glyph(), c, true, theme::ICON_LIT.map(|to| theme::lerp_color(theme::WHITE, to, lit)), ink);
             }) {
                 if on { Tool::Select } else { tool }.pick(app);
@@ -811,9 +820,12 @@ pub fn draw_dock(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
             }
         };
         button(ui, app, cell(30.0, 5.0), "select", Tool::Select);
-        button(ui, app, cell(30.0, 5.0), "frame", Tool::Frame);
-        for (g, tools) in GROUPS.iter().enumerate() {
-            button(ui, app, cell(30.0, 2.0), ["pen", "shape", "note"][g], tools[app.hud.last[g]]);
+        for g in [FORMATS, 0, 1, 2] {
+            let (name, tool) = match GROUPS.get(g) {
+                Some(tools) => (["pen", "shape", "note"][g], tools[app.hud.last[g]]),
+                None => ("frame", Tool::Frame),
+            };
+            button(ui, app, cell(30.0, 2.0), name, tool);
             let rect = cell(10.0, 5.0);
             arrows[g] = rect.expand2(Vec2::new(2.0, 0.0));
             let resp = ui.interact(arrows[g], egui::Id::unique(("dock-arrow", g)), egui::Sense::click());
@@ -830,7 +842,11 @@ pub fn draw_dock(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
 
     // One thing above it: what was there is gone before the next one comes.
     let can_align = app.editing.is_none() && app.align_units().len() >= 2;
-    let want = row_wanted(app.hud.list.is_some(), can_align, app.tool.pen.is_some_and(Pen::draws));
+    let arrow = app.editing_arrow().is_some();
+    if !arrow {
+        app.tool.shape.arrow = None; // (something else was selected, or it's gone)
+    }
+    let want = row_wanted(app.hud.list.is_some(), can_align, arrow, app.tool.pen.is_some_and(Pen::draws));
     let shown = ctx.animate_bool_with_time(egui::Id::unique("dock-row"), want.is_some() && app.hud.row == want, 0.1);
     if shown <= 0.0 && app.hud.row != want {
         app.hud.row = want;
@@ -843,11 +859,13 @@ pub fn draw_dock(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
         app.hud.top = match app.hud.row {
             Some(Row::Pen) => pen_row(app, ctx, &tex, bottom, shown, live).top(),
             Some(Row::Align) => align_row(app, ctx, &tex, bottom, shown, live).top(),
+            Some(Row::Arrow) => arrow_row(app, ctx, &tex, bottom, shown, live).top(),
             None => bar.top(),
         };
     } else if let Some(g) = app.hud.list {
         // (Over the middle of the button with its arrow.)
-        let list = tool_list(app, ctx, &tex, &icons, g, Pos2::new(arrows[g].left() - 9.0, bar.top() - 5.0), now);
+        let bottom = Pos2::new(arrows[g].left() - 9.0, bar.top() - 5.0);
+        let list = if g == FORMATS { format_list(app, ctx, &tex, bottom, now) } else { tool_list(app, ctx, &tex, &icons, g, bottom, now) };
         app.hud.top = list.top();
         // Closed by a click anywhere else, or Esc.
         let (pressed, pos, esc) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos(), i.key_pressed(egui::Key::Escape)));
@@ -885,33 +903,82 @@ fn play_icon(p: &egui::Painter, c: Pos2, playing: bool) {
     }
 }
 
-/// The tools of a group, right above its arrow.
-fn tool_list(app: &mut App, ctx: &egui::Context, tex: &Backdrop, icons: &theme::ToolIcons, g: usize, bottom: Pos2, now: Tool) -> Rect {
-    let tools = GROUPS[g];
-    let size = Vec2::new(110.0, tools.len() as f32 * 25.0 + 5.0);
+/// One row of a list: is it the one in use, its name, what's on the right, its tip.
+struct ListRow {
+    on: bool,
+    name: &'static str,
+    right: String,
+    tip: String,
+}
+
+/// A list right above the arrow of button `g`: its place, and the row that was clicked.
+fn list_above(
+    ctx: &egui::Context,
+    tex: &Backdrop,
+    g: usize,
+    (bottom, width): (Pos2, f32),
+    rows: Vec<ListRow>,
+    icon: impl Fn(&egui::Painter, usize, Pos2),
+) -> (Rect, Option<usize>) {
+    let size = Vec2::new(width, rows.len() as f32 * 25.0 + 5.0);
     let rect = Rect::from_min_size(Pos2::new((bottom.x - size.x * 0.5).round(), bottom.y - size.y), size);
-    let ink = rgb32(app.prefs.pen_color);
+    let mut picked = None;
     let area = egui::Area::new(egui::Id::unique(("tool-list", g))).fixed_pos(rect.min).constrain(false).order(egui::Order::Foreground);
     let shown = area.show(ctx, |ui| {
         ui.allocate_exact_size(size, egui::Sense::click());
         ui.painter().add(panel(ctx, tex, rect, 10.0));
-        for (i, tool) in tools.iter().copied().enumerate() {
-            let r = Rect::from_min_size(rect.min + Vec2::new(5.0, 5.0 + 25.0 * i as f32), Vec2::new(100.0, 20.0));
+        for (i, row) in rows.into_iter().enumerate() {
+            let r = Rect::from_min_size(rect.min + Vec2::new(5.0, 5.0 + 25.0 * i as f32), Vec2::new(width - 10.0, 20.0));
             let resp = ui.interact(r, egui::Id::unique(("tool-row", g, i)), egui::Sense::click());
-            let t = hover_t(ctx, &resp).max(if now == tool { 0.6 } else { 0.0 });
+            let t = hover_t(ctx, &resp).max(if row.on { 0.6 } else { 0.0 });
             let p = ui.painter();
             p.rect_filled(r, 5.0, theme::lerp_color(theme::ITEM_FILL, theme::LIST_HOVER, t));
-            icons.paint(p, tool.glyph(), Pos2::new(r.left() + 11.0, r.center().y), false, [theme::WHITE; 2], ink);
-            let (name, key, _) = tool.text();
-            p.text(Pos2::new(r.left() + 22.0, r.center().y), Align2::LEFT_CENTER, name, theme::rubik(9.0), theme::WHITE);
-            p.text(Pos2::new(r.right() - 7.0, r.center().y), Align2::RIGHT_CENTER, key, theme::rubik(9.0), theme::WHITE.gamma_multiply(0.5));
-            if resp.on_hover_text(tool.tip()).clicked() {
-                tool.pick(app);
-                app.hud.list = None;
+            icon(p, i, Pos2::new(r.left() + 11.0, r.center().y));
+            p.text(Pos2::new(r.left() + 22.0, r.center().y), Align2::LEFT_CENTER, row.name, theme::rubik(9.0), theme::WHITE);
+            p.text(Pos2::new(r.right() - 7.0, r.center().y), Align2::RIGHT_CENTER, row.right, theme::rubik(9.0), theme::WHITE.gamma_multiply(0.5));
+            if resp.on_hover_text(row.tip).clicked() {
+                picked = Some(i);
             }
         }
     });
     ctx.move_to_top(shown.response.layer_id);
+    (rect, picked)
+}
+
+/// The tools of a group.
+fn tool_list(app: &mut App, ctx: &egui::Context, tex: &Backdrop, icons: &theme::ToolIcons, g: usize, bottom: Pos2, now: Tool) -> Rect {
+    let tools = GROUPS[g];
+    let ink = rgb32(app.prefs.pen_color);
+    let row = |t: &Tool| ListRow { on: now == *t, name: t.text().0, right: t.text().1.into(), tip: t.tip(app) };
+    let rows = tools.iter().map(row).collect();
+    let (rect, picked) = list_above(ctx, tex, g, (bottom, 110.0), rows, |p, i, at| icons.paint(p, tools[i].glyph(), at, false, [theme::WHITE; 2], ink));
+    if let Some(i) = picked {
+        tools[i].pick(app);
+        app.hud.list = None;
+    }
+    rect
+}
+
+/// The frame tool's formats: picking one takes the tool.
+fn format_list(app: &mut App, ctx: &egui::Context, tex: &Backdrop, bottom: Pos2, now: Tool) -> Rect {
+    use crate::frames::RATIOS;
+    let on = app.frame_format().0;
+    let row = |(name, _): (&'static str, glam::DVec2)| ListRow {
+        on: name == on && now == Tool::Frame,
+        name,
+        right: String::new(),
+        tip: format!("A {name} frame. Shift+click places several"),
+    };
+    let (rect, picked) = list_above(ctx, tex, FORMATS, (bottom, 64.0), RATIOS.into_iter().map(row).collect(), |p, i, at| {
+        let size = RATIOS[i].1 / RATIOS[i].1.max_element() * 12.0;
+        p.rect_stroke(Rect::from_center_size(at, Vec2::new(size.x as f32, size.y as f32)), 1.5, Stroke::new(1.0, theme::WHITE), StrokeKind::Inside);
+    });
+    if let Some(i) = picked {
+        app.prefs.frame = i as u8;
+        app.prefs.save();
+        app.set_frame_tool(true);
+        app.hud.list = None;
+    }
     rect
 }
 
@@ -938,7 +1005,7 @@ fn row_area<R>(
     (rect, out.inner)
 }
 
-/// While drawing: the pen's colours, your own one, and its size.
+/// While drawing: the pen's colours and its size (Alt+click picks any other colour).
 fn pen_row(app: &mut App, ctx: &egui::Context, tex: &Backdrop, bottom: Pos2, shown: f32, live: bool) -> Rect {
     const STEP: f32 = 15.0;
     let label = match app.tool.pen {
@@ -947,7 +1014,7 @@ fn pen_row(app: &mut App, ctx: &egui::Context, tex: &Backdrop, bottom: Pos2, sho
         Some(Pen::Ellipse) => String::new(),
         _ => format!("{:.0} px", app.prefs.pen_size),
     };
-    let n = crate::draw::COLORS.len() as f32 + 1.0;
+    let n = crate::draw::COLORS.len() as f32;
     let width = 12.0 + n * STEP + if label.is_empty() { 0.0 } else { 46.0 };
     let now = app.prefs.pen_color;
     let (rect, ()) = row_area(ctx, tex, "pen", bottom, width, (shown, live), |ui, rect| {
@@ -964,46 +1031,37 @@ fn pen_row(app: &mut App, ctx: &egui::Context, tex: &Backdrop, bottom: Pos2, sho
                 app.set_pen_color(c);
             }
         }
-        // Your own colour (Alt+click on anything picks one too): a colour wheel, opens a picker.
-        let own = cell(n - 1.0);
-        let at = own.center();
-        let resp = ui.interact(own, egui::Id::unique("pen-own"), egui::Sense::click());
-        let r = 4.5 + 0.8 * hover_t(ctx, &resp);
-        let p = ui.painter();
-        for i in 0..12 {
-            let a = |k: f32| (i as f32 + k) / 12.0 * std::f32::consts::TAU;
-            let hue = egui::ecolor::Hsva::new(i as f32 / 12.0, 0.75, 1.0, 1.0);
-            let pts = vec![at, at + Vec2::angled(a(0.0)) * r, at + Vec2::angled(a(0.5)) * r, at + Vec2::angled(a(1.05)) * r];
-            p.add(egui::Shape::convex_polygon(pts, Color32::from(hue), Stroke::NONE));
-        }
-        if !crate::draw::COLORS.contains(&now) {
-            p.circle_filled(at, 2.6, rgb32(now));
-            p.circle_stroke(at, 6.5, Stroke::new(1.3, theme::LILAC));
-        }
-        p.text(Pos2::new(rect.right() - 9.0, rect.center().y), Align2::RIGHT_CENTER, label, theme::rubik(9.0), theme::GREY);
-
-        let open_id = egui::Id::unique("pen-own-open");
-        let mut open = ctx.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
-        let resp = resp.on_hover_text("Your own colour. Alt+click picks one from the screen");
-        if resp.clicked() {
-            open = !open;
-        }
-        if open {
-            let mut c = rgb32(now);
-            let area = egui::Area::new(egui::Id::unique("pen-own-picker")).fixed_pos(Pos2::new(at.x, rect.top() - 8.0)).pivot(Align2::CENTER_BOTTOM);
-            let picker = area.order(egui::Order::Foreground).show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque))
-            });
-            if picker.inner.inner {
-                app.set_pen_color([c.r(), c.g(), c.b()]);
-            }
-            // A click anywhere else closes it.
-            if ctx.input(|i| i.pointer.any_pressed()) && !picker.response.contains_pointer() && !resp.contains_pointer() {
-                open = false;
-            }
-        }
-        ctx.data_mut(|d| d.insert_temp(open_id, open));
+        ui.painter().text(Pos2::new(rect.right() - 9.0, rect.center().y), Align2::RIGHT_CENTER, label, theme::rubik(9.0), theme::GREY);
     });
+    rect
+}
+
+/// While an arrow is edited: its thickness, on a slider that's finer for thin ones.
+fn arrow_row(app: &mut App, ctx: &egui::Context, tex: &Backdrop, bottom: Pos2, shown: f32, live: bool) -> Rect {
+    use crate::draw::MIN_SIZE;
+    const MAX_SIZE: f32 = 100.0; // (Ctrl+scroll goes further)
+    let px = app.arrow_px();
+    let (rect, new) = row_area(ctx, tex, "arrow", bottom, 222.0, (shown, live), |ui, rect| {
+        let y = rect.center().y;
+        let track = Rect::from_x_y_ranges(rect.left() + 64.0..=rect.right() - 48.0, y - ROW * 0.5..=y + ROW * 0.5);
+        let resp = ui.interact(track.expand2(Vec2::new(8.0, 0.0)), egui::Id::unique("arrow-size"), egui::Sense::click_and_drag());
+        let resp = resp.on_hover_text(format!("{}+scroll changes it too", crate::ui::cmd_label()));
+        let range = (MAX_SIZE / MIN_SIZE).ln();
+        let px = px.unwrap_or(MIN_SIZE);
+        let at = track.left() + track.width() * ((px / MIN_SIZE).max(1.0).ln() / range).min(1.0);
+        let p = ui.painter();
+        p.text(Pos2::new(rect.left() + 10.0, y), Align2::LEFT_CENTER, "Thickness", theme::rubik(9.0), theme::WHITE);
+        p.hline(track.x_range(), y, Stroke::new(2.0, theme::DARK_GREY));
+        p.hline(track.left()..=at, y, Stroke::new(2.0, theme::LILAC));
+        p.circle_filled(Pos2::new(at, y), 5.0 + hover_t(ctx, &resp), theme::WHITE);
+        p.text(Pos2::new(rect.right() - 9.0, y), Align2::RIGHT_CENTER, format!("{px:.0} px"), theme::rubik(9.0), theme::GREY);
+        let pos = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked())?;
+        let t = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
+        Some((MIN_SIZE * (t * range).exp(), resp.drag_started() || resp.clicked()))
+    });
+    if let Some((px, first)) = new.filter(|_| live) {
+        app.set_arrow_px(px, first);
+    }
     rect
 }
 
@@ -1389,12 +1447,13 @@ mod tests {
 
     #[test]
     fn one_thing_above_the_toolbar() {
-        assert_eq!(row_wanted(false, false, false), None);
-        assert_eq!(row_wanted(false, false, true), Some(Row::Pen));
+        assert_eq!(row_wanted(false, false, false, false), None);
+        assert_eq!(row_wanted(false, false, false, true), Some(Row::Pen));
+        assert_eq!(row_wanted(false, false, true, false), Some(Row::Arrow));
         // Drew something, then selected things: aligning instead of the pen's settings.
-        assert_eq!(row_wanted(false, true, true), Some(Row::Align));
+        assert_eq!(row_wanted(false, true, false, true), Some(Row::Align));
         // An open list takes the place of both.
-        assert_eq!(row_wanted(true, true, true), None);
+        assert_eq!(row_wanted(true, true, true, true), None);
     }
 
     /// The tabs with a fake mouse.

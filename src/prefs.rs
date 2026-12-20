@@ -41,6 +41,8 @@ pub struct Prefs {
     pub shape_size: f32,
     /// Frames per second for image sequences (the last one picked).
     pub seq_fps: u32,
+    /// The frame tool's format (`frames::RATIOS`), the last one picked.
+    pub frame: u8,
     /// Size of everything around the board (menu, toolbar, windows ...) in percent: `App::hud_zoom`.
     pub hud: u32,
 }
@@ -52,7 +54,7 @@ const HUD_WAIT: f64 = 0.6;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { splash: true, smooth: true, snap: true, messages: true, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0, shape_round: 0.0, shape_size: 4.0, seq_fps: 30, hud: 100 }
+        Prefs { splash: true, smooth: true, snap: true, messages: true, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0, shape_round: 0.0, shape_size: 4.0, seq_fps: 30, frame: crate::frames::WIDE, hud: 100 }
     }
 }
 

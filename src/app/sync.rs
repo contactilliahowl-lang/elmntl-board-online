@@ -379,6 +379,12 @@ fn same_item(a: &Item, b: &Item) -> bool {
             (Some(x), Some(y)) => Arc::ptr_eq(x, y) || (x.text == y.text && x.size == y.size && x.color == y.color),
             _ => false,
         }
+        // (Turned, a drawing can have the same box as before.)
+        && match (&a.stroke, &b.stroke) {
+            (None, None) => true,
+            (Some(x), Some(y)) => Arc::ptr_eq(x, y) || x == y,
+            _ => false,
+        }
 }
 
 /// What to do with our board when the server's current one arrives.
@@ -1466,6 +1472,15 @@ mod tests {
         let m = merge_offline(b.items(), &base_map, &order, &carry.iter().copied().collect(), carry_order, main);
         b.apply_remote(m.apply, &m.remove, Some(&m.order));
         (b.items().iter().map(|it| (it.id, it.pos.x)).collect(), m.mine)
+    }
+
+    #[test]
+    fn a_turned_drawing_is_a_change() {
+        let s = |p: Vec<u16>| Some(Arc::new(crate::draw::Stroke { w: 0.1, p, ..Default::default() }));
+        let a = Item { stroke: s(vec![0, 0, 65535, 65535]), ..item(1, 0.0) };
+        // The same box, the other diagonal.
+        assert!(!same_item(&a, &Item { stroke: s(vec![0, 65535, 65535, 0]), ..a.clone() }));
+        assert!(same_item(&a, &Item { stroke: s(vec![0, 0, 65535, 65535]), ..a.clone() }));
     }
 
     #[test]

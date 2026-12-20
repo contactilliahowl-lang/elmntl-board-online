@@ -11,6 +11,7 @@ use crate::app::App;
 use crate::board::{Item, ItemId};
 use crate::draw::Pen;
 use crate::frames::with_contents;
+use crate::shape_edit::{ArrowEnd, ShapeEdit, Turning};
 use crate::snap::{self, Guide, SnapDrag};
 
 /// Handle size in logical pixels (multiplied by the display scale factor).
@@ -29,6 +30,9 @@ pub enum Drag {
     Erase { last: DVec2, erased: bool },
     /// The comment tool's box (screen pixels, see `comments`).
     Comment { start: DVec2, current: DVec2 },
+    /// Drawings are being turned, or an arrow's end dragged (see `shape_edit`).
+    Turn(Turning),
+    ArrowEnd(ArrowEnd),
 }
 
 /// A side or corner of a photo is being dragged: with Ctrl that crops it.
@@ -45,8 +49,8 @@ pub struct CropDrag {
 
 /// Two left presses this close in time and space count as a double-click
 /// (Windows defaults: 500 ms, a few pixels).
-const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(500);
-const DOUBLE_CLICK_DIST: f64 = 6.0; // logical px
+pub const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(500);
+pub const DOUBLE_CLICK_DIST: f64 = 6.0; // logical px
 
 pub struct ToolState {
     pub drag: Drag,
@@ -70,11 +74,13 @@ pub struct ToolState {
     /// The drag going on snaps (`snap.rs`), and the guide lines it shows now.
     pub snap: Option<SnapDrag>,
     pub guides: Vec<Guide>,
+    /// The arrow being edited (`shape_edit`).
+    pub shape: ShapeEdit,
 }
 
 impl ToolState {
     pub fn new() -> Self {
-        Self { drag: Drag::None, click_item: None, last_press: None, edit_on_release: None, frame: false, note: false, note_on_release: false, pen: None, comment: false, snap: None, guides: Vec::new() }
+        Self { drag: Drag::None, click_item: None, last_press: None, edit_on_release: None, frame: false, note: false, note_on_release: false, pen: None, comment: false, snap: None, guides: Vec::new(), shape: ShapeEdit::default() }
     }
 }
 
@@ -119,6 +125,9 @@ impl App {
 
     /// The side or corner of the selection box at a screen point: dragging it scales.
     pub fn handle_at(&self, screen: DVec2) -> Option<(i8, i8)> {
+        if self.editing_arrow().is_some() {
+            return None; // (it has handles of its own)
+        }
         let [min, _, max, _] = self.selection_corners_screen()?;
         box_handle(min, max, screen, self.egui_ctx.pixels_per_point() as f64)
     }
@@ -242,6 +251,9 @@ impl App {
 
         if let Some(pen) = self.tool.pen {
             self.tool.last_press = None;
+            if self.arrow_tool() && self.arrow_press() {
+                return;
+            }
             self.pen_press(pen);
             return;
         }
@@ -255,6 +267,12 @@ impl App {
         if let Some(link) = self.link_at(self.cursor) {
             self.tool.last_press = None;
             self.open_link(&link);
+            return;
+        }
+
+        // The handle that turns drawings, an arrow's ends, or a double-click on an arrow.
+        if self.shape_press() {
+            self.tool.last_press = None;
             return;
         }
 
@@ -380,9 +398,13 @@ impl App {
             self.pen_moved(p);
             return;
         }
+        if matches!(self.tool.drag, Drag::Turn(_) | Drag::ArrowEnd(_)) {
+            self.shape_moved(p);
+            return;
+        }
 
         match &mut self.tool.drag {
-            Drag::None | Drag::Draw { .. } | Drag::Erase { .. } => {}
+            Drag::None | Drag::Draw { .. } | Drag::Erase { .. } | Drag::Turn(_) | Drag::ArrowEnd(_) => {}
             Drag::Pan { last } => {
                 let d = p - *last;
                 *last = p;
@@ -480,6 +502,7 @@ impl App {
             // Mouse wheel: zoom to cursor, eased (the view glides to the new zoom).
             // Ctrl + wheel with the pen or eraser: its size.
             MouseScrollDelta::LineDelta(_, y) if self.tool.pen.is_some() && self.cmd() => self.pen_wheel(y),
+            MouseScrollDelta::LineDelta(_, y) if self.cmd() && self.editing_arrow().is_some() => self.arrow_wheel(y),
             // (While an arrow is drawn, the wheel alone is enough: its thickness.)
             MouseScrollDelta::LineDelta(_, y) if self.tool.pen == Some(Pen::Arrow) && matches!(self.tool.drag, Drag::Draw { .. }) => self.pen_wheel(y),
             MouseScrollDelta::LineDelta(_, y) => {
@@ -562,6 +585,8 @@ impl App {
                 let id = *self.selection.iter().next().expect("one selected");
                 if self.board.get(id).is_some_and(|it| it.is_note()) {
                     self.start_edit(id);
+                } else {
+                    self.edit_arrow(id); // (if it's one)
                 }
             }
             KeyCode::ArrowLeft | KeyCode::ArrowRight => {
@@ -604,6 +629,7 @@ impl App {
             KeyCode::KeyE if !cmd => self.set_pen(Some(Pen::Erase)),
             KeyCode::KeyC if !cmd => self.set_comment_tool(!self.tool.comment),
             KeyCode::KeyV if !cmd => self.select_tool(),
+            KeyCode::Escape if self.editing_arrow().is_some() => self.tool.shape.arrow = None,
             KeyCode::Escape if self.tool.note => self.select_tool(),
             KeyCode::Escape if self.tool.comment => self.set_comment_tool(false),
             KeyCode::Escape if self.tool.frame => self.set_frame_tool(false),

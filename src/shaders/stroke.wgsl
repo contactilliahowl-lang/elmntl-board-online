@@ -43,7 +43,13 @@ fn vs(
     if width.y > 0.5 {
         // A filled rectangle or ellipse: its box and a pixel around it.
         let px = mix(ends.xy - 1.0, ends.zw + 1.0, vec2<f32>(c.x, c.y * 0.5 + 0.5));
-        out.pos = vec4<f32>(px.x / g.viewport.x * 2.0 - 1.0, 1.0 - px.y / g.viewport.y * 2.0, 0.0, 1.0);
+        // Turned around its middle (width.z, radians); `local` stays in the unturned box.
+        let mid = (ends.xy + ends.zw) * 0.5;
+        let q = px - mid;
+        let cs = cos(width.z);
+        let sn = sin(width.z);
+        let at = mid + vec2<f32>(q.x * cs - q.y * sn, q.x * sn + q.y * cs);
+        out.pos = vec4<f32>(at.x / g.viewport.x * 2.0 - 1.0, 1.0 - at.y / g.viewport.y * 2.0, 0.0, 1.0);
         out.local = px;
         out.lr = vec2<f32>(0.0, 0.0);
         return out;

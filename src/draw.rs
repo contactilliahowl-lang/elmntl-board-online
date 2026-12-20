@@ -49,6 +49,27 @@ fn is_zero_f32(v: &f32) -> bool {
 
 const Q: f64 = 65535.0;
 
+/// A filled shape that was turned: its middle, and half its width and half its height as arrows.
+/// Stored as exactly four points (an outline has more, or ends where it starts): a rectangle's
+/// corners, or the ends of an ellipse's axes.
+#[derive(Clone, Copy, Debug)]
+pub struct Turned {
+    pub c: DVec2,
+    pub u: DVec2,
+    pub v: DVec2,
+}
+
+impl Turned {
+    /// Half its width and height.
+    pub fn half(&self) -> DVec2 {
+        DVec2::new(self.u.length(), self.v.length())
+    }
+
+    pub fn angle(&self) -> f64 {
+        self.u.y.atan2(self.u.x)
+    }
+}
+
 impl Stroke {
     /// The points in 0..1 of the box.
     pub fn points(&self) -> impl Iterator<Item = DVec2> + '_ {
@@ -63,6 +84,32 @@ impl Stroke {
     pub fn fill_box(&self, pos: DVec2, size: DVec2) -> Option<(DVec2, DVec2)> {
         let m = self.width(size) * 0.5;
         (self.fill != 0).then(|| (pos + m, pos + size - m))
+    }
+
+    /// The filled shape, when it was turned (`fill_box` has no meaning then).
+    pub fn turned(&self, pos: DVec2, size: DVec2) -> Option<Turned> {
+        if self.fill == 0 || self.p.len() != 8 || self.p[..2] == self.p[6..] {
+            return None;
+        }
+        let w = self.world(pos, size);
+        let c = (w[0] + w[2]) * 0.5;
+        Some(match self.fill {
+            FILL_ELLIPSE => Turned { c, u: (w[0] - w[2]) * 0.5, v: (w[1] - w[3]) * 0.5 },
+            _ => Turned { c, u: (w[1] - w[0]) * 0.5, v: (w[3] - w[0]) * 0.5 },
+        })
+    }
+
+    /// Where an arrow starts and its tip, if the line is one (`shape_points`: to the tip, one
+    /// side of the head, back to the tip, the other side).
+    pub fn arrow_ends(&self, pos: DVec2, size: DVec2) -> Option<(DVec2, DVec2)> {
+        let p = &self.p;
+        if self.fill != 0 || p.len() != 10 || p[2..4] != p[6..8] || p[..2] == p[2..4] {
+            return None;
+        }
+        let w = self.world(pos, size);
+        let (a, b) = (w[2].distance(w[1]), w[4].distance(w[1]));
+        let even = (a - b).abs() <= a.max(b) * 0.05 + size.max_element() / 20000.0;
+        even.then_some((w[0], w[1]))
     }
 
     pub fn round(&self, size: DVec2) -> f64 {
@@ -91,18 +138,63 @@ impl Stroke {
 /// A finished line from points in world units: its box (top left, size) and the stroke.
 /// Points nearer than `tolerance` to the simplified line are left out.
 pub fn make(pts: &[DVec2], width: f64, tolerance: f64) -> (DVec2, DVec2, Stroke) {
-    let kept = simplify(pts, tolerance);
+    boxed(&simplify(pts, tolerance), width)
+}
+
+/// The same with all its points.
+fn boxed(pts: &[DVec2], width: f64) -> (DVec2, DVec2, Stroke) {
     let r = width * 0.5;
-    let (mut min, mut max) = (kept[0], kept[0]);
-    for p in &kept {
+    let (mut min, mut max) = (pts[0], pts[0]);
+    for p in pts {
         min = min.min(*p);
         max = max.max(*p);
     }
     let (min, max) = (min - r, max + r);
     let size = max - min;
+    (min, size, Stroke { w: (width / (size.x + size.y)) as f32, p: quantize(pts, min, size), ..Default::default() })
+}
+
+fn quantize(pts: &[DVec2], min: DVec2, size: DVec2) -> Vec<u16> {
     let q = |v: f64| (v.clamp(0.0, 1.0) * Q).round() as u16;
-    let p = kept.iter().flat_map(|k| { let n = (*k - min) / size; [q(n.x), q(n.y)] }).collect();
-    (min, size, Stroke { w: (width / (size.x + size.y)) as f32, p, ..Default::default() })
+    pts.iter().flat_map(|k| { let n = (*k - min) / size; [q(n.x), q(n.y)] }).collect()
+}
+
+/// An arrow from `from` to `tip` (world units).
+pub fn arrow(from: DVec2, tip: DVec2, width: f64) -> (DVec2, DVec2, Stroke) {
+    boxed(&shape_points(Pen::Arrow, from, tip, 0.0, width, false), width)
+}
+
+/// A drawing turned by `angle` (radians, clockwise) around `c`: its new box and stroke.
+pub fn turn(it: &Item, c: DVec2, angle: f64) -> Option<(DVec2, DVec2, Stroke)> {
+    let s = it.stroke.as_ref()?;
+    if angle == 0.0 {
+        return Some((it.pos, it.size, (**s).clone()));
+    }
+    let by = DVec2::from_angle(angle);
+    let at = |p: DVec2| c + by.rotate(p - c);
+    let width = s.width(it.size);
+    let Some((min, max)) = s.fill_box(it.pos, it.size) else {
+        let pts: Vec<DVec2> = s.world(it.pos, it.size).into_iter().map(at).collect();
+        return Some(boxed(&pts, width));
+    };
+    let h = (max - min) * 0.5;
+    let t = s.turned(it.pos, it.size).unwrap_or(Turned { c: min + h, u: DVec2::new(h.x, 0.0), v: DVec2::new(0.0, h.y) });
+    let (c, u, v) = (at(t.c), by.rotate(t.u), by.rotate(t.v));
+    let (pts, half) = match s.fill {
+        FILL_ELLIPSE => ([c + u, c + v, c - u, c - v], DVec2::new(u.x.hypot(v.x), u.y.hypot(v.y))),
+        _ => ([c - u - v, c + u - v, c + u + v, c - u + v], u.abs() + v.abs()),
+    };
+    let half = half.max(DVec2::splat(1e-6));
+    let (pos, size) = (c - half, half * 2.0);
+    let part = |v: f64| (v / (size.x + size.y)).clamp(0.0, 1.0) as f32;
+    Some((pos, size, Stroke { w: part(width), p: quantize(&pts, pos, size), fill: s.fill, r: part(s.round(it.size)) }))
+}
+
+/// The end of an arrow from `a` towards `b` at a multiple of 45 degrees (Shift).
+pub fn even_end(a: DVec2, b: DVec2) -> DVec2 {
+    use std::f64::consts::FRAC_PI_4;
+    let d = b - a;
+    a + DVec2::from_angle((d.y.atan2(d.x) / FRAC_PI_4).round() * FRAC_PI_4) * d.length()
 }
 
 /// Fewer points, none of the left-out ones further than `tolerance` from the line
@@ -143,6 +235,11 @@ fn seg_dist(p: DVec2, a: DVec2, b: DVec2) -> f64 {
 
 /// How far `p` is from the edge of the line (0 or less = on it).
 pub fn edge_distance(it: &Item, s: &Stroke, p: DVec2) -> f64 {
+    if let Some(t) = s.turned(it.pos, it.size) {
+        let (d, h) = (p - t.c, t.half());
+        let q = DVec2::new(d.dot(t.u.normalize_or_zero()), d.dot(t.v.normalize_or_zero()));
+        return fill_distance(s.fill, -h, h, s.round(it.size), q);
+    }
     if let Some((min, max)) = s.fill_box(it.pos, it.size) {
         return fill_distance(s.fill, min, max, s.round(it.size), p);
     }
@@ -221,7 +318,7 @@ impl Pen {
 /// rounded by `round`, an ellipse, or an arrow with a head for a line `width` wide. `even`
 /// (Shift): a square, a circle, an arrow at a multiple of 45 degrees.
 pub fn shape_points(pen: Pen, a: DVec2, b: DVec2, round: f64, width: f64, even: bool) -> Vec<DVec2> {
-    use std::f64::consts::{FRAC_PI_4, PI};
+    use std::f64::consts::PI;
     let mut d = b - a;
     if even && pen != Pen::Arrow {
         let s = d.x.abs().max(d.y.abs());
@@ -237,8 +334,7 @@ pub fn shape_points(pen: Pen, a: DVec2, b: DVec2, round: f64, width: f64, even: 
     match pen {
         Pen::Arrow => {
             if even {
-                let t = (d.y.atan2(d.x) / FRAC_PI_4).round() * FRAC_PI_4;
-                d = DVec2::new(t.cos(), t.sin()) * d.length();
+                d = even_end(a, b) - a;
             }
             let (b, len) = (a + d, d.length());
             if len < 1e-9 {
@@ -434,6 +530,7 @@ impl App {
         }
         self.board.checkpoint();
         self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color, note: None, crop: None, comment: None, stroke: Some(Arc::new(stroke)) });
+        self.tool.shape.drew();
     }
 
     /// Take away the strokes the eraser passes over between two points.
@@ -554,6 +651,79 @@ mod tests {
         assert!(Stroke { w: 0.1, p: vec![1, 2], fill: 3, ..Default::default() }.good().is_none());
         assert!(Stroke { w: 0.1, p: vec![1, 2], r: f32::NAN, ..Default::default() }.good().is_none());
         assert!(s.good().is_some());
+    }
+
+    fn drawing(pos: DVec2, size: DVec2, s: Stroke) -> Item {
+        Item { id: 1, media: SOLID_MEDIA, pos, size, color: [1.0; 3], note: None, crop: None, stroke: Some(Arc::new(s)), comment: None }
+    }
+
+    #[test]
+    fn turned_lines_keep_their_shape() {
+        let (pos, size, s) = make(&[p(0.0, 0.0), p(100.0, 0.0), p(100.0, 50.0)], 4.0, 0.01);
+        let it = drawing(pos, size, s);
+        let (pos, size, s) = turn(&it, p(0.0, 0.0), 90f64.to_radians()).unwrap();
+        for (a, b) in s.world(pos, size).iter().zip([p(0.0, 0.0), p(0.0, 100.0), p(-50.0, 100.0)]) {
+            assert!((*a - b).length() < 0.01, "{a} {b}");
+        }
+        assert!((s.width(size) - 4.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn turned_shapes_are_tight_and_come_back() {
+        for fill in [FILL_RECT, FILL_ELLIPSE] {
+            let (pos, size) = (p(-101.0, -51.0), p(202.0, 102.0));
+            let s = Stroke { w: 2.0 / 304.0, p: vec![0; 10], fill, r: 10.0 / 304.0 };
+            let it = drawing(pos, size, s);
+            let (pos, size, s) = turn(&it, DVec2::ZERO, 30f64.to_radians()).unwrap();
+            let it = drawing(pos, size, s.clone().good().expect("can be stored"));
+            let t = s.turned(pos, size).expect("turned");
+            assert!((t.half() - p(100.0, 50.0)).length() < 0.02 && (t.angle().to_degrees() - 30.0).abs() < 0.02);
+            assert!((s.round(size) - 10.0).abs() < 1e-3);
+            // Hit on its long axis, not where that was before.
+            let along = DVec2::from_angle(30f64.to_radians());
+            assert!(edge_distance(&it, &s, along * 98.0) < 0.0 && edge_distance(&it, &s, p(98.0, -40.0)) > 0.0);
+            if fill == FILL_ELLIPSE {
+                // The box touches it on the side.
+                let inside = |x: f64| (-600..600).any(|y| edge_distance(&it, &s, p(x, y as f64 * 0.1)) <= 0.0);
+                assert!(inside(size.x * 0.5 - 0.2) && !inside(size.x * 0.5 + 0.2));
+            }
+            // The rest of the way round, and scaled.
+            let (pos, size, s) = turn(&it, DVec2::ZERO, 330f64.to_radians()).unwrap();
+            assert!((size - p(200.0, 100.0)).length() < 0.05 && (pos - p(-100.0, -50.0)).length() < 0.05, "{pos} {size}");
+            assert!((s.turned(pos * 2.0, size * 2.0).unwrap().half() - p(200.0, 100.0)).length() < 0.05);
+        }
+    }
+
+    #[test]
+    fn drawn_shapes_are_not_taken_for_turned_ones() {
+        // Also tiny ones, whose outline has only a few points left.
+        for pen in [Pen::Rect, Pen::Ellipse] {
+            for n in 1..60 {
+                let pts = shape_points(pen, DVec2::ZERO, p(n as f64, 3.0), 2.0, 1.0, false);
+                let (pos, size, mut s) = make(&pts, 1.0, SIMPLIFY_PX);
+                s.fill = pen.fill();
+                assert!(s.turned(pos, size).is_none(), "{pen:?} {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn arrows_are_known_and_can_be_changed() {
+        let (a, b) = (p(10.0, 20.0), p(300.0, 120.0));
+        let near = |x: Option<(DVec2, DVec2)>, a: DVec2, b: DVec2| x.is_some_and(|(c, d)| (c - a).length() < 0.02 && (d - b).length() < 0.02);
+        let (pos, size, s) = make(&shape_points(Pen::Arrow, a, b, 0.0, 4.0, false), 4.0, SIMPLIFY_PX);
+        assert!(near(s.arrow_ends(pos, size), a, b));
+        // Turned, it's still one.
+        let (pos, size, s) = turn(&drawing(pos, size, s), a, 1.0).unwrap();
+        let to = a + DVec2::from_angle(1.0).rotate(b - a);
+        assert!(near(s.arrow_ends(pos, size), a, to));
+        // Thicker, with its ends where they were.
+        let (pos, size, s) = arrow(a, b, 30.0);
+        assert!(near(s.arrow_ends(pos, size), a, b) && (s.width(size) - 30.0).abs() < 1e-3);
+        // Other lines aren't arrows.
+        let (pos, size, s) = make(&[a, b, p(0.0, 5.0), p(50.0, 5.0), p(9.0, 99.0)], 4.0, 0.01);
+        assert!(s.arrow_ends(pos, size).is_none());
+        assert!((even_end(DVec2::ZERO, p(100.0, 8.0)) - p(100.3, 0.0)).length() < 0.1);
     }
 
     #[test]

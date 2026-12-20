@@ -586,6 +586,20 @@ impl App {
                 }
                 "to" => self.on_cursor_moved(self.camera.viewport * uv),
                 "frame" => self.set_frame_tool(arg == "1"),
+                "format" => self.prefs.frame = arg.parse().unwrap_or(crate::frames::WIDE),
+                // The handle that turns drawings, or an arrow's end ("tip", "from"): the mouse goes down on it.
+                "handle" => {
+                    let a = self.editing_arrow();
+                    let at = match arg {
+                        "tip" => a.map(|a| self.camera.world_to_screen(a.tip)),
+                        "from" => a.map(|a| self.camera.world_to_screen(a.from)),
+                        _ => self.turn_handle(),
+                    };
+                    let Some(at) = at else { return log::warn!("test: no such handle") };
+                    self.on_cursor_moved(at);
+                    self.on_mouse_button(Left, Pressed);
+                }
+                "awheel" => self.arrow_wheel(arg.parse().unwrap_or(1.0)),
                 // Pen: "draw", "erase" or "off"; its size (px) and colour (hex).
                 "pen" => self.set_pen(match arg {
                     "draw" => Some(crate::draw::Pen::Draw),

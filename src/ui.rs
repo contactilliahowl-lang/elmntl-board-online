@@ -314,6 +314,8 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         ("Middle / right drag, Space+drag".into(), "Pan"),
         ("Click, Shift+click, drag box".into(), "Select"),
         ("Drag a side or corner".into(), "Scale (keeps the ratio)"),
+        ("Drag the round handle of a drawing".into(), "Turn it (Shift = in steps of 15 degrees)"),
+        ("Double-click an arrow".into(), "Move its ends, change its thickness (Esc = done)"),
         (format!("{cmd}+drag a side or corner of a photo"), "Crop it (drag back out to undo the crop)"),
         ("Drop one frame of a render".into(), "Adds the whole image sequence as a clip (Refresh loads the frames again, Export saves it as an mp4, with Ctrl you choose where)"),
         (format!("{cmd}+V"), "Paste image, files, text (as a note), or a post link (downloads it)"),
@@ -330,7 +332,7 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         (format!("{cmd}+A / {cmd}+D"), "Select all / duplicate"),
         ("Delete".into(), "Delete selection"),
         ("T".into(), "New note at the mouse (or edit the selected note)"),
-        ("R".into(), "Storyboard frame: click to place it (Shift+click: several)"),
+        ("R".into(), "Frame: click to place it (Shift+click: several). Other formats: the small arrow in the toolbar"),
         (format!("{cmd}+drag a box"), "Select frames only"),
         ("B".into(), "Pen: Shift = straight line, Alt+click = pick its colour"),
         ("Shift+R / O / L".into(), "Rectangle / circle / arrow (Ctrl+scroll on the rectangle: rounder corners)"),
@@ -364,6 +366,7 @@ fn cursor_icon(app: &App, over_hud: bool) -> CursorIcon {
             side_icon((sign(d.x), sign(d.y)))
         }
         Drag::Move { started: true, .. } => CursorIcon::Move,
+        Drag::Turn(_) | Drag::ArrowEnd(_) => CursorIcon::Grabbing,
         _ if app.space_down => CursorIcon::Grab,
         // The pen and eraser: only their circle (`draw_pen_cursor`).
         _ if app.tool.pen.is_some_and(|p| p.fill() != 0) && !over_hud => CursorIcon::Crosshair,
@@ -373,6 +376,7 @@ fn cursor_icon(app: &App, over_hud: bool) -> CursorIcon {
         _ if app.tool.note && !over_hud => CursorIcon::Text,
         _ if app.link_at(app.cursor).is_some() || app.comment_link => CursorIcon::PointingHand,
         _ if let Some(typing) = app.comment_card_at(app.cursor) => if typing { CursorIcon::Text } else { CursorIcon::Default },
+        _ if app.on_turn_handle(app.cursor) || app.arrow_end_at(app.cursor).is_some() => CursorIcon::Grab,
         _ => app.handle_at(app.cursor).or_else(|| app.crop_side_at(app.cursor)).map_or(CursorIcon::Default, side_icon),
     }
 }
@@ -510,6 +514,10 @@ fn draw_guides(app: &App, ctx: &egui::Context, ppp: f64) {
     }
 }
 
+fn round_handle(p: &egui::Painter, at: Pos2) {
+    p.circle(at, HANDLE_SIZE as f32 * 0.55, Color32::WHITE, Stroke::new(1.5, ACCENT));
+}
+
 fn draw_selection_overlay(app: &mut App, ctx: &egui::Context, ppp: f64) {
     if app.editing.is_some() {
         return; // the note editor draws its own selection frame
@@ -533,8 +541,22 @@ fn draw_selection_overlay(app: &mut App, ctx: &egui::Context, ppp: f64) {
         }
     }
 
-    // Selection bounding box with corner handles.
-    if let Some(corners) = app.selection_corners_screen() {
+    // An arrow being edited: a round handle on each end instead of the box.
+    if let Some(a) = app.editing_arrow() {
+        for end in [a.from, a.tip] {
+            round_handle(&painter, pt(app.camera.world_to_screen(end), ppp));
+        }
+    } else if let Drag::Turn(t) = &app.tool.drag {
+        // Being turned: the box turns along.
+        let (a, b) = t.bounds;
+        let by = DVec2::from_angle(t.angle);
+        let at = |p: DVec2| pt(app.camera.world_to_screen(t.center + by.rotate(p - t.center)), ppp);
+        painter.add(egui::Shape::closed_line(vec![at(a), at(DVec2::new(b.x, a.y)), at(b), at(DVec2::new(a.x, b.y))], Stroke::new(1.5, ACCENT)));
+        let g = galley(ctx, format!("{:.0}°", t.angle.to_degrees() + 0.0), theme::rubik(13.0), theme::WHITE);
+        let r = Rect::from_min_size(pt(app.cursor, ppp) + Vec2::new(16.0, 14.0), g.size() + Vec2::new(14.0, 8.0));
+        painter.rect_filled(r, 6.0, theme::BG32);
+        painter.galley(r.min + Vec2::new(7.0, 4.0), g, theme::WHITE);
+    } else if let Some(corners) = app.selection_corners_screen() {
         let r = Rect::from_two_pos(pt(corners[0], ppp), pt(corners[2], ppp));
         painter.rect_stroke(r, 0.0, Stroke::new(1.5, ACCENT), StrokeKind::Outside);
         let hs = HANDLE_SIZE as f32;
@@ -542,6 +564,15 @@ fn draw_selection_overlay(app: &mut App, ctx: &egui::Context, ppp: f64) {
             let hr = Rect::from_center_size(pt(c, ppp), Vec2::splat(hs));
             painter.rect_filled(hr, 1.0, Color32::WHITE);
             painter.rect_stroke(hr, 1.0, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
+        }
+        // Drawings can be turned.
+        if let Some(h) = app.turn_handle() {
+            let h = pt(h, ppp);
+            let edge = Pos2::new(h.x, if h.y < r.top() { r.top() } else { r.bottom() });
+            if !r.contains(h) {
+                painter.line_segment([h, edge], Stroke::new(1.5, ACCENT));
+            }
+            round_handle(&painter, h);
         }
     }
 
@@ -572,7 +603,7 @@ fn draw_frames(app: &App, ctx: &egui::Context, ppp: f64) {
         painter.text(r.min - Vec2::new(0.0, 8.0), Align2::LEFT_BOTTOM, format!("{:02}", i + 1), theme::rubik(13.0), theme::WHITE);
     }
     if app.tool.frame && app.cursor_in_window && !app.space_down && !ctx.is_pointer_over_egui() {
-        let r = on_screen(app.frame_spot(), crate::frames::SIZE);
+        let r = on_screen(app.frame_spot(), app.frame_format().1);
         painter.rect_filled(r, 0.0, Color32::from_white_alpha(36));
         painter.rect_stroke(r, 0.0, Stroke::new(1.5, ACCENT), StrokeKind::Outside);
     }
@@ -737,6 +768,14 @@ const CLIP_UI_PT: f32 = 200.0;
 /// Its buttons sit inside it if they fit in there at this size, otherwise always above it.
 const CLIP_UI_INSIDE_PT: f32 = 360.0;
 const CLIP_UI_FADE_SECS: f32 = 0.1;
+/// Zoomed in until a clip fills the window (this many times its size both ways), it has none either:
+/// they'd only lie on the picture.
+const CLIP_UI_MAX: f32 = 1.05;
+
+/// The clip (its size on screen) fills the whole window.
+fn zoomed_into(clip: Vec2, window: Vec2) -> bool {
+    (clip.x / window.x).min(clip.y / window.y) > CLIP_UI_MAX
+}
 
 /// Where the buttons of a clip go and from which size on they show: (inside it, its longer side
 /// on screen). Doesn't depend on the zoom, so they never jump while zooming.
@@ -754,14 +793,16 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
     let Some(it) = app.board.items().iter().find(|i| i.id == item_id) else { return };
     let Some(v) = app.media.get(mid).and_then(|m| m.video.as_ref()) else { return };
 
-    // Zoomed far out (the clip is small): all of it fades away.
+    // Zoomed far out (the clip is small), or far into it: all of it fades away.
     let width = |s: &str| galley(ctx, s, theme::rubik(16.0), theme::WHITE).size().x + 30.0;
     let crop_w = width("Crop");
     let sequence = app.sequence_of(mid);
     let (inside, show_from) =
         clip_ui(Vec2::new(it.size.x as f32, it.size.y as f32), crop_w + if sequence.is_some() { width("Export") + width("Refresh") + 16.0 } else { 0.0 });
-    let big = (it.size.max_element() * app.camera.zoom / ppp) as f32 >= show_from;
-    let shown = ctx.animate_bool_with_time(egui::Id::unique(("clip-controls", item_id)), big, CLIP_UI_FADE_SECS);
+    let on_screen = it.size * app.camera.zoom / ppp;
+    let on_screen = Vec2::new(on_screen.x as f32, on_screen.y as f32);
+    let fits = on_screen.max_elem() >= show_from && !zoomed_into(on_screen, ctx.content_rect().size());
+    let shown = ctx.animate_bool_with_time(egui::Id::unique(("clip-controls", item_id)), fits, CLIP_UI_FADE_SECS);
     if shown <= 0.0 {
         return;
     }

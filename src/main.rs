@@ -40,6 +40,7 @@ mod project;
 mod recent;
 mod sequence;
 mod session;
+mod shape_edit;
 mod theme;
 mod render;
 mod server_app;

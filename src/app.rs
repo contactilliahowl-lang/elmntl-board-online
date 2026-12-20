@@ -1490,8 +1490,12 @@ impl App {
                 if !self.fade_start.is_empty() || !self.fade_queue.is_empty() {
                     color[3] *= self.fade_alpha(it.id);
                 }
-                match s.fill_box(it.pos, it.size) {
-                    Some((min, max)) => self.add_fill(&mut segs, &mut batches, s.fill, min, max, s.round(it.size), color),
+                let fill = match s.turned(it.pos, it.size) {
+                    Some(t) => Some((t.c - t.half(), t.c + t.half(), t.angle())),
+                    None => s.fill_box(it.pos, it.size).map(|(min, max)| (min, max, 0.0)),
+                };
+                match fill {
+                    Some((min, max, angle)) => self.add_fill(&mut segs, &mut batches, s.fill, min, max, angle, s.round(it.size), color),
                     None => self.add_stroke(&mut segs, &mut batches, s.world(it.pos, it.size).into_iter(), s.width(it.size), color),
                 }
                 continue;
@@ -1551,7 +1555,7 @@ impl App {
             let color = self.ink(color);
             if fill != 0 {
                 let (min, max) = pts.iter().fold((pts[0], pts[0]), |(a, b), p| (a.min(*p), b.max(*p)));
-                self.add_fill(&mut segs, &mut batches, fill, min, max, round, color);
+                self.add_fill(&mut segs, &mut batches, fill, min, max, 0.0, round, color);
             } else {
                 self.add_stroke(&mut segs, &mut batches, pts.into_iter(), width, color);
             }
@@ -1565,23 +1569,24 @@ impl App {
         [c[0], c[1], c[2], 1.0]
     }
 
-    /// The pieces of a stroke (points and width in world units).
-    /// A filled rectangle (corners rounded by `round`) or ellipse, from `min` to `max` (world).
+    /// A filled rectangle (corners rounded by `round`) or ellipse, from `min` to `max` (world),
+    /// turned by `angle` around its middle.
     #[allow(clippy::too_many_arguments)]
-    fn add_fill(&self, segs: &mut Vec<Seg>, batches: &mut Vec<(BatchKey, Range<u32>)>, fill: u8, min: DVec2, max: DVec2, round: f64, color: [f32; 4]) {
+    fn add_fill(&self, segs: &mut Vec<Seg>, batches: &mut Vec<(BatchKey, Range<u32>)>, fill: u8, min: DVec2, max: DVec2, angle: f64, round: f64, color: [f32; 4]) {
         if color[3] <= 0.0 {
             return;
         }
         let (a, b) = (self.camera.world_to_screen(min), self.camera.world_to_screen(max));
         let i = segs.len() as u32;
         let r = (round * self.camera.zoom) as f32;
-        segs.push(Seg { ends: [a.x as f32, a.y as f32, b.x as f32, b.y as f32], color, width: [r, fill as f32, 0.0, 0.0] });
+        segs.push(Seg { ends: [a.x as f32, a.y as f32, b.x as f32, b.y as f32], color, width: [r, fill as f32, angle as f32, 0.0] });
         match batches.last_mut() {
             Some((BatchKey::Segs, r)) => r.end = i + 1,
             _ => batches.push((BatchKey::Segs, i..i + 1)),
         }
     }
 
+    /// The pieces of a stroke (points and width in world units).
     fn add_stroke(&self, segs: &mut Vec<Seg>, batches: &mut Vec<(BatchKey, Range<u32>)>, pts: impl Iterator<Item = DVec2>, width: f64, color: [f32; 4]) {
         if color[3] <= 0.0 {
             return;

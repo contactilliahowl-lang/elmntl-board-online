@@ -1,4 +1,4 @@
-//! Storyboard frames: white 1920 x 1080 sheets that carry what's on them.
+//! Storyboard frames: white sheets in a few formats (`RATIOS`) that carry what's on them.
 //!
 //! A frame is a solid-color item (`SOLID_MEDIA`), so files, live boards and older versions know
 //! it. Frames stay below everything else (`Board::bring_to_front`, `send_to_back`), and what
@@ -11,7 +11,15 @@ use glam::DVec2;
 use crate::app::App;
 use crate::board::{Item, ItemId, SOLID_MEDIA};
 
-pub const SIZE: DVec2 = DVec2::new(1920.0, 1080.0);
+/// What the frame tool can place: name and size.
+pub const RATIOS: [(&str, DVec2); 4] = [
+    ("9:16", DVec2::new(1080.0, 1920.0)),
+    ("4:3", DVec2::new(1440.0, 1080.0)),
+    ("16:9", DVec2::new(1920.0, 1080.0)),
+    ("21:9", DVec2::new(2520.0, 1080.0)),
+];
+/// 16:9, the one to start with.
+pub const WIDE: u8 = 2;
 const GAP: f64 = 120.0;
 /// Between rows (the numbers are there).
 const ROW_GAP: f64 = 200.0;
@@ -40,25 +48,25 @@ fn next_to(frames: &[Rect], from: Rect, size: DVec2) -> DVec2 {
 }
 
 /// Where a click at `p` puts a new frame: in line with the frame it's next to, or around `p`.
-fn spot(frames: &[Rect], p: DVec2) -> DVec2 {
+fn spot(frames: &[Rect], p: DVec2, new: DVec2) -> DVec2 {
     if let Some(f) = frames.iter().rev().find(|f| inside(p, **f)) {
-        return next_to(frames, *f, SIZE);
+        return next_to(frames, *f, new);
     }
     let gap = DVec2::new(GAP, ROW_GAP);
-    let free = p - SIZE * 0.5;
-    let blocked = frames.iter().any(|f| overlap(*f, (free, SIZE)));
+    let free = p - new * 0.5;
+    let blocked = frames.iter().any(|f| overlap(*f, (free, new)));
     frames
         .iter()
         .flat_map(|(pos, size)| {
             [
                 DVec2::new(pos.x + size.x + GAP, pos.y),
                 DVec2::new(pos.x, pos.y + size.y + ROW_GAP),
-                DVec2::new(pos.x - SIZE.x - GAP, pos.y),
-                DVec2::new(pos.x, pos.y - SIZE.y - ROW_GAP),
+                DVec2::new(pos.x - new.x - GAP, pos.y),
+                DVec2::new(pos.x, pos.y - new.y - ROW_GAP),
             ]
         })
-        .filter(|at| blocked || inside(p, (*at - gap, SIZE + gap * 2.0)))
-        .filter(|at| !frames.iter().any(|f| overlap(*f, (*at, SIZE))))
+        .filter(|at| blocked || inside(p, (*at - gap, new + gap * 2.0)))
+        .filter(|at| !frames.iter().any(|f| overlap(*f, (*at, new))))
         .min_by(|a, b| a.distance_squared(free).total_cmp(&b.distance_squared(free)))
         .unwrap_or(free)
 }
@@ -161,13 +169,18 @@ impl App {
 
     /// Where the frame tool would put a frame now.
     pub fn frame_spot(&self) -> DVec2 {
-        spot(&rects(self.board.items()), self.camera.screen_to_world(self.cursor))
+        spot(&rects(self.board.items()), self.camera.screen_to_world(self.cursor), self.frame_format().1)
+    }
+
+    /// What the frame tool places now: name and size.
+    pub fn frame_format(&self) -> (&'static str, DVec2) {
+        *RATIOS.get(self.prefs.frame as usize).unwrap_or(&RATIOS[WIDE as usize])
     }
 
     pub fn place_frame(&mut self) {
-        let pos = self.frame_spot();
+        let (pos, size) = (self.frame_spot(), self.frame_format().1);
         self.board.checkpoint();
-        let id = self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size: SIZE, color: [1.0; 3], note: None, crop: None, stroke: None, comment: None });
+        let id = self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color: [1.0; 3], note: None, crop: None, stroke: None, comment: None });
         self.selection = HashSet::from([id]);
         self.board.bring_to_front(&self.selection); // (above the other frames, below the rest)
         self.tool.frame = self.mods.shift_key(); // Shift: more of them
@@ -188,26 +201,41 @@ impl App {
 mod tests {
     use super::*;
 
+    const SIZE: DVec2 = RATIOS[WIDE as usize].1;
+
     fn item(id: ItemId, media: u64, x: f64, y: f64, size: DVec2) -> Item {
         Item { id, media, pos: DVec2::new(x, y), size, color: [1.0; 3], note: None, crop: None, stroke: None, comment: None }
     }
 
     #[test]
     fn frames_line_up() {
-        assert_eq!(spot(&[], DVec2::new(1000.0, 1000.0)), DVec2::new(40.0, 460.0));
+        assert_eq!(spot(&[], DVec2::new(1000.0, 1000.0), SIZE), DVec2::new(40.0, 460.0));
         let one = [(DVec2::ZERO, SIZE)];
         // Beside it, under it, and on it.
-        assert_eq!(spot(&one, DVec2::new(2100.0, 300.0)), DVec2::new(1920.0 + GAP, 0.0));
-        assert_eq!(spot(&one, DVec2::new(900.0, 1500.0)), DVec2::new(0.0, 1080.0 + ROW_GAP));
-        assert_eq!(spot(&one, DVec2::new(500.0, 500.0)), DVec2::new(1920.0 + GAP, 0.0));
+        assert_eq!(spot(&one, DVec2::new(2100.0, 300.0), SIZE), DVec2::new(1920.0 + GAP, 0.0));
+        assert_eq!(spot(&one, DVec2::new(900.0, 1500.0), SIZE), DVec2::new(0.0, 1080.0 + ROW_GAP));
+        assert_eq!(spot(&one, DVec2::new(500.0, 500.0), SIZE), DVec2::new(1920.0 + GAP, 0.0));
         // Far away: right there.
-        assert_eq!(spot(&one, DVec2::new(9000.0, 9000.0)), DVec2::new(8040.0, 8460.0));
+        assert_eq!(spot(&one, DVec2::new(9000.0, 9000.0), SIZE), DVec2::new(8040.0, 8460.0));
         let two = [one[0], (DVec2::new(1920.0 + GAP, 0.0), SIZE)];
-        assert_eq!(spot(&two, DVec2::new(500.0, 500.0)), DVec2::new(2.0 * (1920.0 + GAP), 0.0));
+        assert_eq!(spot(&two, DVec2::new(500.0, 500.0), SIZE), DVec2::new(2.0 * (1920.0 + GAP), 0.0));
         for x in 0..40 {
             for y in 0..40 {
-                let at = spot(&two, DVec2::new(x as f64 * 200.0 - 2500.0, y as f64 * 120.0 - 1800.0));
+                let at = spot(&two, DVec2::new(x as f64 * 200.0 - 2500.0, y as f64 * 120.0 - 1800.0), SIZE);
                 assert!(!two.iter().any(|f| overlap(*f, (at, SIZE))), "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_format_finds_room() {
+        for (name, size) in RATIOS {
+            let (w, h) = name.split_once(':').unwrap();
+            assert!((size.x / size.y - w.parse::<f64>().unwrap() / h.parse::<f64>().unwrap()).abs() < 1e-9, "{name}");
+            let frames: Vec<Rect> = vec![(DVec2::ZERO, SIZE), (DVec2::new(2040.0, 0.0), RATIOS[0].1)];
+            for (x, y) in [(500.0, 500.0), (2100.0, 900.0), (900.0, 1500.0), (-400.0, 300.0), (3300.0, 100.0)] {
+                let at = spot(&frames, DVec2::new(x, y), size);
+                assert!(!frames.iter().any(|f| overlap(*f, (at, size))), "{name} {at}");
             }
         }
     }
