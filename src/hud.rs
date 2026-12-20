@@ -698,13 +698,14 @@ fn item(ui: &mut egui::Ui, rect: Rect, name: &str, on: bool, tip: String, icon: 
     let t = hover_t(ui.ctx(), &resp);
     let p = ui.painter();
     let grey = Color32::from_gray;
+    let soft = 1.0 / ui.ctx().pixels_per_point();
     if on {
         let rim = |y: f32| theme::lerp_color(grey(0x66), grey(0x96), ((y - rect.top()) / rect.height()).clamp(0.0, 1.0));
-        p.add(theme::rounded_fan(rect, 6.0, grey(0x56), rim));
+        p.add(theme::rounded_fan(rect, 6.0, soft, grey(0x56), rim));
     } else {
         p.rect_filled(rect, 6.0, theme::ITEM_FILL);
         if t > 0.0 {
-            p.add(theme::rounded_fan(rect, 6.0, grey(0x1c).gamma_multiply(t), |_| grey(0x37).gamma_multiply(t)));
+            p.add(theme::rounded_fan(rect, 6.0, soft, grey(0x1c).gamma_multiply(t), |_| grey(0x37).gamma_multiply(t)));
         }
     }
     icon(p, rect.center());

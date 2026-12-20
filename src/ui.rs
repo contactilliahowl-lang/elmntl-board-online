@@ -250,7 +250,7 @@ pub fn glass(ctx: &egui::Context, b: &Backdrop, rect: Rect, radius: f32, tint: C
             if b.strip.is_positive() && rect.bottom() > b.strip.top() {
                 let strip = b.strip;
                 for layer in &b.layers {
-                    shapes.push(egui::Shape::mesh(theme::rounded_mesh(rect, radius, |y| {
+                    shapes.push(egui::Shape::mesh(theme::rounded_mesh(rect, radius, 1.0 / ctx.pixels_per_point(), |y| {
                         if y < strip.top() {
                             Color32::TRANSPARENT
                         } else {

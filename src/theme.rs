@@ -180,7 +180,7 @@ pub fn vgradient(painter: &Painter, rect: Rect, stops: &[(f32, Color32)]) {
 
 /// Rounded rectangle (convex) filled with a vertical gradient from `top` to `bottom`.
 pub fn rounded_vgradient(painter: &Painter, rect: Rect, radius: f32, top: Color32, bottom: Color32) {
-    painter.add(rounded_mesh(rect, radius, |y| {
+    painter.add(rounded_mesh(rect, radius, 1.0 / painter.ctx().pixels_per_point(), |y| {
         let t = ((y - rect.top()) / rect.height()).clamp(0.0, 1.0);
         lerp_color(top, bottom, t)
     }));
@@ -202,8 +202,8 @@ pub fn gradient_at(stops: &[(f32, Color32)], t: f32) -> Color32 {
 }
 
 /// Rounded rectangle (convex) whose colour depends on the screen y (`color_at(y)`).
-pub fn rounded_mesh(rect: Rect, radius: f32, color_at: impl Fn(f32) -> Color32) -> Mesh {
-    rounded_fan(rect, radius, color_at(rect.center().y), color_at)
+pub fn rounded_mesh(rect: Rect, radius: f32, soft: f32, color_at: impl Fn(f32) -> Color32) -> Mesh {
+    rounded_fan(rect, radius, soft, color_at(rect.center().y), color_at)
 }
 
 /// The upper half of a soft round glow: `color` in the middle, nothing at `radius`.
@@ -222,7 +222,8 @@ pub fn half_glow(painter: &Painter, center: Pos2, radius: egui::Vec2, color: Col
 }
 
 /// Rounded rectangle from one colour in the middle to the ones along its edge (by their y).
-pub fn rounded_fan(rect: Rect, radius: f32, center: Color32, color_at: impl Fn(f32) -> Color32) -> Mesh {
+/// `soft`: one pixel in points. The edge fades out over that much, or the corners are steps.
+pub fn rounded_fan(rect: Rect, radius: f32, soft: f32, center: Color32, color_at: impl Fn(f32) -> Color32) -> Mesh {
     let r = radius.min(rect.height() * 0.5).min(rect.width() * 0.5);
     let mut mesh = Mesh::default();
     mesh.colored_vertex(rect.center(), center);
@@ -236,14 +237,18 @@ pub fn rounded_fan(rect: Rect, radius: f32, center: Color32, color_at: impl Fn(f
     for (center, start) in corners {
         for i in 0..=SEG {
             let a = (start + 90.0 * i as f32 / SEG as f32).to_radians();
-            let p = center + egui::vec2(a.cos(), a.sin()) * r;
+            let out = egui::vec2(a.cos(), a.sin());
+            let p = center + out * (r - soft * 0.5);
             mesh.colored_vertex(p, color_at(p.y));
+            mesh.colored_vertex(center + out * (r + soft * 0.5), Color32::TRANSPARENT);
         }
     }
     let n = mesh.vertices.len() as u32;
-    for i in 1..n {
-        let next = if i + 1 < n { i + 1 } else { 1 };
+    for i in (1..n).step_by(2) {
+        let next = if i + 2 < n { i + 2 } else { 1 };
         mesh.add_triangle(0, i, next);
+        mesh.add_triangle(i, i + 1, next + 1);
+        mesh.add_triangle(i, next + 1, next);
     }
     mesh
 }
