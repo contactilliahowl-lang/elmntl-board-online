@@ -24,7 +24,7 @@ import traceback
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "1.7.1"
+VERSION = "1.8.0"
 HERE = Path(__file__).resolve().parent
 LOG_FILE = HERE / "grab_host.log"
 COOKIE_DIR = HERE / ".cookies"
@@ -332,6 +332,30 @@ class JobError(Exception):
     pass
 
 
+def tell_shapes(job_id, shapes):
+    """How many files are coming and their shapes (width, height; 0 = not known yet), as soon
+    as they're known: the app shows a waiting card for each one."""
+    out = []
+    for wh in list(shapes)[:100]:
+        try:
+            w, h = (max(0, min(100000, int(v or 0))) for v in wh)
+        except (TypeError, ValueError):
+            w, h = 0, 0
+        out.append([w, h])
+    if out:
+        send({"type": "shapes", "id": job_id, "shapes": out})
+
+
+def as_int(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
+SHAPE_PRINT = "SHAPE {num} {count} {width} {height}"
+
+
 def stream(job_id, proc, on_line):
     JOBS[job_id] = proc
     tail = []
@@ -533,6 +557,8 @@ def run_ytdlp(job, dest, cookie_args, ffmpeg, url=None, referer=None, outname=No
             "--no-playlist", "--newline", "--progress", "--no-colors",
             "--progress-template", "download:GRAB %(progress._percent_str)s %(progress._speed_str)s",
             "--print", "after_move:FILE %(filepath)s",
+            "--print", "video:SHAPE %(playlist_index|1)s %(n_entries|1)s %(width|0)s %(height|0)s",
+            "--no-simulate",
             "-f", fmt, *sort,
             "--merge-output-format", "mp4",
             "-P", dest,
@@ -547,10 +573,17 @@ def run_ytdlp(job, dest, cookie_args, ffmpeg, url=None, referer=None, outname=No
     args += ["--", url]
 
     files = []
+    shapes = {}
 
     def on_line(line):
         m = PROGRESS_RE.match(line.strip())
-        if m:
+        if line.startswith("SHAPE "):
+            if items is None:
+                num, count, w, h = (as_int(v) for v in (line.split() + ["0"] * 4)[1:5])
+                shapes[max(num, 1)] = (w, h)
+                count = max(count, max(shapes), 1)
+                tell_shapes(job_id, [shapes.get(i, (0, 0)) for i in range(1, min(count, 100) + 1)])
+        elif m:
             send({"type": "progress", "id": job_id, "percent": float(m.group(1)),
                   "text": (label + m.group(2).strip()).strip()})
         elif line.startswith("FILE "):
@@ -598,15 +631,23 @@ def run_gallerydl(job, dest, cookie_args):
     if not is_http_url(url):
         raise JobError("Invalid URL")
     send({"type": "status", "id": job_id, "text": "Fetching original files…"})
+    shape_args = ["--Print", "prepare:" + SHAPE_PRINT]
     args = [*PY, "-m", "gallery_dl",
-            "-D", dest,
+            "-D", dest, *shape_args,
             *cookie_args, "--", url]
     files = []
     errors = []
     count = [0]
+    shapes = {}
 
     def on_line(line):
         s = line.strip()
+        if s.startswith("SHAPE "):
+            num, total, w, h = (as_int(v) for v in (s.split() + ["0"] * 4)[1:5])
+            shapes[num or len(shapes) + 1] = (w, h)
+            total = max(total, max(shapes), 1)
+            tell_shapes(job_id, [shapes.get(i, (0, 0)) for i in range(1, min(total, 100) + 1)])
+            return
         if "][error]" in s:
             errors.append(s)
         if s.startswith("# "):  # already downloaded earlier
@@ -622,6 +663,9 @@ def run_gallerydl(job, dest, cookie_args):
     for wait in (2, None):
         errors.clear()
         code, tail = stream(job_id, popen(args), on_line)
+        if not files and any("unrecognized arguments" in l for l in tail):  # an older gallery-dl
+            args = [a for a in args if a not in shape_args]
+            code, tail = stream(job_id, popen(args), on_line)
         files = list(dict.fromkeys(files))
         # (the exit code alone says nothing: it's also 4 for complete posts with a Vimeo clip)
         if not errors or not files or wait is None:
@@ -653,6 +697,12 @@ def run_instagram_public(job, dest, cookie_args, ffmpeg):
         return None
     if job_id in CANCELLED:
         raise JobError("Cancelled")
+    def shape(e):
+        if not e:
+            return (0, 0)
+        best = max((t for t in e.get("thumbnails") or [] if t.get("width")), key=lambda t: t["width"], default={})
+        return (e.get("width") or best.get("width"), e.get("height") or best.get("height"))
+    tell_shapes(job_id, [shape(e) for e in entries])
     found, videos, missing = {}, [], 0
     for i, e in enumerate(entries, 1):
         if not e:
@@ -721,6 +771,8 @@ def run_x_public(job, dest, ffmpeg):
         log("x embed failed:", e)
         return None
     media = info.get("mediaDetails") or []
+    tell_shapes(job_id, [((it.get("original_info") or {}).get("width"), (it.get("original_info") or {}).get("height"))
+                         for it in media])
     files, missing = [], 0
     for i, it in enumerate(media, 1):
         if job_id in CANCELLED:

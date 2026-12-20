@@ -2325,16 +2325,22 @@ impl App {
     /// cursor; several land as a tidy row layout.
     /// Returns the new items, in order.
     pub fn import_files(&mut self, paths: Vec<PathBuf>, anchor: Option<DVec2>) -> Vec<ItemId> {
-        self.import_files_opts(paths, anchor, false)
+        self.import_files_opts(paths, anchor, false, None)
     }
 
     /// `import_files`, but placed in the nearest free space around `anchor` so nothing
     /// already on the board gets covered (downloads use this).
     pub fn import_files_beside(&mut self, paths: Vec<PathBuf>, anchor: Option<DVec2>) -> Vec<ItemId> {
-        self.import_files_opts(paths, anchor, true)
+        self.import_files_opts(paths, anchor, true, None)
     }
 
-    fn import_files_opts(&mut self, paths: Vec<PathBuf>, anchor: Option<DVec2>, beside: bool) -> Vec<ItemId> {
+    /// A download whose places were planned while it ran (see `arrivals`): each file goes in its
+    /// place if as many came as were announced, otherwise as usual around `anchor`.
+    fn import_files_into(&mut self, paths: Vec<PathBuf>, anchor: Option<DVec2>, plan: Option<arrivals::Plan>) -> Vec<ItemId> {
+        self.import_files_opts(paths, anchor, true, plan)
+    }
+
+    fn import_files_opts(&mut self, paths: Vec<PathBuf>, anchor: Option<DVec2>, beside: bool, plan: Option<arrivals::Plan>) -> Vec<ItemId> {
         let candidates = files_in(paths);
         let mut skipped = 0usize;
         // (path, size guess, kind). Videos are probed in the background; assume 16:9 until then.
@@ -2361,7 +2367,23 @@ impl App {
         let anchor = self.drop_anchor(anchor);
         let zoom = self.camera.zoom;
         let mut grid: Option<(DVec2, f64, f64)> = None; // top-left, cell height, gap
-        let rects = if entries.len() == 1 {
+        let plan = plan.filter(|p| p.slots.len() == entries.len());
+        let rects = if let Some(plan) = plan {
+            // Pictures fitted in their places (the post's shapes: the same but for rounding);
+            // videos take theirs until they're measured.
+            grid = plan.grid;
+            entries
+                .iter()
+                .zip(plan.slots)
+                .map(|((_, s, kind), (pos, size))| {
+                    if *kind == MediaKind::Video || s.x <= 0.0 || s.y <= 0.0 {
+                        return (pos, size);
+                    }
+                    let fit = *s * (size.x / s.x).min(size.y / s.y);
+                    (pos + (size - fit) * 0.5, fit)
+                })
+                .collect()
+        } else if entries.len() == 1 {
             let max_side = self.camera.viewport.min_element() * 0.6 / zoom;
             let s = entries[0].1;
             let size = s * (max_side / s.max_element()).min(1.0);
@@ -2692,11 +2714,12 @@ impl App {
                         continue;
                     }
                     let n = files.len();
-                    // Where its waiting card is (or was meant to be).
-                    let anchor = Some(self.waiting_spot(&job.id).unwrap_or(job.anchor));
+                    // Where its waiting card is (or was meant to be), in the places planned.
+                    let (spot, plan) = self.waiting_spot(&job.id).unzip();
+                    let anchor = Some(spot.unwrap_or(job.anchor));
                     // Into the board that asked for it, even if another tab is showing now.
                     if job.owner == self.media.owner {
-                        let ids = self.import_files_beside(files, anchor);
+                        let ids = self.import_files_into(files, anchor, plan.flatten());
                         // No selection box around them while they fade in.
                         self.selection.clear();
                         self.landed(&job.id, &ids);

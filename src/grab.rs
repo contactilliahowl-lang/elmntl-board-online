@@ -30,7 +30,13 @@ pub struct Job {
     /// Tab (doc id) that asked for it, and where on that board the files go (world space).
     pub owner: u64,
     pub anchor: DVec2,
+    /// How many files are coming and their shapes (width, height; zero = not known yet), as soon
+    /// as the helper knows (before they're downloaded). Empty = not known.
+    pub shapes: Vec<DVec2>,
 }
+
+/// At most this many shapes of one download are kept.
+const MAX_SHAPES: usize = 100;
 
 /// What the app should do after `Grabber::poll`.
 pub enum Event {
@@ -167,6 +173,7 @@ impl Grabber {
             text: "Starting…".into(),
             owner,
             anchor,
+            shapes: Vec::new(),
         });
         Ok(())
     }
@@ -222,7 +229,7 @@ impl Grabber {
             self.busy_since = Some(Instant::now());
         }
         let platform = "Instagram".to_string();
-        self.jobs.push(Job { id: id.clone(), platform, percent: None, text: "Starting…".into(), owner, anchor });
+        self.jobs.push(Job { id: id.clone(), platform, percent: None, text: "Starting…".into(), owner, anchor, shapes: Vec::new() });
         self.fakes.push((id, files, Instant::now() + Duration::from_secs_f32(secs)));
     }
 
@@ -230,6 +237,18 @@ impl Grabber {
     pub fn poll(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
         let now = Instant::now();
+        // A pretend download knows its files' shapes after a second, like a real one after reading the post.
+        for (id, files, due) in &self.fakes {
+            if let Some(j) = self.jobs.iter_mut().find(|j| &j.id == id)
+                && j.shapes.is_empty()
+                && *due <= now + Duration::from_secs(2)
+            {
+                j.shapes = files
+                    .iter()
+                    .map(|f| crate::media::probe_dimensions(f).map_or(DVec2::ZERO, |(w, h)| DVec2::new(w as f64, h as f64)))
+                    .collect();
+            }
+        }
         let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.fakes).into_iter().partition(|f| f.2 <= now);
         self.fakes = later;
         for (id, files, _) in due {
@@ -303,6 +322,13 @@ impl Grabber {
                     Some(t) if !t.is_empty() => format!("{p:.0}% · {t}"),
                     _ => format!("{p:.0}%"),
                 };
+            }
+            "shapes" => {
+                let num = |v: &Value| v.as_f64().unwrap_or(0.0).clamp(0.0, 100_000.0);
+                self.jobs[i].shapes = msg["shapes"]
+                    .as_array()
+                    .map(|a| a.iter().take(MAX_SHAPES).map(|wh| DVec2::new(num(&wh[0]), num(&wh[1]))).collect())
+                    .unwrap_or_default();
             }
             "done" => {
                 let mut job = self.jobs.remove(i);

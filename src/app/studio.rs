@@ -740,7 +740,7 @@ impl App {
                 "say" => self.set_status(arg),
                 "alert" => self.set_alert(arg.into()),
                 "glow" => {
-                    let job = crate::grab::Job { id: "test".into(), platform: "a test".into(), percent: Some(40.0), text: String::new(), owner: 0, anchor: DVec2::ZERO };
+                    let job = crate::grab::Job { id: "test".into(), platform: "a test".into(), percent: Some(40.0), text: String::new(), owner: 0, anchor: DVec2::ZERO, shapes: Vec::new() };
                     self.grab.jobs.push(job);
                     self.grab.busy_since = Some(Instant::now());
                 }
