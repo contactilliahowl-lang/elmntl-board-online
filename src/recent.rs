@@ -3,7 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-pub const MAX: usize = 10;
+/// The menu shows the first few, its "Show all" list every one.
+pub const MAX: usize = 30;
 
 fn file() -> PathBuf {
     crate::ffmpeg::app_dir().join("recent.json")
@@ -65,11 +66,11 @@ mod tests {
     #[test]
     fn newest_first_no_duplicates_capped() {
         let mut list = Vec::new();
-        for i in 0..12 {
+        for i in 0..MAX + 2 {
             insert_front(&mut list, PathBuf::from(format!("C:\\boards\\b{i}.elmb")));
         }
         assert_eq!(list.len(), MAX);
-        assert_eq!(list[0], PathBuf::from("C:\\boards\\b11.elmb"));
+        assert_eq!(list[0], PathBuf::from(format!("C:\\boards\\b{}.elmb", MAX + 1)));
         insert_front(&mut list, PathBuf::from("C:\\boards\\b5.elmb"));
         assert_eq!(list.len(), MAX);
         assert_eq!(list[0], PathBuf::from("C:\\boards\\b5.elmb"));

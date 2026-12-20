@@ -61,11 +61,15 @@ fn panel(ctx: &egui::Context, tex: &Backdrop, rect: Rect, radius: f32) -> egui::
 enum Sub {
     File,
     Studio,
+    Recent,
 }
 
 const ROW_H: f32 = 24.0;
 const MENU_W: f32 = 313.0;
 const SUB_W: f32 = 183.0;
+/// "Show all": the list of every recent board, and how many the menu itself shows.
+const RECENT_W: f32 = 420.0;
+const RECENT_SHOWN: usize = 6;
 const MENU_TEXT: f32 = 11.2;
 /// The submenu stays this long while the mouse crosses other rows on its way there.
 const SUB_STAYS: f64 = 0.3;
@@ -109,6 +113,24 @@ fn menu_row(ui: &mut egui::Ui, left: &str, right: &str, dim: bool, sub: Option<b
         p.add(egui::Shape::line(vec![c + Vec2::new(-2.5, -3.5), c + Vec2::new(2.5, 0.0), c + Vec2::new(-2.5, 3.5)], Stroke::new(1.0, color)));
     }
     resp
+}
+
+/// A recent board: a click opens it, a right-click shows it in its folder. True: close the menu.
+fn recent_row(ui: &mut egui::Ui, path: &std::path::Path, actions: &mut UiActions) -> bool {
+    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let folder = path.parent().map(|f| short_folder(&f.display().to_string())).unwrap_or_default();
+    let exists = path.is_file();
+    let tip = if exists { format!("{}\nRight-click: show in its folder", path.display()) } else { format!("{} - not found", path.display()) };
+    let resp = menu_row(ui, &name, &folder, !exists, None).on_hover_text(tip);
+    if resp.clicked() {
+        actions.open_recent = Some(path.to_path_buf());
+        return true;
+    }
+    let show = resp.secondary_clicked() && exists;
+    if show {
+        crate::install::show_in_folder(path);
+    }
+    show
 }
 
 /// A section's name with a line after it.
@@ -201,19 +223,11 @@ pub fn draw_menu(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
                 close |= studio_boards(app, ui, actions);
 
                 menu_title(ui, "Recent");
-                for path in &app.recent {
-                    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                    let folder = path.parent().map(|f| short_folder(&f.display().to_string())).unwrap_or_default();
-                    let exists = path.is_file();
-                    let tip = if exists { format!("{}\nRight-click: show in its folder", path.display()) } else { format!("{} - not found", path.display()) };
-                    let resp = menu_row(ui, &name, &folder, !exists, None).on_hover_text(tip);
-                    if resp.clicked() {
-                        actions.open_recent = Some(path.clone());
-                        close = true;
-                    } else if resp.secondary_clicked() && exists {
-                        crate::install::show_in_folder(path);
-                        close = true;
-                    }
+                for path in app.recent.iter().take(RECENT_SHOWN) {
+                    close |= recent_row(ui, path, actions);
+                }
+                if app.recent.len() > RECENT_SHOWN {
+                    parent(ui, "Show all", Sub::Recent);
                 }
                 if app.recent.is_empty() {
                     menu_row(ui, "No recent boards yet", "", true, None);
@@ -343,19 +357,26 @@ fn studio_boards(app: &App, ui: &mut egui::Ui, actions: &mut UiActions) -> bool 
 
 /// File or Studio, level with its row in the menu. Returns (something was picked, where it is).
 fn draw_submenu(app: &App, ctx: &egui::Context, tex: &Backdrop, which: Sub, row: Rect, shown: f32, actions: &mut UiActions) -> (bool, Rect) {
-    let id = egui::Id::unique(("submenu", which == Sub::File));
+    let id = egui::Id::unique(("submenu", which as u8));
     let screen = ctx.content_rect();
-    let height = ctx.memory(|m| m.area_rect(id)).map_or(170.0, |r| r.height());
+    let left = EDGE + MENU_W + 9.0;
+    let (width, fit, height) = if which == Sub::Recent {
+        let full = (app.recent.len() + 1) as f32 * (ROW_H + 4.0) - 4.0;
+        let fit = menu_fit(full, screen.height() - 2.0 * EDGE - 30.0);
+        (RECENT_W.min(screen.right() - EDGE - left).max(SUB_W), fit, full * fit + 30.0)
+    } else {
+        (SUB_W, 1.0, ctx.memory(|m| m.area_rect(id)).map_or(170.0, |r| r.height()))
+    };
     let y = (row.top() - 15.0).min(screen.bottom() - height - EDGE).max(EDGE);
     let cmd = cmd_label();
     let mut close = false;
     let on = app.online_here();
-    let area = egui::Area::new(id).fixed_pos(Pos2::new(EDGE + MENU_W + 9.0, y)).constrain(false).order(egui::Order::Foreground).show(ctx, |ui| {
+    let area = egui::Area::new(id).fixed_pos(Pos2::new(left, y)).constrain(false).order(egui::Order::Foreground).show(ctx, |ui| {
         ui.multiply_opacity(shown);
-        ui.set_width(SUB_W);
+        ui.set_width(width);
         let bg = ui.painter().add(egui::Shape::Noop);
         let frame = egui::Frame::NONE.inner_margin(egui::Margin::same(15)).show(ui, |ui| {
-            menu_rows(ui, 1.0);
+            menu_rows(ui, fit);
             let mut item = |ui: &mut egui::Ui, label: &str, tip: String, dim: bool| {
                 let picked = menu_row(ui, label, "", dim, None).on_hover_text(tip).clicked() && !dim;
                 close |= picked;
@@ -373,6 +394,12 @@ fn draw_submenu(app: &App, ctx: &egui::Context, tex: &Backdrop, which: Sub, row:
                     } else {
                         actions.save_as |= item(ui, "Save as copy", format!("{cmd}+Shift+S"), false);
                         actions.share_online |= item(ui, "Share this file", SHARE_TIP.into(), false);
+                    }
+                }
+                Sub::Recent => {
+                    menu_title(ui, "Recent");
+                    for path in &app.recent {
+                        close |= recent_row(ui, path, actions);
                     }
                 }
                 Sub::Studio => {
