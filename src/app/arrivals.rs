@@ -15,7 +15,11 @@ const SHOW: f32 = 0.9;
 /// Pictures of one download start their reveal this far apart.
 pub(super) const REVEAL_STAGGER: Duration = Duration::from_millis(350);
 /// Cards fade in and out this fast, and take `GROW` to move into a new shape.
-const CARD_IN: f32 = 0.4;
+const CARD_IN: f32 = 0.9;
+/// Cards of one download appear this far apart, and are seen at least `HOLD` before their
+/// picture comes ("make the squares appear smoother": they had almost popped in).
+const CARD_STAGGER: f32 = 0.12;
+const HOLD: f32 = 1.3;
 const CARD_OUT: f32 = 0.3;
 const GROW: f32 = 0.6;
 /// The cards' colour: a dark grey, just lighter than the board (#0d0d0d).
@@ -67,6 +71,11 @@ impl Card {
 
     /// Where it is now, world space.
     fn rect(&self) -> (DVec2, DVec2) {
+        if self.from.is_none() {
+            let k = 0.92 + 0.08 * self.appear() as f64;
+            let (p, s) = self.to;
+            return (p + s * (1.0 - k) * 0.5, s * k);
+        }
         match self.from {
             Some(from) => {
                 let k = self.moving() as f64;
@@ -76,8 +85,18 @@ impl Card {
         }
     }
 
+    /// Seconds since it started to appear (it may be waiting for its turn: then 0).
+    fn age(&self) -> f32 {
+        Instant::now().saturating_duration_since(self.born).as_secs_f32()
+    }
+
+    /// 0..1 while it appears: it fades in and grows from a little smaller.
+    fn appear(&self) -> f32 {
+        if self.from.is_some() { 1.0 } else { ease_out(self.age() / CARD_IN) }
+    }
+
     fn alpha(&self) -> f32 {
-        let mut a = if self.from.is_none() { ease_out(self.born.elapsed().as_secs_f32() / CARD_IN) } else { 1.0 };
+        let mut a = self.appear();
         if let Some(g) = self.gone {
             a *= 1.0 - (g.elapsed().as_secs_f32() / CARD_OUT).clamp(0.0, 1.0);
         }
@@ -202,7 +221,8 @@ impl App {
                     c.moved = now;
                 } else {
                     let seed = self.new_seed(n + 1);
-                    self.cards.push(Card { job: name.clone(), owner, n, from: None, to: *slot, moved: now, item: None, born: now, gone: None, seed });
+                    let born = now + Duration::from_secs_f32(n.min(20) as f32 * CARD_STAGGER);
+                    self.cards.push(Card { job: name.clone(), owner, n, from: None, to: *slot, moved: now, item: None, born, gone: None, seed });
                 }
             }
             for c in self.cards.iter_mut().filter(|c| c.job == name && c.n >= plan.slots.len() && c.gone.is_none()) {
@@ -269,7 +289,8 @@ impl App {
             } else {
                 // Not announced: its card fades in where it landed.
                 let seed = self.new_seed(n + 1);
-                self.cards.push(Card { job: job.to_string(), owner, n, from: None, to, moved: now, item: Some(*id), born: now, gone: None, seed });
+                let born = now + Duration::from_secs_f32(n.min(20) as f32 * CARD_STAGGER);
+                self.cards.push(Card { job: job.to_string(), owner, n, from: None, to, moved: now, item: Some(*id), born, gone: None, seed });
             }
         }
         for c in self.cards.iter_mut().filter(|c| c.job == job && c.item.is_none()) {
@@ -286,7 +307,7 @@ impl App {
         self.cards
             .iter()
             .find(|c| c.item == Some(id))
-            .is_none_or(|c| c.moving() >= 1.0 && c.born.elapsed().as_secs_f32() >= CARD_IN)
+            .is_none_or(|c| c.moving() >= 1.0 && c.age() >= HOLD)
     }
 
     /// How a downloaded item looks `t` seconds into its reveal: opacity, blur in pixels (for
@@ -342,7 +363,7 @@ impl App {
                 let k = c.moving();
                 std::array::from_fn(|i| from[i] + (rect[i] - from[i]) * k)
             }
-            None => rect,
+            None => self.screen_rect(c.rect()),
         };
         Some(self.card_instance(rect, c.alpha(), c.seed))
     }
