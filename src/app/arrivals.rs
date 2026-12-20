@@ -1,9 +1,9 @@
 //! Downloads from socials arriving on the board (Illia, 21 Dec: the animation from the
-//! "image generation" page). While a download runs, a dark card with drifting dot clouds
-//! waits where the media will land. As soon as the helper knows how many files are coming
-//! and their shapes (from the post, before they're downloaded), the card splits into one card
-//! per file, each growing into its own shape and place ("firstly it must analyze how many
-//! images are coming and prep anim"). When the files are there, each lands in its card and,
+//! "image generation" page). As soon as the helper knows how many files a download brings
+//! and their shapes (from the post, before they're downloaded), a dark card with drifting dot
+//! clouds fades in for each, in its shape and the place its file will take ("firstly it must
+//! analyze how many images are coming and prep anim"; "skip that first big square": the spot
+//! is chosen while nothing shows, a `Waiting` is never drawn). When the files are there, each lands in its card and,
 //! one after the other, fades in from 0 to 100 % and comes into focus from a blur while dots
 //! over it fade away. Only on this PC: cards are no board items (never saved, never sent).
 
@@ -29,7 +29,7 @@ pub(super) struct Plan {
     pub(super) grid: Option<(DVec2, f64, f64)>,
 }
 
-/// The card shown while a download runs, until it knows what's coming.
+/// A download running: where its files will go (never drawn).
 pub(super) struct Waiting {
     job: String,
     owner: u64,
@@ -38,12 +38,8 @@ pub(super) struct Waiting {
     size: DVec2,
     /// The zoom when it appeared: its plan keeps that scale.
     zoom: f64,
-    born: Instant,
-    /// Split into a card per file since (it fades out under them).
-    split: Option<Instant>,
     /// The download ended (files there, or it failed).
     gone: Option<Instant>,
-    seed: f32,
     /// The shapes `plan` was made for.
     shapes: Vec<DVec2>,
     plan: Option<Plan>,
@@ -96,10 +92,6 @@ fn ease_out(t: f32) -> f32 {
 fn smooth(a: f32, b: f32, x: f32) -> f32 {
     let u = ((x - a) / (b - a)).clamp(0.0, 1.0);
     u * u * (3.0 - 2.0 * u)
-}
-
-fn faded(since: Option<Instant>) -> f32 {
-    since.map_or(1.0, |g| 1.0 - (g.elapsed().as_secs_f32() / CARD_OUT).clamp(0.0, 1.0))
 }
 
 impl App {
@@ -178,17 +170,13 @@ impl App {
             }) {
                 min.x += size.x + gap;
             }
-            let seed = self.new_seed(self.waiting.len());
             self.waiting.push(Waiting {
                 job,
                 owner,
                 min,
                 size,
                 zoom,
-                born: now,
-                split: None,
                 gone: None,
-                seed,
                 shapes: Vec::new(),
                 plan: None,
             });
@@ -205,7 +193,7 @@ impl App {
                 continue;
             }
             let shapes = job.shapes.clone();
-            let (centre, zoom, from, name) = (w.min + w.size * 0.5, w.zoom, (w.min, w.size), w.job.clone());
+            let (centre, zoom, name) = (w.min + w.size * 0.5, w.zoom, w.job.clone());
             let plan = self.make_plan(&shapes, centre, zoom);
             for (n, slot) in plan.slots.iter().enumerate() {
                 if let Some(c) = self.cards.iter_mut().find(|c| c.job == name && c.n == n && c.gone.is_none()) {
@@ -214,14 +202,13 @@ impl App {
                     c.moved = now;
                 } else {
                     let seed = self.new_seed(n + 1);
-                    self.cards.push(Card { job: name.clone(), owner, n, from: Some(from), to: *slot, moved: now, item: None, born: now, gone: None, seed });
+                    self.cards.push(Card { job: name.clone(), owner, n, from: None, to: *slot, moved: now, item: None, born: now, gone: None, seed });
                 }
             }
             for c in self.cards.iter_mut().filter(|c| c.job == name && c.n >= plan.slots.len() && c.gone.is_none()) {
                 c.gone = Some(now);
             }
             let w = &mut self.waiting[i];
-            w.split.get_or_insert(now);
             w.shapes = shapes;
             w.plan = Some(plan);
         }
@@ -265,18 +252,24 @@ impl App {
     pub(super) fn landed(&mut self, job: &str, ids: &[ItemId]) {
         let now = Instant::now();
         let owner = self.media.owner;
-        let start = self.waiting.iter().find(|w| w.job == job).map(|w| (w.min, w.size));
         for (n, id) in ids.iter().enumerate() {
             let Some(it) = self.board.get(*id) else { continue };
             let to = (it.pos, it.size);
             if let Some(c) = self.cards.iter_mut().find(|c| c.job == job && c.n == n && c.gone.is_none()) {
-                c.from = Some(c.rect());
+                // (it only moves if the file isn't quite where it was planned)
+                let now_at = c.rect();
+                if (now_at.0 - to.0).abs().max_element() > to.1.max_element() * 0.01
+                    || (now_at.1 - to.1).abs().max_element() > to.1.max_element() * 0.01
+                {
+                    c.from = Some(now_at);
+                    c.moved = now;
+                }
                 c.to = to;
-                c.moved = now;
                 c.item = Some(*id);
             } else {
+                // Not announced: its card fades in where it landed.
                 let seed = self.new_seed(n + 1);
-                self.cards.push(Card { job: job.to_string(), owner, n, from: start, to, moved: now, item: Some(*id), born: now, gone: None, seed });
+                self.cards.push(Card { job: job.to_string(), owner, n, from: None, to, moved: now, item: Some(*id), born: now, gone: None, seed });
             }
         }
         for c in self.cards.iter_mut().filter(|c| c.job == job && c.item.is_none()) {
@@ -290,7 +283,10 @@ impl App {
 
     /// The picture's card has its shape and place: it may start showing.
     pub(super) fn card_ready(&self, id: ItemId) -> bool {
-        self.cards.iter().find(|c| c.item == Some(id)).is_none_or(|c| c.moving() >= 1.0)
+        self.cards
+            .iter()
+            .find(|c| c.item == Some(id))
+            .is_none_or(|c| c.moving() >= 1.0 && c.born.elapsed().as_secs_f32() >= CARD_IN)
     }
 
     /// How a downloaded item looks `t` seconds into its reveal: opacity, blur in pixels (for
@@ -351,18 +347,10 @@ impl App {
         Some(self.card_instance(rect, c.alpha(), c.seed))
     }
 
-    /// The waiting cards of the showing board, and the cards of files still coming.
+    /// The cards of files still coming on the showing board.
     pub(super) fn waiting_cards(&self) -> Vec<Instance> {
         let owner = self.media.owner;
-        let mut out: Vec<Instance> = self
-            .waiting
-            .iter()
-            .filter(|w| w.owner == owner)
-            .map(|w| {
-                let a = ease_out(w.born.elapsed().as_secs_f32() / CARD_IN) * faded(w.split.or(w.gone));
-                self.card_instance(self.screen_rect((w.min, w.size)), a, w.seed)
-            })
-            .collect();
+        let mut out = Vec::new();
         for c in self.cards.iter().filter(|c| c.owner == owner && c.item.is_none()) {
             out.push(self.card_instance(self.screen_rect(c.rect()), c.alpha(), c.seed));
         }
