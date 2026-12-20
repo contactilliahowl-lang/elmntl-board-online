@@ -692,20 +692,19 @@ fn row_wanted(list_open: bool, can_align: bool, pen_draws: bool) -> Option<Row> 
     }
 }
 
-/// "Toolbar/item": 30 x 30, dark; under the mouse it glows at the edges, active it's lit from below.
-fn item(ui: &mut egui::Ui, rect: Rect, name: &str, on: bool, tip: String, icon: impl FnOnce(&egui::Painter, Pos2)) -> bool {
+/// "Toolbar/item": 30 x 30, dark; under the mouse it glows at the edges, in use it's purple ("SELECTED TOOL").
+fn item(ui: &mut egui::Ui, icons: &theme::ToolIcons, rect: Rect, name: &str, on: bool, tip: String, icon: impl FnOnce(&egui::Painter, Pos2)) -> bool {
     let resp = ui.interact(rect, egui::Id::unique(("dock", name)), egui::Sense::click());
     let t = hover_t(ui.ctx(), &resp);
     let p = ui.painter();
     let grey = Color32::from_gray;
     let soft = 1.0 / ui.ctx().pixels_per_point();
     if on {
-        let rim = |y: f32| theme::lerp_color(grey(0x66), grey(0x96), ((y - rect.top()) / rect.height()).clamp(0.0, 1.0));
-        p.add(theme::rounded_fan(rect, 6.0, soft, grey(0x56), rim));
+        icons.paint_lit(p, rect);
     } else {
-        p.rect_filled(rect, 6.0, theme::ITEM_FILL);
+        p.rect_filled(rect, theme::ITEM_RADIUS, theme::ITEM_FILL);
         if t > 0.0 {
-            p.add(theme::rounded_fan(rect, 6.0, soft, grey(0x1c).gamma_multiply(t), |_| grey(0x37).gamma_multiply(t)));
+            p.add(theme::rounded_fan(rect, theme::ITEM_RADIUS, soft, grey(0x1c).gamma_multiply(t), |_| grey(0x37).gamma_multiply(t)));
         }
     }
     icon(p, rect.center());
@@ -739,13 +738,14 @@ pub fn draw_dock(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
         };
         if clips {
             let playing = app.any_video_playing();
-            if item(ui, cell(30.0, 5.0), "pause-all", false, clips_tip(app, playing), |p, c| play_icon(p, c, playing)) {
+            if item(ui, &icons, cell(30.0, 5.0), "pause-all", false, clips_tip(app, playing), |p, c| play_icon(p, c, playing)) {
                 actions.pause_all = Some(playing);
             }
         }
         let button = |ui: &mut egui::Ui, app: &mut App, rect: Rect, name: &str, tool: Tool| {
             let on = now == tool;
-            if item(ui, rect, name, on, tool.tip(), |p, c| icons.paint(p, tool.glyph(), c, true, theme::WHITE, ink)) {
+            let tint = if on { theme::ICON_LIT } else { [theme::WHITE; 2] };
+            if item(ui, &icons, rect, name, on, tool.tip(), |p, c| icons.paint(p, tool.glyph(), c, true, tint, ink)) {
                 if on { Tool::Select } else { tool }.pick(app);
                 app.hud.list = None;
             }
@@ -841,7 +841,7 @@ fn tool_list(app: &mut App, ctx: &egui::Context, tex: &Backdrop, icons: &theme::
             let t = hover_t(ctx, &resp).max(if now == tool { 0.6 } else { 0.0 });
             let p = ui.painter();
             p.rect_filled(r, 5.0, theme::lerp_color(theme::ITEM_FILL, theme::LIST_HOVER, t));
-            icons.paint(p, tool.glyph(), Pos2::new(r.left() + 11.0, r.center().y), false, theme::WHITE, ink);
+            icons.paint(p, tool.glyph(), Pos2::new(r.left() + 11.0, r.center().y), false, [theme::WHITE; 2], ink);
             let (name, key, _) = tool.text();
             p.text(Pos2::new(r.left() + 22.0, r.center().y), Align2::LEFT_CENTER, name, theme::rubik(9.0), theme::WHITE);
             p.text(Pos2::new(r.right() - 7.0, r.center().y), Align2::RIGHT_CENTER, key, theme::rubik(9.0), theme::WHITE.gamma_multiply(0.5));

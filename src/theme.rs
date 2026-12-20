@@ -295,16 +295,93 @@ const TOOL_SVGS: [&str; 9] = [
 const TOOL_SCALES: [f32; 2] = [18.0 / 24.0, 12.0 / 24.0];
 
 /// Every tool's icon for the toolbar and for its lists, with its size in points.
-pub struct ToolIcons(Vec<[(egui::TextureHandle, egui::Vec2); 2]>);
+pub struct ToolIcons {
+    icons: Vec<[(egui::TextureHandle, egui::Vec2); 2]>,
+    /// The button of the tool in use, under its icon.
+    lit: (egui::TextureHandle, f32),
+}
+
+/// A toolbar button's side and corner radius.
+pub const ITEM: f32 = 30.0;
+pub const ITEM_RADIUS: f32 = 6.0;
+/// The icon of the tool in use, top to bottom.
+pub const ICON_LIT: [Color32; 2] = [Color32::from_rgb(0xd7, 0xd7, 0xd7), Color32::from_rgb(0xc5, 0x98, 0xff)];
+
+/// Figma's "SELECTED TOOL": a purple gradient with three inner shadows, `w` pixels wide.
+fn lit_button(w: usize) -> egui::ColorImage {
+    let k = w as f32 / ITEM;
+    let r = ITEM_RADIUS * k;
+    let half = w as f32 * 0.5;
+    let mut shape = vec![0f32; w * w];
+    for (i, c) in shape.iter_mut().enumerate() {
+        let q = |v: usize| (v as f32 + 0.5 - half).abs() - (half - r);
+        let (qx, qy) = (q(i % w), q(i / w));
+        let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+        *c = (0.5 - d).clamp(0.0, 1.0);
+    }
+    // How much shadow falls in from outside the shape moved down by `dy`.
+    let inner = |blur: f32, dy: f32| {
+        let sigma = blur * 0.4 * k; // (measured on Figma's own picture)
+        let bell = |d: f32| (-d * d / (2.0 * sigma * sigma)).exp() / (sigma * std::f32::consts::TAU.sqrt());
+        let across: Vec<f32> = (0..w).map(|d| bell(d as f32)).collect();
+        let mut rows = vec![0f32; w * w];
+        for (i, out) in rows.iter_mut().enumerate() {
+            let (x, y) = (i % w, i / w);
+            *out = (0..w).map(|n| shape[y * w + n] * across[x.abs_diff(n)]).sum();
+        }
+        let mut shade = vec![0f32; w * w];
+        for y in 0..w {
+            let down: Vec<f32> = (0..w).map(|n| bell(y as f32 - dy * k - n as f32)).collect();
+            for x in 0..w {
+                let light: f32 = (0..w).map(|n| rows[n * w + x] * down[n]).sum();
+                shade[y * w + x] = (1.0 - light).clamp(0.0, 1.0);
+            }
+        }
+        shade
+    };
+    let shadows = [
+        (inner(21.0, -13.0), [0x31, 0x0f, 0x5e]),
+        (inner(15.8, 0.0), [0x82, 0x47, 0xe8]),
+        (inner(4.0, 0.0), [0xb9, 0x91, 0xff]),
+    ];
+    let pixels = (0..w * w).map(|i| {
+        let t = ((i / w) as f32 + 0.5) / w as f32;
+        let a = 0.25 + 0.75 * t;
+        let mut px = [125.0 * t * a, 57.0 * t * a, 215.0 * t * a, 255.0 * a];
+        for (shade, rgb) in &shadows {
+            let s = shade[i];
+            for (c, v) in px.iter_mut().zip([rgb[0], rgb[1], rgb[2], 255]) {
+                *c += (v as f32 - *c) * s;
+            }
+        }
+        let [r, g, b, a] = px.map(|c| (c * shape[i]).round() as u8);
+        Color32::from_rgba_premultiplied(r, g, b, a)
+    });
+    egui::ColorImage::new([w, w], pixels.collect())
+}
 
 impl ToolIcons {
-    /// `ink`: the pen's colour, a dot on its icon.
-    pub fn paint(&self, p: &Painter, glyph: Glyph, center: Pos2, big: bool, tint: Color32, ink: Color32) {
-        let (tex, size) = &self.0[glyph as usize][if big { 0 } else { 1 }];
+    /// The button of the tool in use.
+    pub fn paint_lit(&self, p: &Painter, rect: Rect) {
+        let ppp = p.ctx().pixels_per_point();
+        let min = Pos2::new((rect.left() * ppp).round() / ppp, (rect.top() * ppp).round() / ppp);
+        paint_icon(p, &self.lit.0, Rect::from_min_size(min, egui::Vec2::splat(self.lit.1)), Color32::WHITE);
+    }
+
+    /// `tint`: its colour at the top and at the bottom. `ink`: the pen's colour, a dot on its icon.
+    pub fn paint(&self, p: &Painter, glyph: Glyph, center: Pos2, big: bool, tint: [Color32; 2], ink: Color32) {
+        let (tex, size) = &self.icons[glyph as usize][if big { 0 } else { 1 }];
         let ppp = p.ctx().pixels_per_point();
         let min = center - *size * 0.5;
         let min = Pos2::new((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp);
-        paint_icon(p, tex, Rect::from_min_size(min, *size), tint);
+        let mut mesh = Mesh::with_texture(tex.id());
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        mesh.add_rect_with_uv(Rect::from_min_size(min, *size), uv, tint[0]);
+        // (Its corners: the two upper ones first.)
+        for v in &mut mesh.vertices[2..] {
+            v.color = tint[1];
+        }
+        p.add(mesh);
         if glyph == Glyph::Pen {
             let k = TOOL_SCALES[if big { 0 } else { 1 }];
             p.circle_filled(min + egui::vec2(20.07, 20.11) * k, 3.93 * k, ink);
@@ -340,7 +417,9 @@ impl Icons {
                     (tex("tool", svg, size), size)
                 })
             });
-            let tools = Arc::new(ToolIcons(tools.into()));
+            let side = (ITEM * ppp).round().max(1.0);
+            let lit = ctx.load_texture("tool-lit", lit_button(side as usize), egui::TextureOptions::LINEAR);
+            let tools = Arc::new(ToolIcons { icons: tools.into(), lit: (lit, side / ppp) });
             *slot = Some(Icons { ppp, logo: tex("logo", LOGO_SVG, LOGO_SIZE), x: tex("tab-x", X_SVG, X_SIZE), tools });
         }
         slot.as_ref().expect("just set")
@@ -579,6 +658,19 @@ mod tests {
         assert!(img.pixels()[2 * 306 + 2].a() > 200);
         // Gap between letters is empty.
         assert_eq!(img.pixels()[20 * 306 + 43].a(), 0);
+    }
+
+    /// Against Figma's own export of "SELECTED TOOL" (30 x 30, colour and alpha).
+    #[test]
+    fn lit_button_is_the_design() {
+        let img = lit_button(30);
+        for (x, y, want) in [(15, 2, [98, 58, 165, 167]), (4, 15, [77, 35, 139, 229]), (15, 25, [77, 34, 141, 252]), (15, 29, [126, 82, 199, 254])] {
+            let got = img.pixels()[y * 30 + x].to_srgba_unmultiplied();
+            for i in 0..4 {
+                assert!(got[i].abs_diff(want[i]) <= 8, "{x},{y}: {got:?}, not {want:?}");
+            }
+        }
+        assert!(img.pixels()[0].a() < 30, "round corners");
     }
 
     #[test]
