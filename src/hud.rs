@@ -142,10 +142,11 @@ fn menu_title(ui: &mut egui::Ui, text: &str) {
     p.hline(rect.left() + 70.0..=rect.right(), rect.center().y, Stroke::new(1.0, theme::DARK_GREY));
 }
 
+/// Over a studio's boards: half as strong as the sections' lines.
 fn menu_line(ui: &mut egui::Ui) {
     let height = 16.0 * ui.spacing().interact_size.y / ROW_H;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), egui::Sense::hover());
-    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, theme::DARK_GREY));
+    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, theme::DARK_GREY.gamma_multiply(0.5)));
 }
 
 /// Top left: the button with three lines, and the menu under it.
