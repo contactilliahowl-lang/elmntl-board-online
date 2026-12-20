@@ -214,6 +214,24 @@ pub fn draw_menu(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
                     close = true;
                 }
                 parent(ui, "File", Sub::File);
+
+                menu_title(ui, "App");
+                if menu_row(ui, "Settings", "", false, None).on_hover_text("Splash screen, smooth movement, your name, color and cursor").clicked() {
+                    actions.prefs = true;
+                    close = true;
+                }
+                if !crate::grab::installed()
+                    && menu_row(ui, "Download Chrome extension", "", false, None)
+                        .on_hover_text("Optional: buttons to save media while you browse, and to send Behance media to the board.\nPasting post links onto a board works without it")
+                        .clicked()
+                {
+                    actions.get_extension = true;
+                    close = true;
+                }
+                if menu_row(ui, app.updater.ask_label(), concat!("V", env!("CARGO_PKG_VERSION")), false, None).clicked() {
+                    actions.check_updates = true; // (the menu stays: the answer shows right here)
+                }
+
                 menu_title(ui, "Studio");
                 if offline && menu_row(ui, "Share this file", "", false, None).on_hover_text(SHARE_TIP).clicked() {
                     actions.share_online = true;
@@ -233,23 +251,6 @@ pub fn draw_menu(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
                     menu_row(ui, "No recent boards yet", "", true, None);
                 } else if menu_row(ui, "Clear recents", "", true, None).on_hover_text("Only the list: no board is deleted").clicked() {
                     actions.clear_recent = true;
-                }
-
-                menu_title(ui, "App");
-                if menu_row(ui, "Settings", "", false, None).on_hover_text("Splash screen, smooth movement, your name, color and cursor").clicked() {
-                    actions.prefs = true;
-                    close = true;
-                }
-                if !crate::grab::installed()
-                    && menu_row(ui, "Download Chrome extension", "", false, None)
-                        .on_hover_text("Optional: buttons to save media while you browse, and to send Behance media to the board.\nPasting post links onto a board works without it")
-                        .clicked()
-                {
-                    actions.get_extension = true;
-                    close = true;
-                }
-                if menu_row(ui, app.updater.ask_label(), concat!("V", env!("CARGO_PKG_VERSION")), false, None).clicked() {
-                    actions.check_updates = true; // (the menu stays: the answer shows right here)
                 }
                 // (Without the gap under the last row.)
                 ui.min_rect().bottom() - top
