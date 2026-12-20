@@ -699,6 +699,8 @@ impl App {
                 }
                 // The update button, as if a new version were there (nothing to download behind it).
                 "pill" => self.updater.state = crate::update::State::Available { version: arg.into(), url: String::new(), size: 0 },
+                // That many more boards in the menu (the file of recent ones stays as it is).
+                "recents" => self.recent.extend((0..arg.parse().unwrap_or(0)).map(|i| PathBuf::from(format!("Another board {i}.elmb")))),
                 "hud" => self.prefs.hud = arg.parse().unwrap_or(100),
                 "closeprefs" => self.prefs_dialog = None,
                 "name" => self.set_profile_name(arg),

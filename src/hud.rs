@@ -37,13 +37,15 @@ pub struct Hud {
     side_tabs: (usize, u64),
     /// The open submenu, and when the mouse was last on it or on its row.
     sub: Option<(Sub, f64)>,
+    /// The menu's height at full size, as last drawn (`menu_fit`).
+    menu_h: f32,
     /// Right edge of the menu button / live bar.
     pub top_left: f32,
 }
 
 impl Hud {
     pub fn new() -> Hud {
-        Hud { list: None, last: [0, 2, 1], row: None, top: 0.0, side_open: false, side: 0.0, side_tabs: (0, 0), sub: None, top_left: 60.0 }
+        Hud { list: None, last: [0, 2, 1], row: None, top: 0.0, side_open: false, side: 0.0, side_tabs: (0, 0), sub: None, menu_h: 0.0, top_left: 60.0 }
     }
 }
 
@@ -68,16 +70,30 @@ const MENU_TEXT: f32 = 11.2;
 /// The submenu stays this long while the mouse crosses other rows on its way there.
 const SUB_STAYS: f64 = 0.3;
 
+/// The menu always shows every row, never a scrollbar: with more than the window has room for, all
+/// of it gets smaller. `full`: its height at full size, `room`: what there is.
+fn menu_fit(full: f32, room: f32) -> f32 {
+    if full > room { (room / full).max(0.1) } else { 1.0 }
+}
+
+/// Set the size of the rows that follow: `menu_row`, `menu_title` and `menu_line` go by it.
+fn menu_rows(ui: &mut egui::Ui, fit: f32) {
+    let s = ui.spacing_mut();
+    s.item_spacing = Vec2::new(0.0, 4.0 * fit);
+    s.interact_size.y = ROW_H * fit;
+}
+
 /// One row of the menu: text left, grey text right. `sub`: it has a submenu (which is open).
 fn menu_row(ui: &mut egui::Ui, left: &str, right: &str, dim: bool, sub: Option<bool>) -> egui::Response {
     let ctx = ui.ctx().clone();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), egui::Sense::click());
+    let row_h = ui.spacing().interact_size.y;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), egui::Sense::click());
     let hot = if sub == Some(true) { 1.0 } else { hover_t(&ctx, &resp) };
     let p = ui.painter();
     if hot > 0.0 {
         p.rect_filled(rect, 4.0, theme::BUTTON_FILL.gamma_multiply(hot));
     }
-    let font = theme::rubik(MENU_TEXT);
+    let font = theme::rubik(MENU_TEXT * row_h / ROW_H);
     let room = rect.width() - 16.0;
     let mut name_room = room;
     if !right.is_empty() {
@@ -97,14 +113,16 @@ fn menu_row(ui: &mut egui::Ui, left: &str, right: &str, dim: bool, sub: Option<b
 
 /// A section's name with a line after it.
 fn menu_title(ui: &mut egui::Ui, text: &str) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), egui::Sense::hover());
+    let row_h = ui.spacing().interact_size.y;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), egui::Sense::hover());
     let p = ui.painter();
-    p.text(rect.left_center(), Align2::LEFT_CENTER, text, theme::rubik(12.0), theme::DARK_GREY);
+    p.text(rect.left_center(), Align2::LEFT_CENTER, text, theme::rubik(12.0 * row_h / ROW_H), theme::DARK_GREY);
     p.hline(rect.left() + 70.0..=rect.right(), rect.center().y, Stroke::new(1.0, theme::DARK_GREY));
 }
 
 fn menu_line(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), egui::Sense::hover());
+    let height = 16.0 * ui.spacing().interact_size.y / ROW_H;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), egui::Sense::hover());
     ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, theme::DARK_GREY));
 }
 
@@ -146,6 +164,7 @@ pub fn draw_menu(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
     let mut sub_row: Option<Rect> = None;
     let mut close = false;
     let offline = app.online_here().is_none();
+    let fit = menu_fit(app.hud.menu_h, screen.bottom() - EDGE - TOP_H - 30.0);
     let area = egui::Area::new(egui::Id::unique("menu"))
         .fixed_pos(Pos2::new(EDGE, TOP_H))
         .constrain(false)
@@ -156,74 +175,79 @@ pub fn draw_menu(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
             ui.set_width(MENU_W);
             let bg = ui.painter().add(egui::Shape::Noop);
             let frame = egui::Frame::NONE.inner_margin(egui::Margin::same(15)).show(ui, |ui| {
-                // (Many boards in a low window: it scrolls.)
-                egui::ScrollArea::vertical().max_height((screen.bottom() - TOP_H - 45.0).max(120.0)).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
-                    ui.set_width(MENU_W - 30.0);
-                    let mut parent = |ui: &mut egui::Ui, label: &str, which: Sub| {
-                        let resp = menu_row(ui, label, "", false, Some(sub == Some(which)));
-                        if resp.hovered() || resp.clicked() {
-                            hovered_sub = Some(which);
-                        }
-                        if sub == Some(which) {
-                            sub_row = Some(resp.rect);
-                        }
-                    };
-                    if menu_row(ui, "New Project", "", false, None).on_hover_text(format!("{}+N", cmd_label())).clicked() {
-                        actions.new_board = true;
-                        close = true;
+                menu_rows(ui, fit);
+                let top = ui.cursor().top();
+                ui.set_width(MENU_W - 30.0);
+                let mut parent = |ui: &mut egui::Ui, label: &str, which: Sub| {
+                    let resp = menu_row(ui, label, "", false, Some(sub == Some(which)));
+                    if resp.hovered() || resp.clicked() {
+                        hovered_sub = Some(which);
                     }
-                    parent(ui, "File", Sub::File);
-                    menu_title(ui, "Studio");
-                    if offline && menu_row(ui, "Share this file", "", false, None).on_hover_text(SHARE_TIP).clicked() {
-                        actions.share_online = true;
-                        close = true;
+                    if sub == Some(which) {
+                        sub_row = Some(resp.rect);
                     }
-                    parent(ui, "Studio", Sub::Studio);
-                    close |= studio_boards(app, ui, actions);
+                };
+                if menu_row(ui, "New Project", "", false, None).on_hover_text(format!("{}+N", cmd_label())).clicked() {
+                    actions.new_board = true;
+                    close = true;
+                }
+                parent(ui, "File", Sub::File);
+                menu_title(ui, "Studio");
+                if offline && menu_row(ui, "Share this file", "", false, None).on_hover_text(SHARE_TIP).clicked() {
+                    actions.share_online = true;
+                    close = true;
+                }
+                parent(ui, "Studio", Sub::Studio);
+                close |= studio_boards(app, ui, actions);
 
-                    menu_title(ui, "Recent");
-                    for path in &app.recent {
-                        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                        let folder = path.parent().map(|f| short_folder(&f.display().to_string())).unwrap_or_default();
-                        let exists = path.is_file();
-                        let tip = if exists { format!("{}\nRight-click: show in its folder", path.display()) } else { format!("{} - not found", path.display()) };
-                        let resp = menu_row(ui, &name, &folder, !exists, None).on_hover_text(tip);
-                        if resp.clicked() {
-                            actions.open_recent = Some(path.clone());
-                            close = true;
-                        } else if resp.secondary_clicked() && exists {
-                            crate::install::show_in_folder(path);
-                            close = true;
-                        }
+                menu_title(ui, "Recent");
+                for path in &app.recent {
+                    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    let folder = path.parent().map(|f| short_folder(&f.display().to_string())).unwrap_or_default();
+                    let exists = path.is_file();
+                    let tip = if exists { format!("{}\nRight-click: show in its folder", path.display()) } else { format!("{} - not found", path.display()) };
+                    let resp = menu_row(ui, &name, &folder, !exists, None).on_hover_text(tip);
+                    if resp.clicked() {
+                        actions.open_recent = Some(path.clone());
+                        close = true;
+                    } else if resp.secondary_clicked() && exists {
+                        crate::install::show_in_folder(path);
+                        close = true;
                     }
-                    if app.recent.is_empty() {
-                        menu_row(ui, "No recent boards yet", "", true, None);
-                    } else if menu_row(ui, "Clear recents", "", true, None).on_hover_text("Only the list: no board is deleted").clicked() {
-                        actions.clear_recent = true;
-                    }
+                }
+                if app.recent.is_empty() {
+                    menu_row(ui, "No recent boards yet", "", true, None);
+                } else if menu_row(ui, "Clear recents", "", true, None).on_hover_text("Only the list: no board is deleted").clicked() {
+                    actions.clear_recent = true;
+                }
 
-                    menu_title(ui, "App");
-                    if menu_row(ui, "Settings", "", false, None).on_hover_text("Splash screen, smooth movement, your name, color and cursor").clicked() {
-                        actions.prefs = true;
-                        close = true;
-                    }
-                    if !crate::grab::installed()
-                        && menu_row(ui, "Download Chrome extension", "", false, None)
-                            .on_hover_text("Optional: buttons to save media while you browse, and to send Behance media to the board.\nPasting post links onto a board works without it")
-                            .clicked()
-                    {
-                        actions.get_extension = true;
-                        close = true;
-                    }
-                    if menu_row(ui, app.updater.ask_label(), concat!("V", env!("CARGO_PKG_VERSION")), false, None).clicked() {
-                        actions.check_updates = true; // (the menu stays: the answer shows right here)
-                    }
-                });
+                menu_title(ui, "App");
+                if menu_row(ui, "Settings", "", false, None).on_hover_text("Splash screen, smooth movement, your name, color and cursor").clicked() {
+                    actions.prefs = true;
+                    close = true;
+                }
+                if !crate::grab::installed()
+                    && menu_row(ui, "Download Chrome extension", "", false, None)
+                        .on_hover_text("Optional: buttons to save media while you browse, and to send Behance media to the board.\nPasting post links onto a board works without it")
+                        .clicked()
+                {
+                    actions.get_extension = true;
+                    close = true;
+                }
+                if menu_row(ui, app.updater.ask_label(), concat!("V", env!("CARGO_PKG_VERSION")), false, None).clicked() {
+                    actions.check_updates = true; // (the menu stays: the answer shows right here)
+                }
+                // (Without the gap under the last row.)
+                ui.min_rect().bottom() - top
             });
             ui.painter().set(bg, panel(ctx, &tex, frame.response.rect, 10.0));
+            frame.inner / fit
         });
     let menu_rect = area.response.rect;
+    if (area.inner - app.hud.menu_h).abs() > 0.5 {
+        app.hud.menu_h = area.inner;
+        ctx.request_repaint();
+    }
 
     // The submenu, right beside its row.
     let mut sub_rect = Rect::NOTHING;
@@ -331,7 +355,7 @@ fn draw_submenu(app: &App, ctx: &egui::Context, tex: &Backdrop, which: Sub, row:
         ui.set_width(SUB_W);
         let bg = ui.painter().add(egui::Shape::Noop);
         let frame = egui::Frame::NONE.inner_margin(egui::Margin::same(15)).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
+            menu_rows(ui, 1.0);
             let mut item = |ui: &mut egui::Ui, label: &str, tip: String, dim: bool| {
                 let picked = menu_row(ui, label, "", dim, None).on_hover_text(tip).clicked() && !dim;
                 close |= picked;
@@ -1394,6 +1418,15 @@ mod tests {
 
         fn order(&self) -> String {
             self.tabs.iter().map(|t| t.name.as_str()).collect()
+        }
+    }
+
+    #[test]
+    fn the_menu_fits_whatever_is_in_it() {
+        assert_eq!(menu_fit(0.0, 700.0), 1.0);
+        assert_eq!(menu_fit(700.0, 700.0), 1.0);
+        for full in [701.0, 900.0, 2500.0] {
+            assert!(full * menu_fit(full, 700.0) <= 700.01, "{full}");
         }
     }
 
