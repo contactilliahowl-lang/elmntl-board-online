@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use glam::DVec2;
 use serde_json::{Value, json};
@@ -50,6 +50,8 @@ pub struct Grabber {
     pub busy_since: Option<Instant>,
     /// When the last batch ended (for the fade-out).
     pub idle_since: Option<Instant>,
+    /// Test copies only (step `fakegrab`): downloads that "finish" with these files when due.
+    fakes: Vec<(String, Vec<PathBuf>, Instant)>,
 }
 
 struct Helper {
@@ -70,7 +72,16 @@ impl Drop for Helper {
 
 impl Grabber {
     pub fn new() -> Self {
-        Self { helper: None, waiting: Vec::new(), no_own: false, jobs: Vec::new(), next_id: 1, busy_since: None, idle_since: None }
+        Self {
+            helper: None,
+            waiting: Vec::new(),
+            no_own: false,
+            jobs: Vec::new(),
+            next_id: 1,
+            busy_since: None,
+            idle_since: None,
+            fakes: Vec::new(),
+        }
     }
 
     pub fn busy(&self) -> bool {
@@ -200,9 +211,35 @@ impl Grabber {
         Ok(())
     }
 
+    /// Test copies: a download that takes `secs` and then brings these files (nothing is fetched).
+    pub fn fake(&mut self, files: Vec<PathBuf>, secs: f32, owner: u64, anchor: DVec2) {
+        if !(cfg!(any(debug_assertions, test)) || crate::ffmpeg::test_copy()) {
+            return;
+        }
+        let id = format!("test-{}", self.next_id);
+        self.next_id += 1;
+        if self.jobs.is_empty() {
+            self.busy_since = Some(Instant::now());
+        }
+        let platform = "Instagram".to_string();
+        self.jobs.push(Job { id: id.clone(), platform, percent: None, text: "Starting…".into(), owner, anchor });
+        self.fakes.push((id, files, Instant::now() + Duration::from_secs_f32(secs)));
+    }
+
     /// Read what the helper said since last frame.
     pub fn poll(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
+        let now = Instant::now();
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.fakes).into_iter().partition(|f| f.2 <= now);
+        self.fakes = later;
+        for (id, files, _) in due {
+            if let Some(i) = self.jobs.iter().position(|j| j.id == id) {
+                events.push(Event::Done { job: self.jobs.remove(i), files, warning: None });
+            }
+        }
+        if !events.is_empty() && self.jobs.is_empty() && self.busy_since.take().is_some() {
+            self.idle_since = Some(Instant::now());
+        }
         if let Err(e) = self.send_waiting() {
             self.waiting.clear();
             for job in std::mem::take(&mut self.jobs) {

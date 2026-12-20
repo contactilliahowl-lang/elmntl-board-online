@@ -22,7 +22,14 @@ pub struct Instance {
     pub color: [f32; 4],
     /// The part of the texture: left, top, right, bottom (0..1).
     pub uv: [f32; 4],
+    /// Effects (see `shaders/quad.wgsl`): blur radius in pixels, kind (0 = picture, 1 = download
+    /// card with dot clouds, 2 = dot clouds only), seconds for the clouds' motion, dot spacing in
+    /// pixels. `NO_FX` = a plain picture.
+    pub fx: [f32; 4],
 }
+
+/// `Instance::fx` for a plain picture.
+pub const NO_FX: [f32; 4] = [0.0; 4];
 
 /// One piece of a pen stroke (see `shaders/stroke.wgsl`).
 #[repr(C)]
@@ -167,7 +174,7 @@ impl Renderer {
             cache: None,
         });
 
-        let instance_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
+        let instance_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4];
         let quad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("quad"),
             layout: Some(&quad_layout),
@@ -202,6 +209,7 @@ impl Renderer {
         let instance_buf = Self::make_buffer::<Instance>(device, instance_cap);
 
         let seg_shader = device.create_shader_module(wgpu::include_wgsl!("shaders/stroke.wgsl"));
+        let seg_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
         let seg_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("stroke"),
             bind_group_layouts: &[Some(&globals_bgl)],
@@ -217,7 +225,7 @@ impl Renderer {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Seg>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &instance_attrs,
+                    attributes: &seg_attrs,
                 })],
             },
             primitive: wgpu::PrimitiveState::default(),

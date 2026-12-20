@@ -547,6 +547,14 @@ impl App {
                 "add" => {
                     self.import_files_beside(vec![PathBuf::from(arg)], None);
                 }
+                // A pretend download from socials: <seconds>|<file>|<file>... (nothing is fetched).
+                "fakegrab" => {
+                    let mut parts = arg.split('|');
+                    let secs = parts.next().and_then(|s| s.parse().ok()).unwrap_or(4.0);
+                    let files = parts.map(PathBuf::from).collect();
+                    let (owner, anchor) = (self.media.owner, self.camera.center);
+                    self.grab.fake(files, secs, owner, anchor);
+                }
                 // Files as if dropped; the answer to "Image sequence" (its frame rate, or "images");
                 // Refresh on the selected clip, and another frame rate for it.
                 "drop" => self.handle_dropped(arg.split('|').map(PathBuf::from).collect()),

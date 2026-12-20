@@ -18,11 +18,12 @@ use crate::gpu::Gpu;
 use crate::media::{self, Animation, Decoded, Loader, MediaKind, MediaState, MediaStore, Origin, Source};
 use crate::notes::{self, Note, RasterJob, Rasterizer};
 use crate::project::{self, CameraRec, NoteRec, SaveItem, SaveJob, SaveMedia, SaveOutcome};
-use crate::render::{Batch, GpuTexture, Globals, Instance, Renderer, Seg, rgb_hex};
+use crate::render::{Batch, GpuTexture, Globals, Instance, NO_FX, Renderer, Seg, rgb_hex};
 use crate::tools::ToolState;
 use crate::ui;
 use crate::video::{self, DecodeSession, JobResult, Tier, VideoJobs, VideoSource};
 
+mod arrivals;
 mod follow;
 mod sequences;
 mod studio;
@@ -324,6 +325,10 @@ pub struct App {
     grids: Vec<GridBatch>,
     fade_start: HashMap<ItemId, Instant>,
     last_fade: Instant,
+    /// Downloads on their way: a card with dot clouds where they'll land (`app/arrivals.rs`).
+    waiting: Vec<arrivals::Waiting>,
+    /// Downloaded items that come into focus from a blur (instead of the short fade).
+    revealing: HashSet<ItemId>,
     last_frame: Instant,
     start: Instant,
     animating: bool,
@@ -512,6 +517,8 @@ impl App {
             clip: None,
             fade_start: HashMap::new(),
             last_fade: Instant::now(),
+            waiting: Vec::new(),
+            revealing: HashSet::new(),
             last_frame: Instant::now(),
             start: Instant::now(),
             animating: false,
@@ -856,6 +863,7 @@ impl App {
         self.update_animations(&visible);
         self.update_videos(&visible);
         self.update_fades();
+        self.update_waiting();
         self.update_crop();
         stages.mark("video");
         self.poll_unsaved_dialog();
@@ -1433,6 +1441,7 @@ impl App {
     /// Downloaded media appear one by one: each fades 0 -> 100 % once its picture is ready.
     fn update_fades(&mut self) {
         if self.fade_queue.is_empty() && self.fade_start.is_empty() {
+            self.revealing.clear();
             return;
         }
         let now = Instant::now();
@@ -1453,7 +1462,14 @@ impl App {
                 i += 1;
             }
         }
-        self.fade_start.retain(|_, start| now < *start + FADE_TIME);
+        let revealing = &mut self.revealing;
+        self.fade_start.retain(|id, start| {
+            let keep = now < *start + if revealing.contains(id) { arrivals::REVEAL } else { FADE_TIME };
+            if !keep {
+                revealing.remove(id);
+            }
+            keep
+        });
         self.animating = true; // keep drawing until every fade is done
     }
 
@@ -1467,6 +1483,9 @@ impl App {
                 let now = Instant::now();
                 if now < *start {
                     return 0.0;
+                }
+                if self.revealing.contains(&id) {
+                    return Self::reveal_look((now - *start).as_secs_f32(), 0.0).0;
                 }
                 let t = ((now - *start).as_secs_f32() / FADE_TIME.as_secs_f32()).clamp(0.0, 1.0);
                 1.0 - (1.0 - t).powi(3) // ease-out
@@ -1529,7 +1548,7 @@ impl App {
             let cropping = key == BatchKey::Media(it.media) && self.cropping() == Some(it.id);
             if cropping {
                 let (pos, size) = it.whole();
-                instances.push(Instance { rect: rect(pos, size), color: [1.0, 1.0, 1.0, 0.25], uv: [0.0, 0.0, 1.0, 1.0] });
+                instances.push(Instance { rect: rect(pos, size), color: [1.0, 1.0, 1.0, 0.25], uv: [0.0, 0.0, 1.0, 1.0], fx: NO_FX });
             }
             let mut uv = it.crop.filter(|_| key != BatchKey::White).unwrap_or([0.0, 0.0, 1.0, 1.0]).map(|v| v as f32);
             let mut rect = rect(it.pos, it.size);
@@ -1540,11 +1559,33 @@ impl App {
                     (rect[0], rect[1]) = (rect[0].round(), rect[1].round());
                 }
             }
-            instances.push(Instance { rect, color, uv });
+            // Just downloaded: in focus from a blur, dot clouds over it fading away.
+            let reveal = self.reveal_time(it.id).map(|t| Self::reveal_look(t, rect[2].min(rect[3])));
+            let fx = match reveal {
+                Some((_, blur, _)) if key != BatchKey::White => [blur, 0.0, 0.0, 0.0],
+                _ => NO_FX,
+            };
+            instances.push(Instance { rect, color, uv, fx });
             let end = instances.len() as u32;
             match batches.last_mut() {
                 Some((k, r)) if *k == key => r.end = end,
                 _ => batches.push((key, i..end)),
+            }
+            if let Some((_, _, dots)) = reveal
+                && dots > 0.0
+            {
+                instances.push(self.reveal_dots(rect, dots * color[3].min(1.0)));
+                let end = instances.len() as u32;
+                batches.push((BatchKey::White, end - 1..end));
+            }
+        }
+        // Downloads still on their way.
+        for card in self.waiting_cards() {
+            instances.push(card);
+            let end = instances.len() as u32;
+            match batches.last_mut() {
+                Some((BatchKey::White, r)) if r.end == end - 1 => r.end = end,
+                _ => batches.push((BatchKey::White, end - 1..end)),
             }
         }
         // The line being drawn, on top of everything.
@@ -2607,6 +2648,7 @@ impl App {
                 let n = files.len();
                 let ids = self.import_files_beside(files, Some(self.camera.center));
                 self.selection.clear();
+                self.revealing.extend(ids.iter().copied());
                 self.fade_queue.extend(ids.into_iter().map(|id| (id, Instant::now())));
                 self.set_status(format!("Added {n} file{} from {platform}", if n == 1 { "" } else { "s" }));
                 continue;
@@ -2637,12 +2679,14 @@ impl App {
                         continue;
                     }
                     let n = files.len();
-                    let anchor = Some(job.anchor);
+                    // Where its waiting card is (or was meant to be).
+                    let anchor = Some(self.waiting_spot(&job.id).unwrap_or(job.anchor));
                     // Into the board that asked for it, even if another tab is showing now.
                     if job.owner == self.media.owner {
                         let ids = self.import_files_beside(files, anchor);
                         // No selection box around them while they fade in.
                         self.selection.clear();
+                        self.landed(&job.id, &ids);
                         self.fade_queue.extend(ids.into_iter().map(|id| (id, Instant::now())));
                     } else if self.with_parked(job.owner, |app| app.import_files_beside(files.clone(), anchor)).is_none() {
                         self.import_files_beside(files, None); // that tab was closed
