@@ -24,7 +24,7 @@ import traceback
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 HERE = Path(__file__).resolve().parent
 LOG_FILE = HERE / "grab_host.log"
 COOKIE_DIR = HERE / ".cookies"
@@ -353,7 +353,31 @@ def as_int(v):
         return 0
 
 
-SHAPE_PRINT = "SHAPE {num} {count} {width} {height}"
+def announce_gallery(job, url, cookie_args):
+    """Tell how many pictures / videos the post has and their shapes before they come: gallery-dl
+    lists them without downloading (in the background, next to the download). Only media count:
+    an Instagram post with music also lists the song, which never reaches the board."""
+    if job.get("announced"):
+        return
+    job["announced"] = True
+    job_id = job["id"]
+
+    def run():
+        try:
+            out = run_quiet([*PY, "-m", "gallery_dl", "-N", "prepare:SHAPE {num} {width} {height} {extension}",
+                             *cookie_args, "--", url], timeout=60).stdout.decode("utf-8", "replace")
+        except Exception as e:
+            log("gallery-dl list failed:", e)
+            return
+        found = {}
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) == 5 and parts[0] == "SHAPE" and "." + parts[4].lower() in IMAGE_EXT | VIDEO_EXT:
+                found.setdefault(as_int(parts[1]) or len(found) + 1, (as_int(parts[2]), as_int(parts[3])))
+        if found and job_id not in CANCELLED:
+            tell_shapes(job_id, [found[k] for k in sorted(found)])
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 def stream(job_id, proc, on_line):
@@ -631,23 +655,16 @@ def run_gallerydl(job, dest, cookie_args):
     if not is_http_url(url):
         raise JobError("Invalid URL")
     send({"type": "status", "id": job_id, "text": "Fetching original files…"})
-    shape_args = ["--Print", "prepare:" + SHAPE_PRINT]
+    announce_gallery(job, url, cookie_args)
     args = [*PY, "-m", "gallery_dl",
-            "-D", dest, *shape_args,
+            "-D", dest,
             *cookie_args, "--", url]
     files = []
     errors = []
     count = [0]
-    shapes = {}
 
     def on_line(line):
         s = line.strip()
-        if s.startswith("SHAPE "):
-            num, total, w, h = (as_int(v) for v in (s.split() + ["0"] * 4)[1:5])
-            shapes[num or len(shapes) + 1] = (w, h)
-            total = max(total, max(shapes), 1)
-            tell_shapes(job_id, [shapes.get(i, (0, 0)) for i in range(1, min(total, 100) + 1)])
-            return
         if "][error]" in s:
             errors.append(s)
         if s.startswith("# "):  # already downloaded earlier
@@ -663,9 +680,6 @@ def run_gallerydl(job, dest, cookie_args):
     for wait in (2, None):
         errors.clear()
         code, tail = stream(job_id, popen(args), on_line)
-        if not files and any("unrecognized arguments" in l for l in tail):  # an older gallery-dl
-            args = [a for a in args if a not in shape_args]
-            code, tail = stream(job_id, popen(args), on_line)
         files = list(dict.fromkeys(files))
         # (the exit code alone says nothing: it's also 4 for complete posts with a Vimeo clip)
         if not errors or not files or wait is None:
