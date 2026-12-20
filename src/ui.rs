@@ -317,7 +317,8 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         ("Drag from just outside a corner of a drawing".into(), "Turn it (Shift = in steps of 15 degrees)"),
         ("Double-click an arrow".into(), "Move its ends, change its thickness (Esc = done)"),
         (format!("{cmd}+drag a side or corner of a photo"), "Crop it (drag back out to undo the crop)"),
-        ("Drop one frame of a render".into(), "Adds the whole image sequence as a clip (Refresh loads the frames again, Export saves it as an mp4, with Ctrl you choose where)"),
+        ("Drop one frame of a render".into(), "Adds the whole image sequence as a clip (Refresh loads the frames again)"),
+        ("Export on a clip".into(), "Saves it as an mp4 and shows it in its folder (with Ctrl you choose where)"),
         (format!("{cmd}+V"), "Paste image, files, text (as a note), or a post link (downloads it)"),
         (format!("{cmd}+C"), "Copy the selected image in original quality (keeps transparency) / a note's text"),
         (format!("{cmd}+Shift+C"), "Copy the selected things to paste on any board (photos, videos, frames, drawings)"),
@@ -832,10 +833,10 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
 
     // Zoomed far out (the clip is small), or far into it: all of it fades away.
     let width = |s: &str| galley(ctx, s, theme::rubik(16.0), theme::WHITE).size().x + 30.0;
-    let crop_w = width("Crop");
+    let (crop_w, export_w, refresh_w) = (width("Crop"), width("Export"), width("Refresh"));
     let sequence = app.sequence_of(mid);
-    let (inside, show_from) =
-        clip_ui(Vec2::new(it.size.x as f32, it.size.y as f32), crop_w + if sequence.is_some() { width("Export") + width("Refresh") + 16.0 } else { 0.0 });
+    let label_w = export_w + 8.0 + crop_w + if sequence.is_some() { refresh_w + 8.0 } else { 0.0 };
+    let (inside, show_from) = clip_ui(Vec2::new(it.size.x as f32, it.size.y as f32), label_w);
     let on_screen = it.size * app.camera.zoom / ppp;
     let on_screen = Vec2::new(on_screen.x as f32, on_screen.y as f32);
     let fits = on_screen.max_elem() >= show_from && !zoomed_into(on_screen, ctx.content_rect().size());
@@ -918,12 +919,10 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
     );
 
     // "Crop" on top of the clip (top-right corner; above it when it's too narrow), and left of
-    // it "Export" and "Refresh" when the clip was made from frames on this PC.
+    // it "Export", and "Refresh" when the clip was made from frames on this PC.
     let tex = backdrop(app, false);
     // (The same width whatever they say: they don't move while something is being done.)
     let refreshing = app.sequences.refreshing(mid);
-    let (export_w, refresh_w) = (width("Export"), width("Refresh"));
-    let label_w = crop_w + if sequence.is_some() { export_w + refresh_w + 16.0 } else { 0.0 };
     let pos = if inside {
         Pos2::new(br.x - label_w - 10.0, tl.y + 10.0)
     } else {
@@ -937,11 +936,14 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
         ui.multiply_opacity(shown);
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.horizontal(|ui| {
+            let folder = sequence.map_or("your Downloads folder".into(), |l| l.seq.folder.display().to_string());
+            let tip = format!("Save it as an mp4 in {folder} and show it there\n{}+click: choose where", cmd_label());
+            let exporting = app.is_exporting(mid);
+            let label = if exporting { "Wait..." } else { "Export" };
+            if glass_button(ui, &tex, label, export_w).on_hover_text(tip).clicked() && !exporting {
+                actions.export = Some(mid);
+            }
             if let Some(link) = sequence {
-                let tip = format!("Save it as an mp4 in {} and show it there\n{}+click: choose where", link.seq.folder.display(), cmd_label());
-                if glass_button(ui, &tex, "Export", export_w).on_hover_text(tip).clicked() {
-                    actions.export = Some(mid);
-                }
                 let tip = format!("Load the frames again: {} in {}", link.seq.label(), link.seq.folder.display());
                 let label = if refreshing { "Wait..." } else { "Refresh" };
                 if glass_button(ui, &tex, label, refresh_w).on_hover_text(tip).clicked() && !refreshing {

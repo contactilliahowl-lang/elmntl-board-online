@@ -62,6 +62,13 @@ pub fn documents_dir() -> PathBuf {
     test_dir("Documents").or_else(dirs::document_dir).unwrap_or_else(std::env::temp_dir)
 }
 
+/// Where exported videos go.
+pub fn downloads_dir() -> PathBuf {
+    let dir = test_dir("Downloads").or_else(dirs::download_dir).unwrap_or_else(documents_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 /// This is a test copy (see `test_dir`).
 pub fn test_copy() -> bool {
     test_dir("").is_some()
@@ -493,6 +500,37 @@ pub fn cut_clip(
     std::fs::rename(&tmp, out).map_err(|e| e.to_string())
 }
 
+/// The whole video as an mp4. H.264 and H.265 are only put into the new file: quick, and nothing
+/// is lost. Everything else is encoded.
+pub fn to_mp4(ff: &Path, src: &Path, out: &Path) -> Result<(), String> {
+    let probe = command(ff).args(["-hide_banner", "-protocol_whitelist", "file", "-i"]).arg(src).output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&probe.stderr).into_owned();
+    let stream = |kind: &str| text.lines().find_map(|l| l.trim().strip_prefix("Stream #")?.split_once(kind).map(|(_, codec)| codec.to_string()));
+    let video = stream(" Video: ").ok_or("there's no video in it")?;
+    let sound = stream(" Audio: ").is_some_and(|a| a.starts_with("aac"));
+    let run = |args: &[&str]| -> Result<(), String> {
+        let mut c = command_behind(ff);
+        c.args(["-hide_banner", "-loglevel", "error", "-nostats", "-protocol_whitelist", "file", "-y", "-i"]).arg(src);
+        c.args(["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]).args(args);
+        c.args(if sound { &["-c:a", "copy"][..] } else { &["-c:a", "aac", "-b:a", "256k"] });
+        c.args(["-movflags", "+faststart", "-f", "mp4"]).arg(out);
+        let done = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|e| e.to_string())?;
+        if done.status.success() {
+            return Ok(());
+        }
+        Err(String::from_utf8_lossy(&done.stderr).lines().last().unwrap_or("ffmpeg failed").to_string())
+    };
+    let copied = match &video {
+        v if v.starts_with("h264") => run(&["-c:v", "copy"]),
+        v if v.starts_with("hevc") => run(&["-c:v", "copy", "-tag:v", "hvc1"]),
+        _ => Err(String::new()),
+    };
+    // (H.264 needs even sides.)
+    copied.or_else(|_| {
+        run(&["-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "fast", "-crf", "16"])
+    })
+}
+
 /// Where a sequence's frames are (`sequence.rs`).
 pub enum Frames {
     /// ".../shot_%04d.png" from this number on, with none missing.
@@ -672,6 +710,43 @@ pub fn generate_test_clip(ff: &Path, out: &Path, index: usize, w: u32, h: u32, s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mov's picture stays the same bytes, a webm (odd sides, other sound) is encoded.
+    #[test]
+    fn other_formats_become_mp4s() {
+        let ff = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/ffmpeg/ffmpeg.exe");
+        if !ff.exists() {
+            eprintln!("no ffmpeg at {}, skipped", ff.display());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("elmntl-mp4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, size, codecs) in [
+            ("a.mov", "320x180", ["-c:v", "libx264", "-c:a", "pcm_s16le"]),
+            ("b.webm", "321x181", ["-c:v", "libvpx-vp9", "-c:a", "libopus"]),
+        ] {
+            let (src, out) = (dir.join(name), dir.join(format!("{name}.mp4.part")));
+            let made = command(&ff)
+                .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("testsrc2=size={size}:rate=30:duration=1")])
+                .args(["-f", "lavfi", "-i", "sine=duration=1", "-pix_fmt", "yuv420p"])
+                .args(codecs)
+                .arg(&src)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+            to_mp4(&ff, &src, &out).unwrap();
+            let info = probe(&ff, &out).unwrap();
+            assert_eq!((info.width, info.height, info.fps), (320, 180, 30.0));
+            assert!((info.duration - 1.0).abs() < 0.1);
+            let said = command(&ff).args(["-hide_banner", "-i"]).arg(&out).output().unwrap().stderr;
+            let said = String::from_utf8_lossy(&said).into_owned();
+            assert!(said.contains("Video: h264") && said.contains("Audio: aac"), "{said}");
+            let picture = |f: &Path| command(&ff).args(["-loglevel", "error", "-i"]).arg(f).args(["-map", "0:v", "-f", "md5", "-"]).output().unwrap().stdout;
+            assert_eq!(picture(&src) == picture(&out), name == "a.mov");
+        }
+        assert!(to_mp4(&ff, &dir.join("none.mov"), &dir.join("x")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_ffmpeg_probe_output() {

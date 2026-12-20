@@ -312,7 +312,7 @@ pub struct App {
     pub sequences: crate::sequence::Maker,
     seq_swaps: Vec<sequences::Swap>,
     /// A clip being saved as a file ("Export").
-    seq_export: Option<Receiver<Result<PathBuf, String>>>,
+    exporting: Option<(MediaId, Receiver<Result<PathBuf, String>>)>,
     seq_links: crate::sequence::Links,
     /// Tab switch transition in progress.
     tab_fade: Option<TabFade>,
@@ -507,7 +507,7 @@ impl App {
             seq_prompts: Vec::new(),
             sequences: Default::default(),
             seq_swaps: Vec::new(),
-            seq_export: None,
+            exporting: None,
             seq_links: crate::sequence::Links::load(),
             tab_fade: None,
             motion: crate::tools::Motion::new(),
@@ -830,7 +830,7 @@ impl App {
             || self.grab.busy()
             || !self.cut_jobs.is_empty()
             || self.sequences.busy()
-            || self.seq_export.is_some()
+            || self.exporting.is_some()
             || self.copy_rx.is_some()
             || self.picker.busy()
             || self.tab_fade.is_some()
@@ -1059,7 +1059,7 @@ impl App {
             self.refresh_sequence(mid);
         }
         if let Some(mid) = a.export {
-            self.export_sequence(mid, self.mods.control_key() || self.mods.super_key());
+            self.export_clip(mid, self.mods.control_key() || self.mods.super_key());
         }
         if let Some((mid, fps)) = a.seq_fps {
             self.sequence_fps(mid, fps);

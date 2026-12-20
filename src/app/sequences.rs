@@ -2,6 +2,7 @@
 //! question when frames are dropped, the finished clip, and Refresh.
 
 use super::*;
+use crate::export;
 use crate::sequence::{self, Clip, Goal, Order, Sequence};
 
 /// "Image sequence": asked when dropped or opened files are frames.
@@ -91,24 +92,29 @@ impl App {
         }
     }
 
-    /// "Export": the clip as an mp4 beside the folder's frames, shown in Explorer. `ask` (Ctrl):
-    /// where to, and its name.
-    pub(super) fn export_sequence(&mut self, mid: MediaId, ask: bool) {
-        let Some(link) = self.sequence_of(mid).cloned() else { return };
-        let Some(clip) = self.media.get(mid).and_then(|m| m.video.as_ref()?.play_path.clone()) else {
+    /// "Export": the clip as an mp4, shown in Explorer. One made from frames goes beside them, any
+    /// other video into Downloads. `ask` (Ctrl): where to, and its name.
+    pub(super) fn export_clip(&mut self, mid: MediaId, ask: bool) {
+        let Some(m) = self.media.get(mid) else { return };
+        let Some(clip) = m.video.as_ref().and_then(|v| v.play_path.clone()) else {
             return self.set_status("This clip is still loading");
         };
-        if self.seq_export.is_some() {
-            return; // (one at a time)
+        if self.exporting.is_some() {
+            return self.set_status("Another clip is still being exported"); // (one at a time)
         }
+        let link = self.sequence_of(mid).cloned();
+        let (folder, name) = match &link {
+            Some(l) => (l.seq.folder.clone(), sequence::export_name(&l.seq, l.fps)),
+            None => (ffmpeg::downloads_dir(), export::file_name(&m.name)),
+        };
         let picked = if ask {
             let mut dialog = rfd::FileDialog::new()
                 .set_parent(&*self.window)
                 .set_title("Export as")
                 .add_filter("MP4 video", &["mp4"])
-                .set_file_name(sequence::export_name(&link.seq, link.fps));
-            if link.seq.folder.is_dir() {
-                dialog = dialog.set_directory(&link.seq.folder);
+                .set_file_name(&name);
+            if folder.is_dir() {
+                dialog = dialog.set_directory(&folder);
             }
             let Some(file) = dialog.save_file() else { return };
             Some(file)
@@ -116,24 +122,30 @@ impl App {
             None
         };
         let (tx, rx) = crossbeam_channel::bounded(1);
-        self.seq_export = Some(rx);
+        self.exporting = Some((mid, rx));
         let _ = std::thread::Builder::new().name("export".into()).spawn(move || {
-            let _ = tx.send(match picked {
-                Some(file) => sequence::export_as(&clip, &file),
-                None => sequence::export(&clip, &link.seq, link.fps),
+            let _ = tx.send(match (picked, link) {
+                (Some(file), _) => export::save_as(&clip, &file),
+                (None, Some(l)) => sequence::export(&clip, &l.seq, l.fps),
+                (None, None) => export::quick(&clip, &folder, &name),
             });
         });
         self.window.request_redraw();
     }
 
+    /// This clip is being exported.
+    pub fn is_exporting(&self, mid: MediaId) -> bool {
+        self.exporting.as_ref().is_some_and(|(m, _)| *m == mid)
+    }
+
     fn pump_export(&mut self) {
-        let Some(result) = self.seq_export.as_ref().and_then(|rx| match rx.try_recv() {
+        let Some(result) = self.exporting.as_ref().and_then(|(_, rx)| match rx.try_recv() {
             Err(crossbeam_channel::TryRecvError::Empty) => None,
             r => Some(r.unwrap_or_else(|_| Err("it stopped unexpectedly".into()))),
         }) else {
             return;
         };
-        self.seq_export = None;
+        self.exporting = None;
         match result {
             Ok(file) => {
                 let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();

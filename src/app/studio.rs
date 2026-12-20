@@ -565,7 +565,7 @@ impl App {
                 }
                 "export" => {
                     if let Some((_, mid)) = self.selected_video() {
-                        self.export_sequence(mid, false);
+                        self.export_clip(mid, false);
                     }
                 }
                 "refresh" => {

@@ -24,6 +24,7 @@ mod camera;
 mod comments;
 mod crop;
 mod draw;
+mod export;
 mod ffmpeg;
 mod frames;
 mod gpu;

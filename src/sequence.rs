@@ -445,58 +445,17 @@ fn make(ff: &Path, seq: &Sequence, fps: u32, dir: &Path, progress: &dyn Fn(f32),
     Ok(Clip { path, name, hash, size, seq })
 }
 
-/// A copy of the clip in the folder with its frames: "shot_[0001-0240] 24fps.mp4". Nothing is
-/// overwritten ("... (2).mp4"); exported before and still the same: that file.
+/// A copy of the clip in the folder with its frames: "shot_[0001-0240] 24fps.mp4".
 pub fn export(clip: &Path, seq: &Sequence, fps: u32) -> Result<PathBuf, String> {
     if !seq.folder.is_dir() {
         return Err("the folder with its frames isn't there any more".into());
     }
-    let name = export_name(seq, fps);
-    let stem = name.trim_end_matches(".mp4");
-    let size = std::fs::metadata(clip).map_err(|e| e.to_string())?.len();
-    let hash = video::hash_file(clip)?;
-    for k in 1.. {
-        let file = seq.folder.join(if k == 1 { format!("{stem}.mp4") } else { format!("{stem} ({k}).mp4") });
-        match std::fs::metadata(&file) {
-            Ok(m) if m.len() == size && video::hash_file(&file) == Ok(hash) => return Ok(file),
-            Ok(_) => continue,
-            Err(_) => {}
-        }
-        return copy_whole(clip, file);
-    }
-    Err("no free name".into())
+    crate::export::quick(clip, &seq.folder, &export_name(seq, fps))
 }
 
 /// The name Export gives the file.
 pub fn export_name(seq: &Sequence, fps: u32) -> String {
     format!("{} {fps}fps.mp4", clip_file(seq).trim_end_matches(".mp4"))
-}
-
-/// A copy of the clip as the file picked in "Save as". A file that's there is replaced: the
-/// dialog asked. (Not for a name it didn't see, with the missing .mp4 added.)
-pub fn export_as(clip: &Path, picked: &Path) -> Result<PathBuf, String> {
-    let name = picked.file_name().ok_or("no name")?.to_string_lossy();
-    let file = if name.to_lowercase().ends_with(".mp4") { picked.to_path_buf() } else { picked.with_file_name(format!("{name}.mp4")) };
-    if file != picked && file.exists() {
-        return Err(format!("{name}.mp4 is already there"));
-    }
-    // (Picked the clip itself: that's it already.)
-    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(clip), std::fs::canonicalize(&file))
-        && a == b
-    {
-        return Ok(file);
-    }
-    copy_whole(clip, file)
-}
-
-/// Copied under its name only when it's whole.
-fn copy_whole(clip: &Path, file: PathBuf) -> Result<PathBuf, String> {
-    let part = file.with_extension("mp4.part");
-    let done = std::fs::copy(clip, &part).and_then(|_| std::fs::rename(&part, &file));
-    done.map(|()| file).map_err(|e| {
-        let _ = std::fs::remove_file(&part);
-        e.to_string()
-    })
 }
 
 /// The clip's name, as a file may be called.
@@ -673,6 +632,7 @@ mod tests {
         assert_eq!(export(&a.path, &a.seq, 24).unwrap(), e);
         std::fs::write(&e, b"another").unwrap();
         assert!(export(&a.path, &a.seq, 24).unwrap().ends_with("r_[0001-0024] 24fps (2).mp4"));
+        use crate::export::save_as as export_as;
         // "Save as": what the dialog agreed to is replaced, nothing else.
         let same = |f: &Path| video::hash_file(f) == video::hash_file(&a.path);
         assert!(export_as(&a.path, &e).unwrap() == e && same(&e));
