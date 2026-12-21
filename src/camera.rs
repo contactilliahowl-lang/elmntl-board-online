@@ -27,6 +27,12 @@ impl Camera {
         Self { center: DVec2::ZERO, zoom: 1.0, viewport, floor: MIN_ZOOM }
     }
 
+    /// The zoom number in the corner. Illia (21 Dec): the farthest (`FLOOR_ZOOM`) shows as
+    /// 1 %, the rest in the same way, so actual size shows 10 % and the closest 640 %.
+    pub fn shown_percent(&self) -> f64 {
+        self.zoom / FLOOR_ZOOM
+    }
+
     pub fn world_to_screen(&self, w: DVec2) -> DVec2 {
         (w - self.center) * self.zoom + self.viewport * 0.5
     }
@@ -92,5 +98,16 @@ mod tests {
         assert_eq!(c.zoom, far);
         c.zoom_at(DVec2::ZERO, 2.0);
         assert_eq!(c.zoom, far * 2.0);
+    }
+
+    #[test]
+    fn the_farthest_zoom_shows_as_one_percent() {
+        let mut c = Camera::new(DVec2::new(1000.0, 800.0));
+        c.zoom = FLOOR_ZOOM;
+        assert!((c.shown_percent() - 1.0).abs() < 1e-9);
+        c.zoom = 1.0;
+        assert!((c.shown_percent() - 10.0).abs() < 1e-9);
+        c.zoom = MAX_ZOOM;
+        assert!((c.shown_percent() - 640.0).abs() < 1e-9);
     }
 }

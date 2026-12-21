@@ -345,7 +345,7 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         ("Left / Right".into(), "Previous / next frame (selected video)"),
         ("Shift+Left / Right, Home".into(), "-1 s / +1 s, back to start"),
         ("] / [".into(), "Bring to front / send to back"),
-        ("F / 0".into(), "Fit / 100% zoom"),
+        ("F / 0".into(), "Fit / actual size"),
     ];
     egui::Grid::new("help").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
         for (k, v) in rows {
