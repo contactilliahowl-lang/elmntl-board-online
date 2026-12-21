@@ -42,7 +42,7 @@ pub(super) struct Waiting {
     /// World space.
     min: DVec2,
     size: DVec2,
-    /// The zoom when it appeared: its plan keeps that scale.
+    /// The zoom its plan was made for.
     zoom: f64,
     /// The download ended (files there, or it failed).
     gone: Option<Instant>,
@@ -210,7 +210,10 @@ impl App {
                 continue;
             }
             let shapes = job.shapes.clone();
-            let (centre, zoom, name) = (w.min + w.size * 0.5, w.zoom, w.job.clone());
+            // Sized for the zoom when they first show (zoomed in or out since the link was
+            // pasted: they'd have come too big or too small); later changes keep that scale.
+            let zoom = if w.plan.is_none() { self.camera.zoom } else { w.zoom };
+            let (centre, name) = (w.min + w.size * 0.5, w.job.clone());
             let plan = self.make_plan(&shapes, centre, zoom);
             for (n, slot) in plan.slots.iter().enumerate() {
                 if let Some(c) = self.cards.iter_mut().find(|c| c.job == name && c.n == n && c.gone.is_none()) {
@@ -228,6 +231,7 @@ impl App {
             }
             let w = &mut self.waiting[i];
             w.shapes = shapes;
+            w.zoom = zoom;
             w.plan = Some(plan);
         }
 
