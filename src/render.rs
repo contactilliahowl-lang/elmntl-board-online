@@ -22,9 +22,9 @@ pub struct Instance {
     pub color: [f32; 4],
     /// The part of the texture: left, top, right, bottom (0..1).
     pub uv: [f32; 4],
-    /// Effects (see `shaders/quad.wgsl`): blur radius in pixels, kind (0 = picture, 1 = download
-    /// card with dot clouds, 2 = dot clouds only), seconds for the clouds' motion, dot spacing in
-    /// pixels. `NO_FX` = a plain picture.
+    /// Effects (see `shaders/quad.wgsl`): blur radius in pixels (for kind 1: 1 = the screen wants
+    /// linear colours), kind (0 = picture, 1 = download card with dot clouds, 2 = dot clouds only),
+    /// seconds for the clouds' motion, dot spacing in pixels. `NO_FX` = a plain picture.
     pub fx: [f32; 4],
 }
 

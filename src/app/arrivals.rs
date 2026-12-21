@@ -23,8 +23,9 @@ const HOLD: f32 = CARD_IN;
 const CARD_STAGGER: f32 = 0.06;
 const CARD_OUT: f32 = 0.3;
 const GROW: f32 = 0.6;
-/// The cards' colour: a dark grey, just lighter than the board (#0d0d0d).
-const CARD_COLOR: u32 = 0x181818;
+/// The cards' colour (the shader paints it and its dots, Illia's palette: #121212 card,
+/// dots #212222 / #434950 / #7C7F83).
+const CARD_COLOR: u32 = 0x121212;
 
 /// Where the files of a download will go (world space), made from their shapes.
 #[derive(Clone)]
@@ -343,7 +344,8 @@ impl App {
     fn card_instance(&self, rect: [f32; 4], alpha: f32, seed: f32) -> Instance {
         let mut color = rgb_hex(CARD_COLOR, self.linear_output);
         color[3] = alpha;
-        Instance { rect, color, uv: [0.0, 0.0, 1.0, 1.0], fx: [0.0, 1.0, self.cloud_clock() + seed, self.dot_spacing()] }
+        let linear = if self.linear_output { 1.0 } else { 0.0 };
+        Instance { rect, color, uv: [0.0, 0.0, 1.0, 1.0], fx: [linear, 1.0, self.cloud_clock() + seed, self.dot_spacing()] }
     }
 
     fn screen_rect(&self, (min, size): (DVec2, DVec2)) -> [f32; 4] {
