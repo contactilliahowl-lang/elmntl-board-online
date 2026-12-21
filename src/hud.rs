@@ -467,12 +467,12 @@ pub fn draw_corners(app: &mut App, ctx: &egui::Context, actions: &mut UiActions)
     let tex = backdrop(app, true);
     egui::Area::new(egui::Id::unique("zoom")).anchor(Align2::RIGHT_BOTTOM, [-EDGE, -EDGE]).show(ctx, |ui| {
         let font = theme::rubik(11.5);
-        // (Bigger boards can go further out than 1 %: then one decimal, "0.4".)
+        // (Bigger boards can go further out than 10 %: under 10, one decimal, "4.2".)
         let shown = app.camera.shown_percent();
-        let num = if shown < 0.95 { format!("{shown:.1}") } else { format!("{shown:.0}") };
+        let num = if shown < 9.95 { format!("{shown:.1}") } else { format!("{shown:.0}") };
         let num = galley(ctx, num, font.clone(), theme::WHITE);
         let pct = galley(ctx, "%", font, theme::GREY);
-        // (Wide enough for four digits; the biggest zoom shows 640 %.)
+        // (Wide enough for four digits; the biggest zoom shows 6400 %.)
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(63.0, 25.0), egui::Sense::click());
         let p = ui.painter();
         let radius = rect.height() * 0.5;
@@ -486,7 +486,7 @@ pub fn draw_corners(app: &mut App, ctx: &egui::Context, actions: &mut UiActions)
         p.galley(Pos2::new(x, rect.center().y - nw.y * 0.5), num, theme::WHITE);
         p.galley(Pos2::new(x + nw.x + 2.0, rect.center().y - pw.y * 0.5), pct, theme::GREY);
 
-        let mut tip = format!("Zoom · click to fit (F) · 0 = actual size (10%)\n{} items", app.board.len());
+        let mut tip = format!("Zoom · click to fit (F) · 0 = actual size (100%)\n{} items", app.board.len());
         if !app.selection.is_empty() {
             tip.push_str(&format!(" ({} selected)", app.selection.len()));
         }

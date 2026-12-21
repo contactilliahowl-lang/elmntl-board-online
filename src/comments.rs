@@ -251,8 +251,11 @@ const CARD_W: f32 = 240.0;
 const CARD_GAP: f32 = 8.0;
 const CARD_FILL: Color32 = Color32::from_rgba_premultiplied(0x1c, 0x1c, 0x21, 0xf0);
 const DELETE_RED: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
-/// Zoomed out so far that what a comment is on is smaller than this (points): it fades away.
-const SHOW_PT: f64 = 120.0;
+/// Zoomed out so far that what a comment is on is smaller than this (points): the card fades
+/// away and a dot in the writer's colour stays on its corner (click: zoom to it).
+/// (Was 120: Illia, 21 Dec, "the comments start to appear really late".)
+const SHOW_PT: f64 = 48.0;
+const DOT_PT: f32 = 12.0;
 const SHOW_FREE_PT: f64 = 24.0;
 const FADE_SECS: f32 = 0.25;
 const TEXT_PT: f32 = 14.0;
@@ -314,6 +317,36 @@ pub fn draw(app: &mut App, ctx: &egui::Context, ppp: f64) {
         let owner = c.owner.and_then(|o| app.board.get(o)).map(|o| o.size);
         let big = owner.unwrap_or(max - min).max_element() * app.camera.zoom / ppp >= if owner.is_some() { SHOW_PT } else { SHOW_FREE_PT };
         let t = ctx.animate_bool_with_time(area_id.with("shown"), mine || big, FADE_SECS);
+        if t < 1.0 && id.is_some() {
+            let r = DOT_PT * 0.5;
+            let dot = Rect::from_center_size(Pos2::new(area.right() - r * 0.4, area.top() + r * 0.4), Vec2::splat(DOT_PT));
+            if screen.intersects(dot) {
+                let resp = egui::Area::new(area_id.with("dot")).fixed_pos(dot.min).constrain(false).order(egui::Order::Background).show(ctx, |ui| {
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(DOT_PT), egui::Sense::click());
+                    let a = 1.0 - t;
+                    let [r8, g8, b8] = c.color;
+                    let col = Color32::from_rgb(r8, g8, b8);
+                    let p = ui.painter();
+                    p.circle_filled(rect.center(), r + 1.5, Color32::from_black_alpha(110).gamma_multiply(a));
+                    p.circle_filled(rect.center(), r, col.gamma_multiply(a));
+                    p.circle_stroke(rect.center(), r, Stroke::new(1.0, Color32::WHITE.gamma_multiply(a)));
+                    resp
+                });
+                app.comment_cards.push((dot, false));
+                let resp = resp.inner;
+                if t <= 0.0 {
+                    let name = if c.name.trim().is_empty() { "Someone" } else { c.name.as_str() };
+                    if resp.on_hover_text(format!("{name}: {}", c.text.chars().take(80).collect::<String>())).clicked() {
+                        // Zoom in until what it's on fills about half the window.
+                        let on = owner.unwrap_or(max - min).max(DVec2::splat(1.0));
+                        let zoom = (app.camera.viewport.min_element() * 0.5 / on.max_element()).clamp(app.camera.zoom, crate::camera::MAX_ZOOM);
+                        let center = c.owner.and_then(|o| app.board.get(o)).map_or((min + max) * 0.5, |o| o.pos + o.size * 0.5);
+                        app.motion.fly_to(&app.camera, center, zoom);
+                        app.window.request_redraw();
+                    }
+                }
+            }
+        }
         if t <= 0.0 {
             continue;
         }
