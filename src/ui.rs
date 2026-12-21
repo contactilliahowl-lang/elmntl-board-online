@@ -149,6 +149,7 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     crate::comments::draw(app, &ctx, ppp);
     draw_selection_overlay(app, &ctx, ppp);
     draw_guides(app, &ctx, ppp);
+    draw_size_badges(app, &ctx, ppp);
     draw_video_badges(app, &ctx, ppp, visible);
 
     crate::topbar::draw(app, &ctx, &mut actions);
@@ -545,6 +546,64 @@ fn draw_guides(app: &App, ctx: &egui::Context, ppp: f64) {
         painter.line_segment([a, b], Stroke::new(3.0, Color32::from_black_alpha(60)));
         painter.line_segment([a, b], Stroke::new(1.0, theme::LILAC.gamma_multiply(0.5)));
     }
+}
+
+/// While resizing: under each picture or video, how big it is next to its real pixels (100 % =
+/// real size; Illia, 21 Dec: "so i keep noticing ... if u scale it too much"). Over 100 % the
+/// number goes yellowish, orange, red (`size_color`): bigger than it is, so softer.
+fn draw_size_badges(app: &mut App, ctx: &egui::Context, ppp: f64) {
+    let crate::tools::Drag::Scale { start, .. } = &app.tool.drag else { return };
+    let ids: Vec<crate::board::ItemId> = start.iter().take(50).map(|s| s.0).collect();
+    if app.cropping().is_some() {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("size-badges")));
+    let screen = ctx.content_rect();
+    for id in ids {
+        let Some(it) = app.board.get(id).cloned() else { continue };
+        if it.note.is_some() || it.stroke.is_some() || it.comment.is_some() {
+            continue;
+        }
+        let Some(px) = app.media.get(it.media).and_then(|m| m.pixels()) else { continue };
+        let [u0, _, u1, _] = it.crop.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+        let pct = it.size.x / (px.x * (u1 - u0)).max(1e-9) * 100.0;
+        if !pct.is_finite() {
+            continue;
+        }
+        let corner = pt(app.camera.world_to_screen(it.max()), ppp);
+        let text = if pct < 9.95 { format!("{pct:.1}%") } else { format!("{pct:.0}%") };
+        let galley = ctx.fonts_mut(|f| f.layout_no_wrap(text, theme::rubik(12.5), size_color(pct)));
+        let size = Vec2::new(galley.size().x + 24.0, BADGE_H);
+        // (Its corner off the window, while the picture still shows: kept at the window's edge.)
+        let shows = Rect::from_min_max(pt(app.camera.world_to_screen(it.pos), ppp), corner);
+        if !screen.intersects(shows) {
+            continue;
+        }
+        let x = (corner.x - size.x).clamp(screen.left() + 8.0, (screen.right() - size.x - 8.0).max(8.0));
+        let y = (corner.y + 8.0).clamp(screen.top() + 8.0, (screen.bottom() - hud::DOCK_H - size.y - 8.0).max(8.0));
+        let rect = Rect::from_min_size(Pos2::new(x, y), size);
+        // (The look of the note colour picker: a dark glass pill.)
+        let tex = backdrop(app, true);
+        painter.add(glass(ctx, &tex, rect, BADGE_H * 0.5, theme::FILE_PANEL));
+        painter.galley(rect.center() - galley.size() * 0.5, galley, theme::WHITE);
+    }
+}
+const BADGE_H: f32 = 28.0;
+
+/// The size badge's number: white up to real size, then yellowish, orange, red the bigger it gets
+/// (150 %, 200 %, 300 % and over).
+fn size_color(pct: f64) -> Color32 {
+    const STOPS: [(f64, [u8; 3]); 4] = [(100.0, [0xd7, 0xd7, 0xd7]), (150.0, [0xff, 0xdc, 0x5a]), (200.0, [0xff, 0x9a, 0x3c]), (300.0, [0xff, 0x4a, 0x3c])];
+    let (mut lo, mut hi) = (STOPS[0], STOPS[0]);
+    for w in STOPS.windows(2) {
+        (lo, hi) = (w[0], w[1]);
+        if pct <= w[1].0 {
+            break;
+        }
+    }
+    let t = ((pct - lo.0) / (hi.0 - lo.0)).clamp(0.0, 1.0) as f32;
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    Color32::from_rgb(mix(lo.1[0], hi.1[0]), mix(lo.1[1], hi.1[1]), mix(lo.1[2], hi.1[2]))
 }
 
 /// The outline of a box on screen (corners from its top left on, clockwise).
@@ -1840,4 +1899,12 @@ fn draw_join(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn size_badge_colour_goes_warmer_past_real_size() {
+        assert_eq!(size_color(40.0), size_color(100.0)); // white up to real size
+        assert_eq!(size_color(150.0), Color32::from_rgb(0xff, 0xdc, 0x5a)); // yellowish
+        assert_eq!(size_color(200.0), Color32::from_rgb(0xff, 0x9a, 0x3c)); // orange
+        assert_eq!(size_color(900.0), Color32::from_rgb(0xff, 0x4a, 0x3c)); // red
+    }
 }

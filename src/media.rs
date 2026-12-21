@@ -446,3 +446,16 @@ impl MediaStore {
         self.map.get(&id)
     }
 }
+
+impl Media {
+    /// Its real size in pixels: a video's from the file, a picture's once loaded (pictures
+    /// over the GPU's biggest texture side are loaded smaller: then that size).
+    pub fn pixels(&self) -> Option<glam::DVec2> {
+        let (w, h) = match (&self.video, &self.texture) {
+            (Some(v), _) => v.info.as_ref().map(|i| (i.width, i.height))?,
+            (None, Some(t)) => (t.width, t.height),
+            _ => return None,
+        };
+        (w > 0 && h > 0).then(|| glam::DVec2::new(w as f64, h as f64))
+    }
+}
