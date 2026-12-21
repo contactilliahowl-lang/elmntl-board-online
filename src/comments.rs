@@ -138,6 +138,7 @@ pub fn item(id: ItemId, pos: DVec2, size: DVec2, c: Comment) -> Item {
         crop: None,
         stroke: None,
         comment: Some(Arc::new(c.checked())),
+        links: None,
     }
 }
 
@@ -490,7 +491,7 @@ mod tests {
     use super::*;
 
     fn item(id: ItemId, x: f64, y: f64, w: f64, h: f64) -> Item {
-        Item { id, media: 7, pos: DVec2::new(x, y), size: DVec2::new(w, h), color: [1.0; 3], note: None, crop: None, stroke: None, comment: None }
+        Item { id, media: 7, pos: DVec2::new(x, y), size: DVec2::new(w, h), color: [1.0; 3], note: None, crop: None, stroke: None, comment: None, links: None }
     }
 
     #[test]

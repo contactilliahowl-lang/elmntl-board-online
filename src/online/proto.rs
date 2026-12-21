@@ -29,13 +29,15 @@ pub const VERSION: u32 = 3;
 /// 16: comments (`ItemRec::comment`). Apps without it never get them, nor are they sent to a
 /// server without it.
 /// 32: `Timeout` / `TimedOut`: a teammate can't change the board for a while.
-pub const FEATS: u32 = FEAT_FILES | FEAT_CROP | FEAT_LOOKS | FEAT_DRAW | FEAT_COMMENT | FEAT_TIMEOUT;
+/// 64: links on pictures (`ItemRec::links`): kept by the server when an app without it moves one.
+pub const FEATS: u32 = FEAT_FILES | FEAT_CROP | FEAT_LOOKS | FEAT_DRAW | FEAT_COMMENT | FEAT_TIMEOUT | FEAT_LINKS;
 pub const FEAT_FILES: u32 = 1;
 pub const FEAT_CROP: u32 = 2;
 pub const FEAT_LOOKS: u32 = 4;
 pub const FEAT_DRAW: u32 = 8;
 pub const FEAT_COMMENT: u32 = 16;
 pub const FEAT_TIMEOUT: u32 = 32;
+pub const FEAT_LINKS: u32 = 64;
 /// How long a timeout lasts.
 pub const TIMEOUT_SECS: u32 = 45;
 pub const DEFAULT_PORT: u16 = 47800;
@@ -81,6 +83,10 @@ pub struct ItemRec {
     /// A comment on an area (see `comments`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<crate::comments::Comment>,
+    /// Web links on a picture (a PDF's slides, see `pdf`). Older apps don't read them; the
+    /// server keeps them when such an app moves the picture (`FEAT_LINKS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<Vec<crate::pdf::Link>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

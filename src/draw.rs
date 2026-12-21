@@ -607,7 +607,7 @@ impl App {
             stroke.r = if fill == FILL_RECT { (round / (size.x + size.y)).clamp(0.0, 1.0) as f32 } else { 0.0 };
         }
         self.board.checkpoint();
-        self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color, note: None, crop: None, comment: None, stroke: Some(Arc::new(stroke)) });
+        self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color, note: None, crop: None, comment: None, stroke: Some(Arc::new(stroke)), links: None });
         self.tool.shape.drew();
     }
 
@@ -732,7 +732,7 @@ mod tests {
     }
 
     fn drawing(pos: DVec2, size: DVec2, s: Stroke) -> Item {
-        Item { id: 1, media: SOLID_MEDIA, pos, size, color: [1.0; 3], note: None, crop: None, stroke: Some(Arc::new(s)), comment: None }
+        Item { id: 1, media: SOLID_MEDIA, pos, size, color: [1.0; 3], note: None, crop: None, stroke: Some(Arc::new(s)), comment: None, links: None }
     }
 
     #[test]
@@ -838,7 +838,7 @@ mod tests {
     fn only_the_line_is_hit() {
         // An L: the corner inside its box isn't the line.
         let (pos, size, s) = make(&[p(0.0, 0.0), p(100.0, 0.0), p(100.0, 100.0)], 4.0, 0.01);
-        let it = Item { id: 1, media: SOLID_MEDIA, pos, size, color: [1.0; 3], note: None, crop: None, stroke: None, comment: None };
+        let it = Item { id: 1, media: SOLID_MEDIA, pos, size, color: [1.0; 3], note: None, crop: None, stroke: None, comment: None, links: None };
         assert!(edge_distance(&it, &s, p(50.0, 1.0)) <= 0.0);
         assert!(edge_distance(&it, &s, p(101.0, 50.0)) <= 0.0);
         assert!(edge_distance(&it, &s, p(30.0, 70.0)) > 20.0);

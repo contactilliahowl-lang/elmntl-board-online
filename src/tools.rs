@@ -162,6 +162,11 @@ impl App {
         }
         let p = self.camera.screen_to_world(screen);
         let it = self.board.items().iter().rev().find(|it| p.cmpge(it.pos).all() && p.cmple(it.max()).all())?;
+        // A slide of a PDF (`pdf`): its links, where they are on the whole page.
+        if let Some(links) = &it.links {
+            let (at, size) = it.whole();
+            return crate::pdf::link_at(links, (p - at) / size.max(DVec2::splat(1e-9))).map(|l| l.url.clone());
+        }
         let note = it.note.as_ref()?;
         note.link_at((p - it.pos) / it.size * note.natural_size())
     }

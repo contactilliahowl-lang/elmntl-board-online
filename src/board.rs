@@ -34,6 +34,8 @@ pub struct Item {
     pub stroke: Option<Arc<crate::draw::Stroke>>,
     /// A comment on an area (media == COMMENT_MEDIA, see `comments`).
     pub comment: Option<Arc<crate::comments::Comment>>,
+    /// Web links on a picture (a PDF's slides, see `pdf`): Ctrl+click opens them.
+    pub links: Option<crate::pdf::Links>,
 }
 
 impl Item {
@@ -225,7 +227,7 @@ impl Board {
     }
 
     pub fn new_item(&mut self, media: MediaId, pos: DVec2, size: DVec2) -> ItemId {
-        self.push_item(Item { id: 0, media, pos, size, color: [1.0; 3], note: None, crop: None, stroke: None, comment: None })
+        self.push_item(Item { id: 0, media, pos, size, color: [1.0; 3], note: None, crop: None, stroke: None, comment: None, links: None })
     }
 
     /// Append an item on top (assigns a fresh id). O(1): the index is updated in place.

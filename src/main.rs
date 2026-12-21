@@ -37,6 +37,7 @@ mod media;
 mod notes;
 mod picker;
 mod online;
+mod pdf;
 mod project;
 mod recent;
 mod sequence;
@@ -70,6 +71,10 @@ fn main() {
     if server_app::wanted() {
         server_app::run();
         return;
+    }
+    // The helper that reads a dropped PDF (`pdf`): its own process, so a bad file can't hurt the app.
+    if let Some(code) = pdf::helper() {
+        std::process::exit(code);
     }
     if install::running_installed() {
         std::thread::spawn(|| install::set_version(env!("CARGO_PKG_VERSION")));

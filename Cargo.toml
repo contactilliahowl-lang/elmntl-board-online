@@ -49,6 +49,12 @@ ab_glyph = "0.2"
 # Letter spacing of notes, the same version egui uses (so the editor and the note match).
 harfrust = "0.15"
 env_logger = "0.11"
+# PDF drop (`pdf`): reading the links in a PDF (pure Rust, run in a helper process). The pages
+# are drawn by Windows itself (Windows.Data.Pdf).
+lopdf = { version = "0.48", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Data_Pdf", "Storage", "Storage_Streams", "Foundation", "Win32_System_WinRT"] }
 
 [build-dependencies]
 embed-manifest = "1.5.1"

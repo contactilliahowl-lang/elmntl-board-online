@@ -150,6 +150,7 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     draw_selection_overlay(app, &ctx, ppp);
     draw_guides(app, &ctx, ppp);
     draw_size_badges(app, &ctx, ppp);
+    draw_slide_links(app, &ctx, ppp);
     draw_video_badges(app, &ctx, ppp, visible);
 
     crate::topbar::draw(app, &ctx, &mut actions);
@@ -589,6 +590,31 @@ fn draw_size_badges(app: &mut App, ctx: &egui::Context, ppp: f64) {
     }
 }
 const BADGE_H: f32 = 28.0;
+
+/// Ctrl held over a PDF's slide: its links show (the one under the mouse brighter); Ctrl+click
+/// opens it (`App::link_at`).
+fn draw_slide_links(app: &App, ctx: &egui::Context, ppp: f64) {
+    if !app.cmd() || ctx.is_pointer_over_egui() {
+        return;
+    }
+    let p = app.camera.screen_to_world(app.cursor);
+    let Some(it) = app.board.items().iter().rev().find(|it| p.cmpge(it.pos).all() && p.cmple(it.max()).all()) else { return };
+    let Some(links) = &it.links else { return };
+    let (at, size) = it.whole();
+    let hot = crate::pdf::link_at(links, (p - at) / size.max(DVec2::splat(1e-9)));
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let clip = Rect::from_min_max(pt(app.camera.world_to_screen(it.pos), ppp), pt(app.camera.world_to_screen(it.max()), ppp));
+    let painter = painter.with_clip_rect(clip);
+    for l in links.iter() {
+        let [x0, y0, x1, y1] = l.r.map(|v| v as f64);
+        let a = pt(app.camera.world_to_screen(at + size * DVec2::new(x0, y0)), ppp);
+        let b = pt(app.camera.world_to_screen(at + size * DVec2::new(x1, y1)), ppp);
+        let r = Rect::from_min_max(a, b).expand(2.0);
+        let on = hot.is_some_and(|h| std::ptr::eq(h, l));
+        painter.rect_filled(r, 4.0, theme::LILAC.gamma_multiply(if on { 0.28 } else { 0.12 }));
+        painter.rect_stroke(r, 4.0, Stroke::new(if on { 1.5 } else { 1.0 }, theme::LILAC.gamma_multiply(if on { 1.0 } else { 0.6 })), StrokeKind::Outside);
+    }
+}
 
 /// The size badge's number: white up to real size, then yellowish, orange, red the bigger it gets
 /// (150 %, 200 %, 300 % and over).

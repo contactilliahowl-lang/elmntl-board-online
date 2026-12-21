@@ -369,6 +369,11 @@ fn same_item(a: &Item, b: &Item) -> bool {
         && a.media == b.media
         && a.color == b.color
         && a.crop == b.crop
+        && match (&a.links, &b.links) {
+            (None, None) => true,
+            (Some(x), Some(y)) => Arc::ptr_eq(x, y) || x == y,
+            _ => false,
+        }
         && match (&a.comment, &b.comment) {
             (None, None) => true,
             (Some(x), Some(y)) => Arc::ptr_eq(x, y) || x == y,
@@ -1286,6 +1291,7 @@ impl App {
             rec.stroke = it.stroke.as_deref().cloned();
         } else {
             rec.media = Some(self.media_key(on, it.media)?);
+            rec.links = it.links.as_deref().cloned();
         }
         Some(rec)
     }
@@ -1304,7 +1310,8 @@ impl App {
         // (Not sent back: `base` gets the same box.)
         let size = note.as_ref().map_or(DVec2::new(r.w, r.h), |n| n.box_of_height(r.w, r.h));
         let stroke = r.stroke.clone().filter(|_| media == SOLID_MEDIA).and_then(crate::draw::Stroke::good).map(Arc::new);
-        Some(Item { id: r.id, media, pos: DVec2::new(r.x, r.y), size, color, note, crop: r.crop.and_then(crate::board::good_crop), stroke, comment: None })
+        let links = crate::pdf::checked_opt(r.links.clone()).filter(|_| r.media.is_some());
+        Some(Item { id: r.id, media, pos: DVec2::new(r.x, r.y), size, color, note, crop: r.crop.and_then(crate::board::good_crop), stroke, comment: None, links })
     }
 
     // -----------------------------------------------------------------------
@@ -1413,7 +1420,7 @@ fn is_inside_local_server_root(path: &Path) -> bool {
 
 /// An item's place and size, without what it shows.
 fn plain_rec(it: &Item) -> ItemRec {
-    ItemRec { id: it.id, media: None, x: it.pos.x, y: it.pos.y, w: it.size.x, h: it.size.y, color: None, note: None, crop: it.crop, stroke: None, comment: None }
+    ItemRec { id: it.id, media: None, x: it.pos.x, y: it.pos.y, w: it.size.x, h: it.size.y, color: None, note: None, crop: it.crop, stroke: None, comment: None, links: None }
 }
 
 /// Without the technical part in brackets (that's for the log).
@@ -1459,7 +1466,7 @@ mod tests {
     }
 
     fn item(id: u64, x: f64) -> Item {
-        Item { id, media: SOLID_MEDIA, pos: DVec2::new(x, 0.0), size: DVec2::ONE, color: [1.0; 3], note: None, crop: None, stroke: None, comment: None }
+        Item { id, media: SOLID_MEDIA, pos: DVec2::new(x, 0.0), size: DVec2::ONE, color: [1.0; 3], note: None, crop: None, stroke: None, comment: None, links: None }
     }
 
     /// Run the merge on a real board; gives (id, x) in draw order, and how many changes of

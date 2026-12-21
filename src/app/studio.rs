@@ -841,7 +841,7 @@ impl App {
             let text = format!("{} {}", self.profile.name, t.count);
             let pos = DVec2::new((t.count % 20) as f64 * 220.0, (t.count / 20) as f64 * 80.0);
             let note = Some(Arc::new(Note::new(text)));
-            self.board.push_item(Item { id: 0, media: NOTE_MEDIA, pos, size: DVec2::new(200.0, 40.0), color: [1.0; 3], note, crop: None, stroke: None, comment: None });
+            self.board.push_item(Item { id: 0, media: NOTE_MEDIA, pos, size: DVec2::new(200.0, 40.0), color: [1.0; 3], note, crop: None, stroke: None, comment: None, links: None });
         }
     }
 }

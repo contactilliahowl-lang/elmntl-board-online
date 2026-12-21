@@ -180,7 +180,7 @@ impl App {
     pub fn place_frame(&mut self) {
         let (pos, size) = (self.frame_spot(), self.frame_format().1);
         self.board.checkpoint();
-        let id = self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color: [1.0; 3], note: None, crop: None, stroke: None, comment: None });
+        let id = self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color: [1.0; 3], note: None, crop: None, stroke: None, comment: None, links: None });
         self.selection = HashSet::from([id]);
         self.board.bring_to_front(&self.selection); // (above the other frames, below the rest)
         self.tool.frame = self.mods.shift_key(); // Shift: more of them
@@ -204,7 +204,7 @@ mod tests {
     const SIZE: DVec2 = RATIOS[WIDE as usize].1;
 
     fn item(id: ItemId, media: u64, x: f64, y: f64, size: DVec2) -> Item {
-        Item { id, media, pos: DVec2::new(x, y), size, color: [1.0; 3], note: None, crop: None, stroke: None, comment: None }
+        Item { id, media, pos: DVec2::new(x, y), size, color: [1.0; 3], note: None, crop: None, stroke: None, comment: None, links: None }
     }
 
     #[test]
@@ -258,7 +258,7 @@ mod tests {
         let line = |pts: &[(f64, f64)]| {
             let pts: Vec<DVec2> = pts.iter().map(|&(x, y)| DVec2::new(x, y)).collect();
             let (pos, size, s) = crate::draw::make(&pts, 4.0, 0.5);
-            Item { id: 2, media: SOLID_MEDIA, pos, size, color: [1.0; 3], note: None, crop: None, stroke: Some(std::sync::Arc::new(s)), comment: None }
+            Item { id: 2, media: SOLID_MEDIA, pos, size, color: [1.0; 3], note: None, crop: None, stroke: Some(std::sync::Arc::new(s)), comment: None, links: None }
         };
         // Much bigger than the frame, but mostly on it.
         let big = line(&[(-2500.0, 500.0), (-2000.0, 500.0), (100.0, 500.0), (1800.0, 300.0), (1800.0, 900.0), (100.0, 900.0), (100.0, 1500.0)]);

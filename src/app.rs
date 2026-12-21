@@ -321,6 +321,8 @@ pub struct App {
     crop_hook_done: bool,
     /// Downloaded grids still waiting for videos' real shapes.
     grids: Vec<GridBatch>,
+    /// PDFs being read (`pdf`): their slides come in when done.
+    pdf_jobs: Vec<PdfJob>,
     fade_start: HashMap<ItemId, Instant>,
     last_fade: Instant,
     /// Downloads on their way: a card with dot clouds where they'll land (`app/arrivals.rs`).
@@ -503,6 +505,7 @@ impl App {
             fade_queue: Vec::new(),
             autosaving: false,
             grids: Vec::new(),
+            pdf_jobs: Vec::new(),
             crop: None,
             crop_hook_done: false,
             cut_jobs: Vec::new(),
@@ -806,6 +809,7 @@ impl App {
         self.update_tab_fade();
         let moving = self.tick_view();
         self.pump_inbox();
+        self.pump_pdfs();
         self.pump_grab();
         self.pump_cuts();
         self.pump_sequences();
@@ -1869,6 +1873,7 @@ impl App {
                     crop: None,
                     stroke: None,
                     comment: None,
+                    links: None,
                 });
                 self.selection.clear();
                 self.selection.insert(id);
@@ -1898,6 +1903,7 @@ impl App {
             crop: None,
             stroke: None,
             comment: None,
+            links: None,
         });
         self.selection.clear();
         self.selection.insert(id);
@@ -2350,6 +2356,7 @@ impl App {
             _ => None,
         };
         let mut probed = 0;
+        let mut pdfs = Vec::new();
         for p in candidates {
             if media::is_supported_image(&p) {
                 match media::probe_dimensions(&p) {
@@ -2365,12 +2372,20 @@ impl App {
                     }
                 }
                 entries.push((p, size, MediaKind::Video));
+            } else if crate::pdf::is_pdf(&p) {
+                pdfs.push(p);
             } else {
                 skipped += 1;
             }
         }
         if skipped > 0 {
             self.set_status(format!("{skipped} unsupported file(s) skipped"));
+        }
+        // A PDF: its pages, read in the background (`pump_pdfs` lays them out). Several: one
+        // under the other.
+        let at = self.drop_anchor(anchor);
+        for (i, p) in pdfs.into_iter().enumerate() {
+            self.start_pdf(p, at + DVec2::new(0.0, i as f64 * 400.0 / self.camera.zoom));
         }
         if entries.is_empty() {
             return Vec::new();
@@ -2478,6 +2493,60 @@ impl App {
         }
         let max_side = self.camera.viewport.min_element() * 0.6 / zoom;
         real * (max_side / real.max_element().max(1e-9)).min(1.0)
+    }
+
+    /// Read a PDF's pages in the background (the helper process, `pdf::split`).
+    fn start_pdf(&mut self, path: PathBuf, at: DVec2) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let dir = crate::grab::grabs_dir().join(format!("pdf-{:016x}", crate::online::random_u64()));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let window = self.window.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::pdf::split(&path, &dir));
+            window.request_redraw();
+        });
+        self.set_status(format!("Reading {name}…"));
+        self.pdf_jobs.push(PdfJob { rx, owner: self.media.owner, at, name });
+    }
+
+    /// A PDF is read: its slides on the board it was dropped on, in rows, with their links.
+    fn pump_pdfs(&mut self) {
+        let mut done = Vec::new();
+        self.pdf_jobs.retain(|j| match j.rx.try_recv() {
+            Ok(r) => {
+                done.push((j.owner, j.at, j.name.clone(), r));
+                false
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => true,
+            Err(_) => false,
+        });
+        for (owner, at, name, r) in done {
+            let split = match r {
+                Ok(s) => s,
+                Err(e) => {
+                    log::warn!("pdf {name}: {e}");
+                    self.set_status(format!("Couldn't read {name}: {e}"));
+                    continue;
+                }
+            };
+            if self.timed_out().is_some() {
+                self.set_status("You're in timeout: nothing can be added");
+                continue;
+            }
+            let n = split.pages.len();
+            let placed = self.in_tab(owner, |app| {
+                let ids = app.import_files_opts(split.pages, Some(at), false, None);
+                for (id, links) in ids.into_iter().zip(split.links) {
+                    if let Some(it) = app.board.get_mut(id) {
+                        it.links = crate::pdf::checked_opt(Some(links));
+                    }
+                }
+            });
+            if placed.is_some() {
+                log::info!("pdf {name}: {n} page(s)");
+                self.set_status(format!("{n} slide{} from {name}", if n == 1 { "" } else { "s" }));
+            }
+        }
     }
 
     pub fn import_rgba(&mut self, width: u32, height: u32, data: Vec<u8>, name: &str) {
@@ -2953,6 +3022,7 @@ impl App {
                     crop: None,
                     stroke: None,
                     comment: None,
+                    links: None,
                 });
                 continue;
             }
@@ -2977,6 +3047,7 @@ impl App {
                 crop: it.crop.and_then(crate::board::good_crop),
                 stroke: it.stroke.clone().filter(|_| it.media.is_none()).and_then(crate::draw::Stroke::good).map(Arc::new),
                 comment: None,
+                links: crate::pdf::checked_opt(it.links.clone()).filter(|_| it.media.is_some()),
             });
         }
         self.camera.center = DVec2::new(file.camera.x, file.camera.y);
@@ -3028,6 +3099,7 @@ impl App {
                     crop: it.crop,
                     stroke: it.stroke.as_deref().cloned(),
                     comment: it.comment.as_deref().cloned(),
+                    links: it.links.as_deref().cloned(),
                 }
             })
             .collect();
@@ -3786,7 +3858,7 @@ impl App {
             let size = DVec2::new(40.0 + rng.f64() * 80.0, 40.0 + rng.f64() * 80.0);
             let pos = origin + DVec2::new(cx * 140.0, cy * 140.0);
             let color = [rng.f32() * 0.5 + 0.05, rng.f32() * 0.5 + 0.05, rng.f32() * 0.5 + 0.05];
-            self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color, note: None, crop: None, stroke: None, comment: None });
+            self.board.push_item(Item { id: 0, media: SOLID_MEDIA, pos, size, color, note: None, crop: None, stroke: None, comment: None, links: None });
         }
         self.set_status(format!("Stress test: added {n} items"));
         self.fit_view();
@@ -3857,6 +3929,14 @@ fn upload_frame(renderer: &Renderer, gpu: &Gpu, slot: &mut Option<GpuTexture>, w
 }
 
 /// Folders become the files in them (one level deep).
+struct PdfJob {
+    rx: Receiver<Result<crate::pdf::Split, String>>,
+    /// The board tab it was dropped on, and where.
+    owner: u64,
+    at: DVec2,
+    name: String,
+}
+
 fn files_in(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for p in paths {
