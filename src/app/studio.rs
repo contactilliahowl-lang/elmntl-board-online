@@ -772,7 +772,10 @@ impl App {
                     let key = egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
                     self.egui_state.egui_input_mut().events.push(key);
                 }
-                "wheel" => self.motion.zoom_to(uv.x, self.camera.viewport * 0.5),
+                "wheel" => {
+                    self.refresh_zoom_floor();
+                    self.motion.zoom_to(uv.x, self.camera.viewport * 0.5);
+                }
                 // (In one go, so a hand on the real mouse doesn't get in between.)
                 "ctrlclick" | "dblclick" => {
                     let Some((pos, size)) = self.board.bounds(Some(&self.selection)).map(|(a, b)| (a, b - a)) else { return };

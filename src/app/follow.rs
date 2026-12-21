@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn chasing_arrives_and_keeps_the_zoom_point() {
         let view = DVec2::new(1600.0, 900.0);
-        let mut them = Camera { center: DVec2::new(100.0, 50.0), zoom: 0.5, viewport: view };
+        let mut them = Camera { center: DVec2::new(100.0, 50.0), zoom: 0.5, viewport: view, floor: crate::camera::MIN_ZOOM };
         let mut us = them.clone();
         // They zoom in at one point: for us it stays in place all the way.
         let at = DVec2::new(300.0, 700.0);

@@ -2,6 +2,9 @@ use glam::DVec2;
 
 pub const MIN_ZOOM: f64 = 0.002;
 pub const MAX_ZOOM: f64 = 64.0;
+/// How far out the wheel, pinch and trackpad zoom: 10 %, or further only when the board
+/// is so big that it takes more to see all of it (`App::refresh_zoom_floor`).
+pub const FLOOR_ZOOM: f64 = 0.1;
 
 /// World coordinates are f64 "board pixels" (1 world unit = 1 screen pixel at 100% zoom).
 /// Screen coordinates are physical window pixels, origin top-left.
@@ -14,11 +17,14 @@ pub struct Camera {
     pub zoom: f64,
     /// Window size in physical pixels.
     pub viewport: DVec2,
+    /// The lowest zoom `zoom_at` goes to (zooming by hand). Fitting and saved views
+    /// may go lower, down to `MIN_ZOOM`.
+    pub floor: f64,
 }
 
 impl Camera {
     pub fn new(viewport: DVec2) -> Self {
-        Self { center: DVec2::ZERO, zoom: 1.0, viewport }
+        Self { center: DVec2::ZERO, zoom: 1.0, viewport, floor: MIN_ZOOM }
     }
 
     pub fn world_to_screen(&self, w: DVec2) -> DVec2 {
@@ -32,7 +38,10 @@ impl Camera {
     /// Zoom by `factor`, keeping the world point under `screen` fixed (zoom-to-cursor).
     pub fn zoom_at(&mut self, screen: DVec2, factor: f64) {
         let before = self.screen_to_world(screen);
-        self.zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        // (Already further out than the floor, e.g. after fitting a huge board: it
+        // can't go further, but zooming in works as usual.)
+        let lo = self.floor.min(self.zoom).max(MIN_ZOOM);
+        self.zoom = (self.zoom * factor).clamp(lo, MAX_ZOOM);
         let after = self.screen_to_world(screen);
         self.center += before - after;
     }
@@ -59,5 +68,29 @@ impl Camera {
         let zoom = (avail.x / size.x).min(avail.y / size.y);
         self.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         self.center = (min + max) * 0.5;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zooming_out_by_hand_stops_at_the_floor() {
+        let mut c = Camera::new(DVec2::new(1000.0, 800.0));
+        c.floor = FLOOR_ZOOM;
+        for _ in 0..100 {
+            c.zoom_at(DVec2::new(300.0, 200.0), 0.5);
+        }
+        assert_eq!(c.zoom, FLOOR_ZOOM);
+        // Fitting a huge board may go further; from there it does not go further out,
+        // and zooming in still works.
+        c.fit(DVec2::ZERO, DVec2::new(1.0e6, 1.0e6), 0.0);
+        let far = c.zoom;
+        assert!(far < FLOOR_ZOOM);
+        c.zoom_at(DVec2::ZERO, 0.5);
+        assert_eq!(c.zoom, far);
+        c.zoom_at(DVec2::ZERO, 2.0);
+        assert_eq!(c.zoom, far * 2.0);
     }
 }

@@ -1448,7 +1448,7 @@ mod tests {
 
     #[test]
     fn view_of_a_teammate() {
-        let cam = crate::camera::Camera { center: DVec2::ZERO, zoom: 0.3, viewport: DVec2::new(1000.0, 800.0) };
+        let cam = crate::camera::Camera { center: DVec2::ZERO, zoom: 0.3, viewport: DVec2::new(1000.0, 800.0), floor: crate::camera::MIN_ZOOM };
         let mut p = new_peer(proto::PeerInfo { id: 1, name: "Max".into(), look: Default::default() });
         assert_eq!(view_of(&p, &cam), None);
         p.cursor = Some(DVec2::new(5.0, 6.0));

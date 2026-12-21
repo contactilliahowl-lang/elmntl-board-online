@@ -494,7 +494,19 @@ impl App {
         }
     }
 
+    /// The lowest zoom by hand: 10 %, or as far as it takes to see the whole board at
+    /// half the window's size when the board is that big.
+    pub fn refresh_zoom_floor(&mut self) {
+        use crate::camera::{FLOOR_ZOOM, MIN_ZOOM};
+        let need = self.board.bounds(None).map_or(FLOOR_ZOOM, |(min, max)| {
+            let size = (max - min).max(DVec2::splat(1.0));
+            0.5 * (self.camera.viewport.x / size.x).min(self.camera.viewport.y / size.y)
+        });
+        self.camera.floor = need.min(FLOOR_ZOOM).max(MIN_ZOOM);
+    }
+
     pub fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        self.refresh_zoom_floor();
         match delta {
             // Mouse wheel: zoom to cursor.
             // Mouse wheel: zoom to cursor, eased (the view glides to the new zoom).
@@ -505,7 +517,8 @@ impl App {
             MouseScrollDelta::LineDelta(_, y) if self.tool.pen == Some(Pen::Arrow) && matches!(self.tool.drag, Drag::Draw { .. }) => self.pen_wheel(y),
             MouseScrollDelta::LineDelta(_, y) => {
                 let from = self.motion.zoom_target.map_or(self.camera.zoom, |(z, _)| z);
-                let to = (from * 1.2f64.powf(y as f64)).clamp(crate::camera::MIN_ZOOM, crate::camera::MAX_ZOOM);
+                let lo = self.camera.floor.min(self.camera.zoom);
+                let to = (from * 1.2f64.powf(y as f64)).clamp(lo, crate::camera::MAX_ZOOM);
                 self.motion.zoom_to(to, self.cursor);
             }
             // Trackpad: two-finger scroll pans, Ctrl/Cmd + scroll zooms.
@@ -521,6 +534,7 @@ impl App {
     }
 
     pub fn on_pinch(&mut self, delta: f64) {
+        self.refresh_zoom_floor();
         self.camera.zoom_at(self.cursor, 1.0 + delta);
         self.window.request_redraw();
     }
