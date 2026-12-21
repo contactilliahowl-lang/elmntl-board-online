@@ -61,7 +61,8 @@ impl App {
             return;
         }
         self.prefs.save(); // (the frame rate)
-        let side = self.camera.viewport.min_element() * 0.6 / self.camera.zoom;
+        // (With "New pictures fit the view" off: at real size.)
+        let side = if self.prefs.fit_new { self.camera.viewport.min_element() * 0.6 / self.camera.zoom } else { f64::INFINITY };
         for (i, seq) in p.seqs.into_iter().enumerate() {
             let goal = Goal::New { at: p.at, side, beside: i > 0 || !p.rest.is_empty() };
             self.sequences.add(Order { owner: self.media.owner, goal, seq, fps: self.prefs.seq_fps, retime: None });

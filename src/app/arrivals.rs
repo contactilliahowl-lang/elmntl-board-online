@@ -133,9 +133,12 @@ impl App {
         let sizes: Vec<DVec2> = shapes.iter().map(|s| if s.x > 0.0 && s.y > 0.0 { *s } else { known }).collect();
         let gap = 24.0 / zoom;
         let (mut slots, mut grid) = if sizes.len() == 1 {
-            let max_side = self.camera.viewport.min_element() * 0.6 / zoom;
-            let size = sizes[0] * (max_side / sizes[0].max_element()).min(1.0);
+            let size = self.new_size(sizes[0], zoom);
             (vec![(centre - size * 0.5, size)], None)
+        } else if !self.prefs.fit_new {
+            // At 100 %: each at its real size, in rows.
+            let aspect = self.camera.viewport.x / self.camera.viewport.y;
+            (super::layout_natural(&sizes, centre, 24.0, aspect), None)
         } else {
             let (cell_h, cell_gap) = (240.0 / zoom, 12.0 / zoom);
             let origin = centre - grid_block(&sizes, cell_h, cell_gap) * 0.5;

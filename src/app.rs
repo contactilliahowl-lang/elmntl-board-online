@@ -2343,6 +2343,13 @@ impl App {
         let mut skipped = 0usize;
         // (path, size guess, kind). Videos are probed in the background; assume 16:9 until then.
         let mut entries: Vec<(PathBuf, DVec2, MediaKind)> = Vec::new();
+        // (At real size a video needs its real size now, not later: read it from the file, for the
+        // first dozen; ffmpeg not there yet or more of them: 16:9 as usual, fixed when measured.)
+        let ff = match ffmpeg::status() {
+            ffmpeg::Status::Ready(p) if !self.prefs.fit_new => Some(p),
+            _ => None,
+        };
+        let mut probed = 0;
         for p in candidates {
             if media::is_supported_image(&p) {
                 match media::probe_dimensions(&p) {
@@ -2350,7 +2357,14 @@ impl App {
                     None => skipped += 1,
                 }
             } else if media::is_video(&p) {
-                entries.push((p, DVec2::new(1920.0, 1080.0), MediaKind::Video));
+                let mut size = DVec2::new(1920.0, 1080.0);
+                if let Some(ff) = ff.as_ref().filter(|_| probed < 12) {
+                    probed += 1;
+                    if let Ok(i) = ffmpeg::probe(ff, &p) {
+                        size = DVec2::new(i.width as f64, i.height as f64);
+                    }
+                }
+                entries.push((p, size, MediaKind::Video));
             } else {
                 skipped += 1;
             }
@@ -2382,10 +2396,12 @@ impl App {
                 })
                 .collect()
         } else if entries.len() == 1 {
-            let max_side = self.camera.viewport.min_element() * 0.6 / zoom;
-            let s = entries[0].1;
-            let size = s * (max_side / s.max_element()).min(1.0);
+            let size = self.new_size(entries[0].1, zoom);
             vec![(anchor - size * 0.5, size)]
+        } else if !self.prefs.fit_new {
+            // At 100 %: each at its real size, in rows.
+            let aspect = self.camera.viewport.x / self.camera.viewport.y;
+            layout_natural(&entries.iter().map(|(_, s, _)| *s).collect::<Vec<_>>(), anchor, 24.0, aspect)
         } else if beside {
             // Downloads: a regular grid of equal cells.
             let sizes: Vec<DVec2> = entries.iter().map(|(_, s, _)| *s).collect();
@@ -2453,11 +2469,20 @@ impl App {
         new_ids
     }
 
+    /// The size a new picture or video of `real` pixels comes in at: fitted to the view (at most
+    /// 60 % of the window at this zoom, never bigger than real), or with "New pictures fit the
+    /// view" off, its real size (100 %).
+    pub(crate) fn new_size(&self, real: DVec2, zoom: f64) -> DVec2 {
+        if !self.prefs.fit_new {
+            return real;
+        }
+        let max_side = self.camera.viewport.min_element() * 0.6 / zoom;
+        real * (max_side / real.max_element().max(1e-9)).min(1.0)
+    }
+
     pub fn import_rgba(&mut self, width: u32, height: u32, data: Vec<u8>, name: &str) {
         let anchor = self.drop_anchor(None);
-        let max_side = self.camera.viewport.min_element() * 0.6 / self.camera.zoom;
-        let s = DVec2::new(width as f64, height as f64);
-        let size = s * (max_side / s.max_element()).min(1.0);
+        let size = self.new_size(DVec2::new(width as f64, height as f64), self.camera.zoom);
         self.board.checkpoint();
         let mid = self.media.create(name.to_string(), MediaKind::Image, Origin::Pending, "png".into());
         let id = self.board.new_item(mid, anchor - size * 0.5, size);
@@ -3969,6 +3994,38 @@ fn layout_grid_at(sizes: &[DVec2], origin: DVec2, cell_h: f64, gap: f64) -> Vec<
         .collect()
 }
 
+/// Several things at their own (real) sizes, in rows about as wide as the window's shape;
+/// each row as tall as its tallest, the rest centred in it. The block is centred on `anchor`.
+fn layout_natural(sizes: &[DVec2], anchor: DVec2, gap: f64, aspect: f64) -> Vec<(DVec2, DVec2)> {
+    let area: f64 = sizes.iter().map(|s| (s.x + gap) * (s.y + gap)).sum();
+    let widest = sizes.iter().map(|s| s.x).fold(0.0, f64::max);
+    let target = (area * aspect).sqrt().max(widest);
+    let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut x = 0.0;
+    for (i, s) in sizes.iter().enumerate() {
+        if x > 0.0 && x + s.x > target {
+            rows.push(Vec::new());
+            x = 0.0;
+        }
+        rows.last_mut().unwrap().push(i);
+        x += s.x + gap;
+    }
+    let mut out = vec![(DVec2::ZERO, DVec2::ZERO); sizes.len()];
+    let (mut y, mut max_x) = (0.0f64, 0.0f64);
+    for row in &rows {
+        let h = row.iter().map(|&i| sizes[i].y).fold(0.0, f64::max);
+        let mut x = 0.0;
+        for &i in row {
+            out[i] = (DVec2::new(x, y + (h - sizes[i].y) * 0.5), sizes[i]);
+            x += sizes[i].x + gap;
+        }
+        max_x = max_x.max(x - gap);
+        y += h + gap;
+    }
+    let offset = anchor - DVec2::new(max_x, y - gap) * 0.5;
+    out.into_iter().map(|(p, s)| (p + offset, s)).collect()
+}
+
 fn layout_rows(sizes: &[DVec2], anchor: DVec2, row_h: f64, gap: f64, aspect: f64) -> Vec<(DVec2, DVec2)> {
     let widths: Vec<f64> = sizes.iter().map(|s| row_h * s.x / s.y.max(1.0)).collect();
     let total: f64 = widths.iter().sum::<f64>() + gap * widths.len() as f64;
@@ -4009,6 +4066,22 @@ impl XorShift {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn at_real_size_several_keep_their_size_and_dont_overlap() {
+        let sizes = [DVec2::new(1920.0, 1080.0), DVec2::new(400.0, 300.0), DVec2::new(1080.0, 1920.0), DVec2::new(800.0, 800.0)];
+        let out = layout_natural(&sizes, DVec2::new(500.0, 500.0), 24.0, 16.0 / 9.0);
+        for (i, (p, s)) in out.iter().enumerate() {
+            assert_eq!(*s, sizes[i]);
+            for (q, t) in &out[i + 1..] {
+                let apart = p.x + s.x <= q.x || q.x + t.x <= p.x || p.y + s.y <= q.y || q.y + t.y <= p.y;
+                assert!(apart, "{i} overlaps");
+            }
+        }
+        let min = out.iter().map(|(p, _)| *p).reduce(DVec2::min).unwrap();
+        let max = out.iter().map(|(p, s)| *p + *s).reduce(DVec2::max).unwrap();
+        assert!(((min + max) * 0.5 - DVec2::new(500.0, 500.0)).length() < 1e-6); // centred
+    }
 
     #[test]
     fn grid_is_regular() {

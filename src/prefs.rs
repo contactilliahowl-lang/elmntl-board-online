@@ -51,6 +51,9 @@ pub struct Prefs {
     /// Opening the app again opens another window (each joins live as another person). Off: the
     /// open window comes forward instead (`inbox::hand_to_open_window`).
     pub many_windows: bool,
+    /// New pictures and videos come in sized to the view (at most 60 % of the window, never
+    /// bigger than real). Off: at 100 %, their real size (Illia, 21 Dec).
+    pub fit_new: bool,
 }
 
 /// The frame rate caps to pick from (Illia, 21 Dec).
@@ -63,7 +66,7 @@ const HUD_WAIT: f64 = 0.6;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { splash: true, smooth: true, snap: true, messages: true, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0, shape_round: 0.0, shape_size: 4.0, seq_fps: 30, frame: crate::frames::WIDE, hud: 100, fps: 120, many_windows: false }
+        Prefs { splash: true, smooth: true, snap: true, messages: true, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0, shape_round: 0.0, shape_size: 4.0, seq_fps: 30, frame: crate::frames::WIDE, hud: 100, fps: 120, many_windows: false, fit_new: true }
     }
 }
 
@@ -196,7 +199,7 @@ impl Dialog {
 }
 
 const WIDTH: f32 = 492.0;
-const HEIGHT: f32 = 514.0; // (the General tab, all its rows)
+const HEIGHT: f32 = 576.0; // (the General tab, all its rows)
 
 pub fn draw(app: &mut App, ctx: &egui::Context) {
     let Some(mut d) = app.prefs_dialog.take() else { return };
@@ -284,6 +287,7 @@ fn general(app: &mut App, ui: &mut egui::Ui, d: &mut Dialog) {
     toggle(ui, "Snap to edges", "Moving and resizing pull onto the edges and centres of other things", &mut p.snap);
     toggle(ui, "Text messages", "Purple notes above the toolbar. Off = only the purple glow", &mut p.messages);
     toggle(ui, "Several windows at once", "Each one joins live as another person. Off = shows the open one", &mut p.many_windows);
+    toggle(ui, "New pictures fit the view", "Their size follows your zoom. Off = they come in at 100%", &mut p.fit_new);
     hud_size(ui, p.hud, &mut d.hud);
     fps_cap(ui, &mut p.fps);
 }
