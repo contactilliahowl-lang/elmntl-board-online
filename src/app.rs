@@ -180,8 +180,6 @@ const FADE_TIME: Duration = Duration::from_millis(350);
 const FADE_STAGGER: Duration = Duration::from_millis(120);
 
 /// Frame-rate cap (120 fps).
-pub const MAX_FPS: f64 = 120.0;
-const MIN_FRAME: Duration = Duration::from_nanos((1e9 / MAX_FPS) as u64);
 
 const DIALOG_SAVE: &str = "Save";
 const DIALOG_DONT_SAVE: &str = "Don't Save";
@@ -747,8 +745,8 @@ impl App {
             || !self.pending_drops.is_empty()
             || self.status_visible()
             || matches!(ffmpeg::status(), ffmpeg::Status::Searching | ffmpeg::Status::Downloading);
-        // Frame cap: never redraw sooner than MIN_FRAME after the last frame.
-        let next = self.last_frame + MIN_FRAME;
+        // Frame cap (Settings): never redraw sooner than one frame after the last frame.
+        let next = self.last_frame + self.prefs.min_frame();
         if !busy {
             // Asleep until something happens, or the next look for updates is due.
             match self.updater.due() {
@@ -774,9 +772,9 @@ impl App {
 
     fn frame(&mut self) {
         let now = Instant::now();
-        // 120 fps cap: input (mouse moves etc.) can ask for redraws far more often.
-        // Skip this one; about_to_wait schedules a redraw at the next allowed time.
-        if now < self.last_frame + MIN_FRAME {
+        // Frame cap (Settings, 120 fps at first): input (mouse moves etc.) can ask for redraws
+        // far more often. Skip this one; about_to_wait schedules a redraw at the next allowed time.
+        if now < self.last_frame + self.prefs.min_frame() {
             self.redraw_deferred = true;
             return;
         }

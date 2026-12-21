@@ -45,7 +45,13 @@ pub struct Prefs {
     pub frame: u8,
     /// Size of everything around the board (menu, toolbar, windows ...) in percent: `App::hud_zoom`.
     pub hud: u32,
+    /// Frame rate cap: the most frames per second (`FPS_CAPS`; the screen's own refresh rate
+    /// limits it too: vsync).
+    pub fps: u32,
 }
+
+/// The frame rate caps to pick from (Illia, 21 Dec).
+pub const FPS_CAPS: [u32; 6] = [60, 90, 120, 180, 240, 360];
 
 /// The sizes there are.
 pub const HUD_SIZES: std::ops::RangeInclusive<u32> = 50..=200;
@@ -54,7 +60,7 @@ const HUD_WAIT: f64 = 0.6;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { splash: true, smooth: true, snap: true, messages: true, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0, shape_round: 0.0, shape_size: 4.0, seq_fps: 30, frame: crate::frames::WIDE, hud: 100 }
+        Prefs { splash: true, smooth: true, snap: true, messages: true, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0, shape_round: 0.0, shape_size: 4.0, seq_fps: 30, frame: crate::frames::WIDE, hud: 100, fps: 120 }
     }
 }
 
@@ -65,6 +71,12 @@ fn path() -> std::path::PathBuf {
 impl Prefs {
     pub fn load() -> Prefs {
         std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// The time between two frames at the cap (a broken settings file: 120 fps).
+    pub fn min_frame(&self) -> std::time::Duration {
+        let fps = if FPS_CAPS.contains(&self.fps) { self.fps } else { 120 };
+        std::time::Duration::from_nanos(1_000_000_000 / fps as u64)
     }
 
     pub fn save(&self) {
@@ -181,7 +193,7 @@ impl Dialog {
 }
 
 const WIDTH: f32 = 492.0;
-const HEIGHT: f32 = 404.0;
+const HEIGHT: f32 = 452.0; // (the General tab with the frame rate row)
 
 pub fn draw(app: &mut App, ctx: &egui::Context) {
     let Some(mut d) = app.prefs_dialog.take() else { return };
@@ -269,6 +281,33 @@ fn general(app: &mut App, ui: &mut egui::Ui, d: &mut Dialog) {
     toggle(ui, "Snap to edges", "Moving and resizing pull onto the edges and centres of other things", &mut p.snap);
     toggle(ui, "Text messages", "Purple notes above the toolbar. Off = only the purple glow", &mut p.messages);
     hud_size(ui, p.hud, &mut d.hud);
+    fps_cap(ui, &mut p.fps);
+}
+
+/// Frame rate cap: one small button per choice, the one in use filled.
+fn fps_cap(ui: &mut egui::Ui, fps: &mut u32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::hover());
+    let ctx = ui.ctx().clone();
+    let p = ui.painter();
+    p.galley(r.min + Vec2::new(0.0, 8.0), galley(&ctx, "Frame rate cap", theme::rubik(15.0), theme::WHITE), theme::WHITE);
+    p.galley(r.min + Vec2::new(0.0, 30.0), galley(&ctx, "Frames per second, at most", theme::rubik(12.5), theme::GREY), theme::GREY);
+    let (w, gap) = (40.0, 4.0);
+    let mut x = r.right() - (w + gap) * FPS_CAPS.len() as f32 + gap;
+    for cap in FPS_CAPS {
+        let cell = Rect::from_min_size(Pos2::new(x, r.center().y - 14.0), Vec2::new(w, 28.0));
+        x += w + gap;
+        let resp = ui.interact(cell, egui::Id::unique(("fps-cap", cap)), Sense::click());
+        let on = *fps == cap;
+        let t = hover_t(&ctx, &resp);
+        let p = ui.painter();
+        p.rect_filled(cell, 8.0, if on { theme::LILAC } else { theme::BUTTON_FILL.gamma_multiply(0.6 + 0.4 * t) });
+        let ink = if on { Color32::from_rgb(0x14, 0x12, 0x22) } else { theme::lerp_color(theme::GREY, Color32::WHITE, t) };
+        let g = galley(&ctx, &cap.to_string(), theme::rubik(13.0), ink);
+        p.galley(cell.center() - g.size() * 0.5, g, ink);
+        if resp.clicked() {
+            *fps = cap;
+        }
+    }
 }
 
 /// Interface size: "-", the number (click it to type, or drag it), "+".
@@ -563,5 +602,15 @@ mod tests {
     fn settings_default_to_on() {
         assert_eq!(serde_json::from_str::<Prefs>("{}").unwrap(), Prefs::default());
         assert_eq!(serde_json::from_str::<Prefs>(r#"{"smooth":false,"later":1}"#).unwrap(), Prefs { smooth: false, ..Prefs::default() });
+    }
+
+    #[test]
+    fn frame_rate_cap_from_settings() {
+        let mut p = Prefs::default();
+        assert_eq!(p.min_frame().as_nanos(), 1_000_000_000 / 120);
+        p.fps = 360;
+        assert_eq!(p.min_frame().as_nanos(), 1_000_000_000 / 360);
+        p.fps = 7; // (not one of the choices: a hand-edited file)
+        assert_eq!(p.min_frame().as_nanos(), 1_000_000_000 / 120);
     }
 }

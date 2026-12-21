@@ -490,7 +490,7 @@ pub fn draw_corners(app: &mut App, ctx: &egui::Context, actions: &mut UiActions)
         if !app.selection.is_empty() {
             tip.push_str(&format!(" ({} selected)", app.selection.len()));
         }
-        tip.push_str(&format!("\n{:.0} fps (capped at {:.0}) · slowest frame {:.0} ms", app.fps, crate::app::MAX_FPS, app.worst_ms));
+        tip.push_str(&format!("\n{:.0} fps (capped at {:.0}) · slowest frame {:.0} ms", app.fps, app.prefs.min_frame().as_secs_f64().recip(), app.worst_ms));
         if resp.on_hover_text(tip).clicked() {
             actions.fit = true;
         }
