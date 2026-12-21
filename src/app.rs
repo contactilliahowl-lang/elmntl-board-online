@@ -2669,6 +2669,13 @@ impl App {
             return; // (they wait in the inbox until it's over)
         }
         while let Ok(picked) = self.inbox.try_recv() {
+            // The app was opened again ("Several windows at once" off): this window comes forward.
+            if picked["show"].as_bool() == Some(true) {
+                self.window.set_minimized(false);
+                self.window.focus_window();
+                self.pending_drops.extend(crate::inbox::launch_files(picked["files"].as_array().map_or(&[][..], |v| v)));
+                continue;
+            }
             let platform = crate::grab::platform_of(picked["url"].as_str().unwrap_or_default());
             // Instagram, X, Pinterest: the helper downloaded the post already (with the browser's
             // logins) and says where the files are.

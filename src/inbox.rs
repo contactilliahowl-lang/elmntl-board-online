@@ -1,8 +1,13 @@
 //! Things other programs on this PC hand to the app: the ELMNTL Grab extension's "send to
 //! board" button. Its helper writes `<app_dir>\inbox\job-<id>.json`; taking the file away is
 //! the answer "got it". `app.json` tells the helper which program to start if none answers.
+//!
+//! Also the app itself, opened again while a window is open and Settings > "Several windows
+//! at once" is off: `{"show": true, "files": [...]}`, then that launch ends (`hand_to_open_window`).
 
-use std::path::Path;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -64,8 +69,55 @@ fn take(dir: &Path, tx: &Sender<Value>) -> Result<bool, ()> {
     Ok(any)
 }
 
-/// Most files one post may hand over.
+/// Most files one post (or one launch) may hand over.
 const MAX_FILES: usize = 200;
+
+/// The first window of the app holds `window.lock` while it's open.
+static HELD: Mutex<Option<File>> = Mutex::new(None);
+
+/// Called before the window opens. When another window of the app is open (same data folder)
+/// and "Several windows at once" is off, it gets this launch's files (a double-clicked board, media
+/// dropped onto the exe) and comes forward. True: handed over, this process ends.
+pub fn hand_to_open_window() -> bool {
+    let app = crate::ffmpeg::app_dir();
+    let dir = app.join("inbox");
+    let _ = std::fs::create_dir_all(&dir);
+    let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(app.join("window.lock")) else { return false };
+    if f.try_lock().is_ok() {
+        *HELD.lock().unwrap() = Some(f); // the first window
+        return false;
+    }
+    if crate::prefs::Prefs::load().many_windows {
+        return false;
+    }
+    let files: Vec<String> = std::env::args_os()
+        .skip(1)
+        .take(MAX_FILES)
+        .filter_map(|a| std::path::absolute(PathBuf::from(a)).ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    // Written aside first, so the window never reads half of it.
+    let id = format!("{:016x}", crate::online::random_u64());
+    let tmp = dir.join(format!("show-{id}.tmp"));
+    let job = json!({ "show": true, "files": files }).to_string();
+    if std::fs::write(&tmp, job).and_then(|()| std::fs::rename(&tmp, dir.join(format!("job-show-{id}.json")))).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false; // (then this one opens after all)
+    }
+    log::info!("another window is open: handed it {} file(s)", files.len());
+    true
+}
+
+/// Let go of `window.lock` before an update starts the new version.
+pub fn let_go() {
+    HELD.lock().unwrap().take();
+}
+
+/// The files a second launch handed over: whole paths of existing files, the rest is checked
+/// like files dropped on the window.
+pub fn launch_files(list: &[Value]) -> Vec<PathBuf> {
+    list.iter().take(MAX_FILES).filter_map(|v| v.as_str()).map(PathBuf::from).filter(|p| p.is_absolute() && p.exists()).collect()
+}
 
 /// The downloaded files named in a job: whole paths of existing photos and videos only.
 pub fn media_files(list: &[Value]) -> Vec<std::path::PathBuf> {

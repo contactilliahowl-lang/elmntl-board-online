@@ -75,6 +75,10 @@ fn main() {
         std::thread::spawn(|| install::set_version(env!("CARGO_PKG_VERSION")));
     }
     logfile::init("app");
+    // "Several windows at once" off (Settings) and a window is open: it comes forward instead.
+    if inbox::hand_to_open_window() {
+        return;
+    }
     if !ffmpeg::test_copy() || std::env::var_os("ELMNTL_GRAB_DIR").is_some() {
         std::thread::spawn(grab::update_helper);
     }
@@ -92,6 +96,7 @@ fn main() {
     let mut handler = Handler { app: None };
     event_loop.run_app(&mut handler).expect("event loop error");
     drop(handler); // the app is closed (boards saved) ...
+    inbox::let_go(); // (so the new version isn't sent to this closing one)
     update::restart_if_asked(); // ... then an installed update starts
 }
 

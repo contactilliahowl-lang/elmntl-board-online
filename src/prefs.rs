@@ -48,6 +48,9 @@ pub struct Prefs {
     /// Frame rate cap: the most frames per second (`FPS_CAPS`; the screen's own refresh rate
     /// limits it too: vsync).
     pub fps: u32,
+    /// Opening the app again opens another window (each joins live as another person). Off: the
+    /// open window comes forward instead (`inbox::hand_to_open_window`).
+    pub many_windows: bool,
 }
 
 /// The frame rate caps to pick from (Illia, 21 Dec).
@@ -60,7 +63,7 @@ const HUD_WAIT: f64 = 0.6;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { splash: true, smooth: true, snap: true, messages: true, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0, shape_round: 0.0, shape_size: 4.0, seq_fps: 30, frame: crate::frames::WIDE, hud: 100, fps: 120 }
+        Prefs { splash: true, smooth: true, snap: true, messages: true, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0, shape_round: 0.0, shape_size: 4.0, seq_fps: 30, frame: crate::frames::WIDE, hud: 100, fps: 120, many_windows: false }
     }
 }
 
@@ -193,7 +196,7 @@ impl Dialog {
 }
 
 const WIDTH: f32 = 492.0;
-const HEIGHT: f32 = 452.0; // (the General tab with the frame rate row)
+const HEIGHT: f32 = 514.0; // (the General tab, all its rows)
 
 pub fn draw(app: &mut App, ctx: &egui::Context) {
     let Some(mut d) = app.prefs_dialog.take() else { return };
@@ -280,6 +283,7 @@ fn general(app: &mut App, ui: &mut egui::Ui, d: &mut Dialog) {
     toggle(ui, "Smooth movement", "Zoom and panning glide to a stop. Off = reduced motion", &mut p.smooth);
     toggle(ui, "Snap to edges", "Moving and resizing pull onto the edges and centres of other things", &mut p.snap);
     toggle(ui, "Text messages", "Purple notes above the toolbar. Off = only the purple glow", &mut p.messages);
+    toggle(ui, "Several windows at once", "Each one joins live as another person. Off = shows the open one", &mut p.many_windows);
     hud_size(ui, p.hud, &mut d.hud);
     fps_cap(ui, &mut p.fps);
 }
