@@ -62,22 +62,29 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::WindowId;
 
 fn main() {
+    // Opened by an elmntl:// link (a browser): only the window, whatever the link says.
+    let by_link = std::env::args_os().nth(1).is_some_and(|a| inbox::is_link(&a));
     // Settings > Apps > Uninstall.
-    if std::env::args().any(|a| a == "--uninstall") {
+    if !by_link && std::env::args().any(|a| a == "--uninstall") {
         install::run_uninstall(server_app::stop_running);
         return;
     }
     // ELMNTL Board Server (Start menu, Start with Windows, File > Share online).
-    if server_app::wanted() {
+    if !by_link && server_app::wanted() {
         server_app::run();
         return;
     }
     // The helper that reads a dropped PDF (`pdf`): its own process, so a bad file can't hurt the app.
-    if let Some(code) = pdf::helper() {
+    if let Some(code) = pdf::helper().filter(|_| !by_link) {
         std::process::exit(code);
     }
     if install::running_installed() {
-        std::thread::spawn(|| install::set_version(env!("CARGO_PKG_VERSION")));
+        std::thread::spawn(|| {
+            install::set_version(env!("CARGO_PKG_VERSION"));
+            if let Ok(exe) = std::env::current_exe() {
+                install::register_links(&exe);
+            }
+        });
     }
     logfile::init("app");
     // "Several windows at once" off (Settings) and a window is open: it comes forward instead.

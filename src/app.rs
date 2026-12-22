@@ -559,8 +559,11 @@ impl App {
         app.restore_session();
 
         // Files passed on the command line: double-clicked .elmb, or media dragged onto the .exe.
-        let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-        if !args.is_empty() {
+        // Or an invite link (the browser hands elmntl:// links to the app).
+        let (links, args): (Vec<PathBuf>, Vec<PathBuf>) = std::env::args_os().skip(1).map(PathBuf::from).partition(|a| crate::inbox::is_link(a.as_os_str()));
+        if let Some(link) = links.first() {
+            app.open_join_dialog(link.to_string_lossy().into_owned());
+        } else if !args.is_empty() {
             app.pending_drops = args;
         }
         app.window.request_redraw();
@@ -1112,6 +1115,9 @@ impl App {
         }
         if let Some(i) = a.forget_studio {
             self.forget_studio(i);
+        }
+        if let Some(new) = a.invite {
+            self.invite(new);
         }
         if a.start_server {
             self.start_server();
@@ -2731,7 +2737,8 @@ impl App {
                 self.handle_dropped(paths);
                 return;
             }
-            if text.trim().starts_with("elmntl://") && text.trim().lines().count() == 1 {
+            let one = text.trim().lines().count() == 1;
+            if one && (text.trim().starts_with("elmntl://") || crate::online::proto::parse_invite(&text).is_some()) {
                 self.open_join_dialog(text.trim().to_string());
                 return;
             }
@@ -2770,6 +2777,9 @@ impl App {
                 self.window.set_minimized(false);
                 self.window.focus_window();
                 self.pending_drops.extend(crate::inbox::launch_files(picked["files"].as_array().map_or(&[][..], |v| v)));
+                if let Some(link) = picked["links"].as_array().and_then(|l| l.first()).and_then(|l| l.as_str()).filter(|l| l.len() < 1024) {
+                    self.open_join_dialog(link.to_string());
+                }
                 continue;
             }
             let platform = crate::grab::platform_of(picked["url"].as_str().unwrap_or_default());

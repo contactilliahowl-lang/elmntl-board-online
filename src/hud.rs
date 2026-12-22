@@ -277,14 +277,21 @@ fn studio_boards(app: &App, ui: &mut egui::Ui, actions: &mut UiActions) -> bool 
         menu_line(ui);
         let mut rows = Vec::new();
         // Its name only when there's something to say, or more than one.
-        if !st.live() || app.studios.len() > 1 {
+        if !st.live() || app.studios.len() > 1 || st.guest {
             let state = match &st.link {
                 Link::Live => "",
                 _ if st.refused => "not connected",
                 _ if st.local => "server is off",
                 _ => "connecting…",
             };
-            let resp = menu_row(ui, if st.local { "Studio boards (this PC)" } else { "Studio boards" }, state, true, None);
+            let title = if st.local {
+                "Studio boards (this PC)"
+            } else if st.guest {
+                "Shared with you"
+            } else {
+                "Studio boards"
+            };
+            let resp = menu_row(ui, title, state, true, None);
             if st.local {
                 let tip = if st.live() { "Click to open the board server's window" } else { "Click to start the board server" };
                 if resp.on_hover_text(tip).clicked() {
@@ -321,7 +328,7 @@ fn studio_boards(app: &App, ui: &mut egui::Ui, actions: &mut UiActions) -> bool 
         }
         for resp in rows.iter().filter(|_| !st.local) {
             resp.context_menu(|ui| {
-                if ui.button("Remove studio").clicked() {
+                if ui.button(if st.guest { "Remove from my list" } else { "Remove studio" }).clicked() {
                     actions.forget_studio = Some(i);
                     ui.close();
                 }

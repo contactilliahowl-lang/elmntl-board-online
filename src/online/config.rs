@@ -94,6 +94,9 @@ impl ServerConfig {
 pub struct Joined {
     pub addr: String,
     pub code: String,
+    /// An invite to one board (its own code), not the studio.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest: bool,
 }
 
 pub fn load_joined() -> Vec<Joined> {
@@ -106,8 +109,10 @@ pub fn save_joined(list: &[Joined]) {
 
 /// Add a studio. A new link for one we know (same address, or same code at a new address)
 /// takes its place.
+/// A new studio link replaces the old one of that studio (reset, or a web name); boards one was
+/// invited to stay (several can be on one studio).
 pub fn join(list: &mut Vec<Joined>, new: Joined) {
-    list.retain(|j| !j.addr.eq_ignore_ascii_case(&new.addr) && !j.code.eq_ignore_ascii_case(&new.code));
+    list.retain(|j| !j.code.eq_ignore_ascii_case(&new.code) && (j.guest || new.guest || !j.addr.eq_ignore_ascii_case(&new.addr)));
     list.push(new);
 }
 
@@ -155,11 +160,17 @@ mod tests {
 
     #[test]
     fn a_new_link_replaces_the_old_one() {
-        let j = |a: &str, c: &str| Joined { addr: a.into(), code: c.into() };
+        let j = |a: &str, c: &str| Joined { addr: a.into(), code: c.into(), guest: false };
         let mut v = vec![j("1.2.3.4:47800", "OLDCODE111"), j("other.com:47800", "OTHER11111")];
         join(&mut v, j("1.2.3.4:47800", "NEWCODE111")); // link was reset
         join(&mut v, j("board.example.com:47800", "newcode111")); // got a web name
         assert_eq!(v, vec![j("other.com:47800", "OTHER11111"), j("board.example.com:47800", "newcode111")]);
+        // Invites to two boards of one studio, and the studio itself: all stay.
+        let g = |c: &str| Joined { addr: "other.com:47800".into(), code: c.into(), guest: true };
+        join(&mut v, g("BOARDA1111"));
+        join(&mut v, g("BOARDB1111"));
+        assert_eq!(v.len(), 4);
+        assert_eq!(v.iter().filter(|j| j.guest).count(), 2);
     }
 
     #[test]

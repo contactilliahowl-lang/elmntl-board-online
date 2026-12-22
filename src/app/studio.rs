@@ -20,6 +20,10 @@ pub struct Studio {
     pub boards: Vec<BoardInfo>,
     /// It said no for good (link was reset, versions don't match).
     pub refused: bool,
+    /// Invited to one board (its own code): the list has just that board.
+    pub guest: bool,
+    /// Just invited: open the board when the list comes.
+    open_first: bool,
     conn: Option<Conn>,
     retry_at: Option<Instant>,
     tries: u32,
@@ -34,6 +38,8 @@ impl Studio {
             link: Link::Connecting,
             boards: Vec::new(),
             refused: false,
+            guest: false,
+            open_first: false,
             conn: None,
             retry_at: Some(Instant::now()),
             tries: 0,
@@ -81,7 +87,14 @@ pub(super) fn target(addr: &str, code: &str) -> (Target, Option<String>) {
 impl App {
     /// On launch.
     pub(super) fn load_studios(&mut self) {
-        self.studios = config::load_joined().into_iter().map(|j| Studio::new(j.addr, j.code, false)).collect();
+        self.studios = config::load_joined()
+            .into_iter()
+            .map(|j| {
+                let mut s = Studio::new(j.addr, j.code, false);
+                s.guest = j.guest;
+                s
+            })
+            .collect();
         self.look_for_local();
     }
 
@@ -147,20 +160,27 @@ impl App {
         match ev {
             Event::Msg(Msg::Boards { boards }) => {
                 if !s.live() {
-                    log::info!("online: studio {} has {} boards", if s.local { "on this PC" } else { &s.addr }, boards.len());
+                    log::info!("online: {} {} has {} boards", if s.guest { "invite to" } else { "studio" }, if s.local { "on this PC" } else { &s.addr }, boards.len());
                 }
                 s.link = Link::Live;
                 s.tries = 0;
+                let first = boards.first().map(|b| b.id.clone()).filter(|_| std::mem::take(&mut s.open_first));
                 s.boards = boards;
                 self.wake_boards(i);
+                if let Some(id) = first {
+                    self.open_live(&id);
+                }
             }
             Event::Msg(Msg::Created { id, name }) => self.shared(i, id, name),
             Event::Msg(Msg::CreateFailed { reason }) => {
                 self.share = None;
                 self.set_status(format!("Couldn't share: {reason}"));
             }
-            Event::Refused { reason, kind } => {
+            Event::Refused { mut reason, kind } => {
                 log::info!("online: the studio said no ({kind:?}): {reason}");
+                if s.guest && kind == RefuseKind::Code {
+                    reason = "This board's invite link doesn't work any more: ask for a new one.".into();
+                }
                 s.conn = None;
                 s.boards.clear();
                 s.refused = matches!(kind, RefuseKind::Code | RefuseKind::AppOld);
@@ -239,6 +259,10 @@ impl App {
 
     /// Join dialog's Join: remember the studio; its boards show up in the File menu.
     pub fn join_studio(&mut self, link: &str) {
+        if let Some((addr, code)) = proto::parse_invite(link) {
+            self.add_invited(addr, code);
+            return;
+        }
         let Some((addr, code)) = proto::parse_link(link) else {
             if let Some(d) = self.join.as_mut() {
                 let old = link.trim().starts_with("elmntl://") && link.contains(',');
@@ -257,12 +281,68 @@ impl App {
             return;
         }
         let mut list = config::load_joined();
-        config::join(&mut list, Joined { addr: addr.clone(), code: code.clone() });
+        config::join(&mut list, Joined { addr: addr.clone(), code: code.clone(), guest: false });
         config::save_joined(&list);
         self.studios.retain(|s| s.local || list.iter().any(|j| j.addr == s.addr && j.code == s.code && (j.addr != addr || j.code != code)));
         self.studios.push(Studio::new(addr, code, false));
         self.file_menu_open = true;
         self.set_status("Connecting to the studio...");
+    }
+
+    /// An invite to one board: it joins the list (and opens), the studio doesn't.
+    fn add_invited(&mut self, addr: String, code: String) {
+        self.join = None;
+        if self.studios.iter().any(|s| s.code.eq_ignore_ascii_case(&code)) {
+            if let Some(id) = self.studios.iter().find(|s| s.code.eq_ignore_ascii_case(&code)).and_then(|s| s.boards.first()).map(|b| b.id.clone()) {
+                self.open_live(&id);
+            } else {
+                self.set_status("That board is in your list already");
+            }
+            return;
+        }
+        let mut list = config::load_joined();
+        config::join(&mut list, Joined { addr: addr.clone(), code: code.clone(), guest: true });
+        config::save_joined(&list);
+        self.studios.retain(|s| s.local || list.iter().any(|j| j.addr == s.addr && j.code == s.code));
+        let mut s = Studio::new(addr, code, false);
+        s.guest = true;
+        s.open_first = true;
+        self.studios.push(s);
+        self.set_status("Adding the shared board...");
+    }
+
+    /// The Invite button: copy the link that opens just the showing board (`new`: a new one,
+    /// the old one stops working).
+    pub fn invite(&mut self, new: bool) {
+        let Some(on) = self.online.as_mut().filter(|o| o.can_invite()) else {
+            self.set_status("Invite links work while the board is live");
+            return;
+        };
+        if !new && on.invite.is_some() {
+            let mut on = self.online.take().unwrap();
+            self.copy_invite(&mut on);
+            self.online = Some(on);
+            return;
+        }
+        on.invite_wanted = true;
+        on.send(&Msg::MakeInvite { new });
+        self.set_status(if new { "Making a new invite link..." } else { "Making an invite link..." });
+    }
+
+    /// The board's invite code is known: its link goes to the clipboard.
+    pub(super) fn copy_invite(&mut self, on: &mut sync::Online) {
+        let Some(code) = on.invite.clone() else { return };
+        // (The host's own app may know the studio by this PC's address: the link has the public one.)
+        let addr = proto::parse_link(&self.studio_link(&on.addr, &on.code)).map_or(on.addr.clone(), |(a, _)| a);
+        let link = proto::invite_link(&addr, &code);
+        let ok = !testing() && arboard::Clipboard::new().and_then(|mut c| c.set_text(link)).is_ok();
+        let name = if on.board_name.is_empty() { "this board".to_string() } else { format!("\"{}\"", on.board_name) };
+        self.set_status(if ok { format!("Invite link copied: it opens only {name}") } else { format!("Invite link ready: it opens only {name}") });
+    }
+
+    /// The showing board is someone else's, opened with an invite (no invites from there).
+    pub fn guest_here(&self) -> bool {
+        self.online.as_ref().is_some_and(|on| self.studios.iter().any(|s| s.guest && s.code.eq_ignore_ascii_case(&on.code)))
     }
 
     /// Forget a studio (its boards' copies stay on this PC).

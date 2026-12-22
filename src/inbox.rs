@@ -90,22 +90,28 @@ pub fn hand_to_open_window() -> bool {
     if crate::prefs::Prefs::load().many_windows {
         return false;
     }
-    let files: Vec<String> = std::env::args_os()
-        .skip(1)
-        .take(MAX_FILES)
+    let (links, args): (Vec<_>, Vec<_>) = std::env::args_os().skip(1).take(MAX_FILES).partition(|a| is_link(a));
+    let links: Vec<String> = links.into_iter().take(1).map(|l| l.to_string_lossy().into_owned()).collect();
+    let files: Vec<String> = args
+        .into_iter()
         .filter_map(|a| std::path::absolute(PathBuf::from(a)).ok())
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     // Written aside first, so the window never reads half of it.
     let id = format!("{:016x}", crate::online::random_u64());
     let tmp = dir.join(format!("show-{id}.tmp"));
-    let job = json!({ "show": true, "files": files }).to_string();
+    let job = json!({ "show": true, "files": files, "links": links }).to_string();
     if std::fs::write(&tmp, job).and_then(|()| std::fs::rename(&tmp, dir.join(format!("job-show-{id}.json")))).is_err() {
         let _ = std::fs::remove_file(&tmp);
         return false; // (then this one opens after all)
     }
     log::info!("another window is open: handed it {} file(s)", files.len());
     true
+}
+
+/// An `elmntl://` link given to the app (Windows hands it over when a browser opens one).
+pub fn is_link(arg: &std::ffi::OsStr) -> bool {
+    arg.to_str().is_some_and(|a| a.len() < 1024 && a.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("elmntl:")))
 }
 
 /// Let go of `window.lock` before an update starts the new version.

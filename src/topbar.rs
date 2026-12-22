@@ -127,6 +127,20 @@ fn draw_live(app: &App, ctx: &egui::Context, tex: &Backdrop, actions: &mut UiAct
             if let Some(r) = reason {
                 resp.on_hover_text(r);
             }
+            // (Only to this board, never the studio; servers before 0.8.11 can't.)
+            if on.can_invite() && !app.guest_here() {
+                ui.add_space(10.0);
+                let inv = invite_button(ui).on_hover_text("Copy a link that opens only this board (not your studio)\nRight-click: new link, the old one stops working");
+                if inv.clicked() {
+                    actions.invite = Some(false);
+                }
+                inv.context_menu(|ui| {
+                    if ui.button("New invite link (the old one stops working)").clicked() {
+                        actions.invite = Some(true);
+                        ui.close();
+                    }
+                });
+            }
             if server_off {
                 ui.add_space(8.0);
                 actions.start_server |= bar_button(ui, "Start server", true).clicked();
@@ -149,6 +163,24 @@ fn draw_live(app: &App, ctx: &egui::Context, tex: &Backdrop, actions: &mut UiAct
         island
     });
     Some(area.inner)
+}
+
+/// "Invite" (his Figma, next to the live badge): a share icon and the word.
+fn invite_button(ui: &mut egui::Ui) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let g = galley(&ctx, "Invite", theme::rubik(12.0), theme::WHITE);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(10.0 + 14.0 + 7.0 + g.size().x + 12.0, ITEM_H), egui::Sense::click());
+    let t = hover_t(&ctx, &resp);
+    let p = ui.painter();
+    p.rect_filled(r, 8.0, theme::DARK_GREY.gamma_multiply(0.55 + 0.25 * t));
+    // Share: a tray and an arrow out of it.
+    let (x, cy) = (r.left() + 10.0, r.center().y);
+    let s = Stroke::new(1.4, theme::WHITE);
+    p.line(vec![Pos2::new(x + 1.0, cy - 1.0), Pos2::new(x + 1.0, cy + 6.0), Pos2::new(x + 13.0, cy + 6.0), Pos2::new(x + 13.0, cy - 1.0)], s);
+    p.line_segment([Pos2::new(x + 7.0, cy + 2.5), Pos2::new(x + 7.0, cy - 7.0)], s);
+    p.line(vec![Pos2::new(x + 3.8, cy - 3.8), Pos2::new(x + 7.0, cy - 7.0), Pos2::new(x + 10.2, cy - 3.8)], s);
+    p.galley(Pos2::new(x + 14.0 + 7.0, cy - g.size().y * 0.5), g, theme::WHITE);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// "TopBar/Live badge": a pill with a dot (glowing when live) and its text.

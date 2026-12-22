@@ -98,6 +98,10 @@ pub struct Online {
     pub(super) infos: HashMap<String, MediaInfo>,
     /// What the server can do (`proto::FEATS`).
     pub(super) server_feats: u32,
+    /// This board's own invite code, once the server told us; and the Invite button is waiting
+    /// for it.
+    pub(super) invite: Option<String>,
+    pub(super) invite_wanted: bool,
     /// Our number on the server (`Welcome`).
     pub(super) me: u32,
     /// We're in timeout until then (`timeout.rs`).
@@ -192,6 +196,8 @@ impl Online {
             announced: HashSet::new(),
             infos: HashMap::new(),
             server_feats: 0,
+            invite: None,
+            invite_wanted: false,
             me: u32::MAX,
             timeout_until: None,
             me_sent: Default::default(),
@@ -226,6 +232,11 @@ impl Online {
             changes_at: now,
             tick_at: now,
         }
+    }
+
+    /// The server can make a link to just this board (`FEAT_INVITES`).
+    pub fn can_invite(&self) -> bool {
+        self.link == Link::Live && self.server_feats & proto::FEAT_INVITES != 0
     }
 
     pub(super) fn send(&self, m: &Msg) {
@@ -944,6 +955,13 @@ impl App {
                 self.selection.retain(|id| !rem.contains(id));
                 on.base_order = self.board.items().iter().map(|it| it.id).filter(|id| on.base.contains_key(id)).collect();
                 self.window.request_redraw();
+            }
+            Msg::Invite { code } => {
+                let wanted = std::mem::take(&mut on.invite_wanted);
+                on.invite = Some(code);
+                if wanted {
+                    self.copy_invite(on);
+                }
             }
             Msg::Ack { seq } => {
                 on.acked = on.acked.max(seq);

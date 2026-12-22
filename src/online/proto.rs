@@ -30,7 +30,8 @@ pub const VERSION: u32 = 3;
 /// server without it.
 /// 32: `Timeout` / `TimedOut`: a teammate can't change the board for a while.
 /// 64: links on pictures (`ItemRec::links`): kept by the server when an app without it moves one.
-pub const FEATS: u32 = FEAT_FILES | FEAT_CROP | FEAT_LOOKS | FEAT_DRAW | FEAT_COMMENT | FEAT_TIMEOUT | FEAT_LINKS;
+/// 128: `MakeInvite` / `Invite`: a link to just one board (its own code, `server::Gate`).
+pub const FEATS: u32 = FEAT_FILES | FEAT_CROP | FEAT_LOOKS | FEAT_DRAW | FEAT_COMMENT | FEAT_TIMEOUT | FEAT_LINKS | FEAT_INVITES;
 pub const FEAT_FILES: u32 = 1;
 pub const FEAT_CROP: u32 = 2;
 pub const FEAT_LOOKS: u32 = 4;
@@ -38,6 +39,10 @@ pub const FEAT_DRAW: u32 = 8;
 pub const FEAT_COMMENT: u32 = 16;
 pub const FEAT_TIMEOUT: u32 = 32;
 pub const FEAT_LINKS: u32 = 64;
+pub const FEAT_INVITES: u32 = 128;
+/// The web page an invite link opens (it hands the rest of the link to the app):
+/// `<JOIN_PAGE>#<address>/<code>`. The part after # never leaves the browser.
+pub const JOIN_PAGE: &str = "https://contactilliahowl-lang.github.io/elmntl-board-online/join/";
 /// How long a timeout lasts.
 pub const TIMEOUT_SECS: u32 = 45;
 pub const DEFAULT_PORT: u16 = 47800;
@@ -231,12 +236,20 @@ pub enum Msg {
     Ping,
     /// Put this teammate in timeout (`FEAT_TIMEOUT`).
     Timeout { peer: u32 },
+    /// The code that opens just this board (`FEAT_INVITES`), a new one if `new` (the old one
+    /// stops working). Answered with `Invite`.
+    MakeInvite {
+        #[serde(default)]
+        new: bool,
+    },
 
     // ---- server -> app
     /// Lobby: the studio's boards (again whenever something changes).
     Boards { boards: Vec<BoardInfo> },
     Created { id: String, name: String },
     CreateFailed { reason: String },
+    /// This board's own code (`MakeInvite`).
+    Invite { code: String },
     Welcome {
         peer: u32,
         board: String,
@@ -420,6 +433,25 @@ pub fn link(addr: &str, code: &str) -> String {
     format!("elmntl://{addr}/{code}")
 }
 
+/// A link to one board: the web page's (`invite_link`), or the one it hands to the app,
+/// `elmntl://board/<address>/<code>`. Studio links never look like these.
+pub fn parse_invite(s: &str) -> Option<(String, String)> {
+    let s = s.trim();
+    let rest = match s.strip_prefix("elmntl://board/") {
+        Some(rest) => rest,
+        None => s.strip_prefix(JOIN_PAGE).or_else(|| s.strip_prefix(JOIN_PAGE.trim_end_matches('/')))?.strip_prefix('#')?,
+    };
+    if !rest.chars().all(|c| c.is_ascii_alphanumeric() || ".:-/".contains(c)) {
+        return None;
+    }
+    parse_link(rest)
+}
+
+pub fn invite_link(addr: &str, code: &str) -> String {
+    let addr = addr.strip_suffix(&format!(":{DEFAULT_PORT}")).unwrap_or(addr);
+    format!("{JOIN_PAGE}#{addr}/{code}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +499,21 @@ mod tests {
         }
         assert_eq!(link("178.54.1.2:47800", code), "elmntl://178.54.1.2/K7Q2XM9P4T");
         assert_eq!(link("178.54.1.2:5000", code), "elmntl://178.54.1.2:5000/K7Q2XM9P4T");
+    }
+
+    #[test]
+    fn invite_links_parse() {
+        let web = invite_link("178.54.1.2:47800", "K7Q2XM9P4T");
+        assert_eq!(web, format!("{JOIN_PAGE}#178.54.1.2/K7Q2XM9P4T"));
+        let want = Some(("178.54.1.2:47800".to_string(), "K7Q2XM9P4T".to_string()));
+        assert_eq!(parse_invite(&web), want);
+        assert_eq!(parse_invite("elmntl://board/178.54.1.2/k7q2xm9p4t/"), want);
+        assert_eq!(parse_invite("elmntl://board/10.0.0.2:5000/K7Q2XM9P4T"), Some(("10.0.0.2:5000".into(), "K7Q2XM9P4T".into())));
+        // A board link is never a studio link, and the other way round.
+        assert_eq!(parse_link("elmntl://board/178.54.1.2/K7Q2XM9P4T"), None);
+        for bad in ["elmntl://178.54.1.2/K7Q2XM9P4T", "https://example.com/join/#1.2.3.4/AAAAAAAAAA", "elmntl://board/", "elmntl://board/1.2.3.4/A?x=<b>"] {
+            assert_eq!(parse_invite(bad), None, "{bad}");
+        }
     }
 
     /// An app from before the server (0.4.2) says Hello without `open`, and must be able to

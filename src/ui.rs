@@ -67,6 +67,8 @@ pub struct UiActions {
     pub open_live: Option<String>,
     pub open_live_version: bool,
     pub forget_studio: Option<usize>,
+    /// The Invite button (Some(true): a new link, the old one stops working).
+    pub invite: Option<bool>,
     pub start_server: bool,
     pub open_team_copy: Option<std::path::PathBuf>,
     pub push_online: bool,
@@ -111,6 +113,7 @@ impl UiActions {
             || self.open_live.is_some()
             || self.open_live_version
             || self.forget_studio.is_some()
+            || self.invite.is_some()
             || self.start_server
             || self.join_dialog
             || self.get_extension
@@ -1860,9 +1863,16 @@ fn draw_join(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
     let resp = modal.show(ctx, |ui| {
         ui.set_width(460.0);
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-        ui.label(egui::RichText::new("Join a studio").font(theme::rubik(18.0)).color(theme::WHITE));
+        // An invite to one board (from a link in the browser, or pasted).
+        let board = crate::online::proto::parse_invite(&d.link).is_some();
+        let (title, what) = if board {
+            ("Add a shared board", "Someone invited you to one of their boards. Only that board is added, not their studio.")
+        } else {
+            ("Join a studio", "Studio link (from the host, you need it once)")
+        };
+        ui.label(egui::RichText::new(title).font(theme::rubik(18.0)).color(theme::WHITE));
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("Studio link (from the host, you need it once)").font(theme::rubik(13.0)).color(theme::GREY));
+        ui.label(egui::RichText::new(what).font(theme::rubik(13.0)).color(theme::GREY));
         let field = |ui: &mut egui::Ui, text: &mut String, hint: &str| {
             ui.add(
                 egui::TextEdit::singleline(text)
@@ -1884,7 +1894,7 @@ fn draw_join(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if bar_button(ui, "Join", true).clicked() || enter {
+            if bar_button(ui, if board { "Add board" } else { "Join" }, true).clicked() || enter {
                 actions.join = Some((d.link.clone(), d.name.clone()));
             }
             if bar_button(ui, "Cancel", false).clicked() {

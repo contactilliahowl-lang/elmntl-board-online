@@ -418,6 +418,12 @@ mod tests {
             id
         }
 
+        fn open_code(&self, name: &str, board: &str, code: &str) -> (Conn, Vec<ItemRec>, Vec<MediaInfo>) {
+            let c = self.conn_code(name, false, Some(board), code);
+            let Msg::Welcome { items, media, .. } = msg(&c, |m| matches!(m, Msg::Welcome { .. })) else { unreachable!() };
+            (c, items, media)
+        }
+
         fn open(&self, name: &str, local: bool, board: &str) -> (Conn, Vec<ItemRec>, Vec<MediaInfo>) {
             let c = self.conn(name, local, Some(board));
             let Msg::Welcome { items, media, .. } = msg(&c, |m| matches!(m, Msg::Welcome { .. })) else { unreachable!() };
@@ -530,6 +536,45 @@ mod tests {
 
     /// A new name, colour or cursor gets to those who are there and those who come later; an
     /// app from before that isn't told (it would hang up).
+    /// A board's own code opens just that board; a new one shuts the old one out.
+    #[test]
+    fn guests_see_only_their_board() {
+        let mut s = Studio::new();
+        let (a, b) = (s.board("A"), s.board("B"));
+        let (h, _, _) = s.open("Host", false, &a);
+        h.send(&Msg::MakeInvite { new: false });
+        let Msg::Invite { code } = msg(&h, |m| matches!(m, Msg::Invite { .. })) else { unreachable!() };
+        assert_ne!(code, CODE);
+        h.send(&Msg::MakeInvite { new: false });
+        let Msg::Invite { code: again } = msg(&h, |m| matches!(m, Msg::Invite { .. })) else { unreachable!() };
+        assert_eq!(again, code, "the same link until a new one is asked for");
+
+        let lobby = s.conn_code("Guest", false, None, &code);
+        let Msg::Boards { boards } = msg(&lobby, |m| matches!(m, Msg::Boards { .. })) else { unreachable!() };
+        assert_eq!(boards.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), [a.as_str()]);
+        assert_eq!(refusal(&s.conn_code("Guest", false, Some(&b), &code)), RefuseKind::Gone);
+        let g = s.conn_code("Guest", true, Some(&a), &code); // (a guest is never "this PC")
+        msg(&g, |m| matches!(m, Msg::Welcome { .. }));
+        g.send(&Msg::MakeInvite { new: true }); // guests can't make links
+        msg(&h, |m| matches!(m, Msg::PeerJoined { .. }));
+
+        // The studio's link changes: guests stay.
+        s.srv.as_ref().unwrap().set_code("NEWCODE234".into());
+        assert_eq!(refusal(&h), RefuseKind::Code);
+        let (h, _, _) = s.open_code("Host", &a, "NEWCODE234");
+        h.send(&Msg::MakeInvite { new: true });
+        let Msg::Invite { code: fresh } = msg(&h, |m| matches!(m, Msg::Invite { .. })) else { unreachable!() };
+        assert_ne!(fresh, code);
+        assert_eq!(refusal(&g), RefuseKind::Code, "the old link stops working");
+        assert_eq!(refusal(&s.conn_code("Guest", false, Some(&a), &code)), RefuseKind::Code);
+        // ... also after a restart.
+        s.stop();
+        s.start();
+        assert_eq!(refusal(&s.conn_code("Guest", false, Some(&a), &code)), RefuseKind::Code);
+        let g = s.conn_code("Guest", false, Some(&a), &fresh);
+        msg(&g, |m| matches!(m, Msg::Welcome { .. }));
+    }
+
     #[test]
     fn looks_reach_everyone() {
         let s = Studio::new();

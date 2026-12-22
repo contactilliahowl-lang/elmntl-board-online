@@ -54,6 +54,8 @@ const CHECK_WORKERS: usize = 4;
 const MAX_BOARD_ITEMS: usize = 50_000;
 const MAX_NOTE_BYTES: usize = 64 * 1024;
 const MAX_STROKE_COORDS: usize = 100_000;
+/// Boards with their own invite code (one each).
+const MAX_INVITES: usize = 1000;
 
 pub struct Options {
     /// The folder with one folder per board.
@@ -156,6 +158,7 @@ pub fn start(o: Options) -> io::Result<Server> {
     std::fs::create_dir_all(&o.root)?;
     let stop = Arc::new(AtomicBool::new(false));
     let code = Arc::new(Mutex::new(o.code));
+    let invites = Arc::new(Mutex::new(load_invites(&o.root)));
     let status = Arc::new(Mutex::new(Status::default()));
     // Bounded: a fast uploader waits for the disk instead of filling the memory.
     let (tx, rx) = crossbeam_channel::bounded::<Ev>(256);
@@ -218,6 +221,7 @@ pub fn start(o: Options) -> io::Result<Server> {
         status: status.clone(),
         changed: o.changed,
         boards_sent: Vec::new(),
+        invites: invites.clone(),
         error: None,
         problem: None,
         keep_deleted: o.keep_deleted,
@@ -237,6 +241,7 @@ pub fn start(o: Options) -> io::Result<Server> {
         let (stop, tx) = (stop.clone(), tx.clone());
         let gate = Arc::new(Gate {
             code: code.clone(),
+            invites,
             token: o.token,
             wrong: Mutex::default(),
             greeting: AtomicUsize::new(0),
@@ -279,6 +284,8 @@ pub fn start(o: Options) -> io::Result<Server> {
 /// Checks who may come in.
 struct Gate {
     code: Arc<Mutex<String>>,
+    /// Codes that open just one board (`Msg::MakeInvite`); the core thread changes them.
+    invites: Arc<Mutex<Vec<Invite>>>,
     token: String,
     /// Wrong codes per address: how many in a row, and when the last one was.
     wrong: Mutex<HashMap<IpAddr, (u32, Instant)>>,
@@ -310,7 +317,8 @@ impl Gate {
         *e = (e.0 + 1, Instant::now());
     }
 
-    fn check(&self, version: u32, code: &str, ip: IpAddr) -> Result<(), (RefuseKind, String)> {
+    /// `cur`: the code they came in with (the studio's, or a board's own).
+    fn check(&self, version: u32, code: &str, ip: IpAddr, cur: &str) -> Result<(), (RefuseKind, String)> {
         if version < proto::VERSION {
             return Err((RefuseKind::AppOld, "This studio uses a newer version: update ELMNTL Board Online on this PC.".into()));
         }
@@ -320,8 +328,7 @@ impl Gate {
         if self.is_locked(ip) {
             return Err((RefuseKind::Busy, "Too many wrong codes from this network: trying again in a moment.".into()));
         }
-        let cur = self.code.lock().unwrap().to_ascii_uppercase();
-        if super::crypto::ct_eq(code.to_ascii_uppercase().as_bytes(), cur.as_bytes()) {
+        if super::crypto::ct_eq(code.to_ascii_uppercase().as_bytes(), cur.to_ascii_uppercase().as_bytes()) {
             self.record_guess(ip, true);
             return Ok(());
         }
@@ -338,8 +345,40 @@ impl Drop for CountGuard<'_> {
     }
 }
 
+/// A board's own code: whoever comes in with it sees and opens only that board.
+#[derive(Clone)]
+struct Invite {
+    board: String,
+    code: String,
+    psk: [u8; 32],
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedInvite {
+    board: String,
+    code: String,
+}
+
+fn invites_file(root: &Path) -> PathBuf {
+    root.join("invites.json")
+}
+
+fn load_invites(root: &Path) -> Vec<Invite> {
+    let saved: Vec<SavedInvite> = std::fs::read(invites_file(root)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let fine = |s: &SavedInvite| (8..=32).contains(&s.code.len()) && s.code.chars().all(|c| c.is_ascii_alphanumeric()) && !s.board.is_empty();
+    saved.into_iter().filter(fine).take(MAX_INVITES).map(|s| Invite { psk: super::crypto::stretch_code(&s.code), board: s.board, code: s.code }).collect()
+}
+
+/// The boards someone sees in the lobby: a guest only theirs.
+fn seen_by(all: &[BoardInfo], guest: Option<&str>) -> Vec<BoardInfo> {
+    match guest {
+        Some(board) => all.iter().filter(|b| b.id == board).cloned().collect(),
+        None => all.to_vec(),
+    }
+}
+
 enum Ev {
-    Join { name: String, look: proto::Look, local: bool, feats: u32, open: Option<String>, out: Outbox, stream: TcpStream, reply: Sender<Option<u32>> },
+    Join { name: String, look: proto::Look, local: bool, feats: u32, open: Option<String>, guest: Option<String>, out: Outbox, stream: TcpStream, reply: Sender<Option<u32>> },
     Msg(u32, Msg),
     Chunk(u32, String, u64, Vec<u8>),
     Left(u32),
@@ -364,13 +403,15 @@ fn handle(mut stream: TcpStream, tx: Sender<Ev>, gate: Arc<Gate>) {
     let Ok(ip) = stream.peer_addr().map(|a| a.ip()) else { return };
 
     let cur_code = gate.code.lock().unwrap().clone();
-    let (mut cr, mut cw) = match super::crypto::server_handshake(
+    let invites = gate.invites.lock().unwrap().clone();
+    let psks: Vec<[u8; 32]> = std::iter::once(super::crypto::stretch_code(&cur_code)).chain(invites.iter().map(|i| i.psk)).collect();
+    let (mut cr, mut cw, which) = match super::crypto::server_handshake(
         &mut stream,
-        &cur_code,
+        &psks,
         || gate.is_locked(ip),
         |ok| gate.record_guess(ip, ok),
     ) {
-        super::crypto::ServerAuth::Ok(cr, cw) => (cr, cw),
+        super::crypto::ServerAuth::Ok(cr, cw, which) => (cr, cw, which),
         super::crypto::ServerAuth::LegacyClient => {
             log::info!("server: {ip} refused (unencrypted legacy app)");
             return;
@@ -388,12 +429,17 @@ fn handle(mut stream: TcpStream, tx: Sender<Ev>, gate: Arc<Gate>) {
     let hello = cr.read_frame_max(&mut stream, proto::MAX_HELLO);
     drop(greeting_guard);
     let Ok(Frame::Msg(Msg::Hello { version, code, name, local_token, open, feats, look })) = hello else { return };
-    if let Err((kind, reason)) = gate.check(version, &code, ip) {
+    // Came in with a board's own code: a guest of that board.
+    let guest = which.checked_sub(1).and_then(|i| invites.get(i));
+    let came_with = guest.map_or(cur_code.as_str(), |g| g.code.as_str());
+    if let Err((kind, reason)) = gate.check(version, &code, ip, came_with) {
         log::info!("server: {ip} refused ({kind:?}, app protocol {version})");
         let _ = cw.write_msg(&mut stream, &Msg::Refused { reason, kind });
         return;
     }
-    let local = ip.is_loopback()
+    let guest = guest.map(|g| g.board.clone());
+    let local = guest.is_none()
+        && ip.is_loopback()
         && local_token.as_deref().is_some_and(|t| super::crypto::ct_eq(t.as_bytes(), gate.token.as_bytes()));
     let _ = stream.set_read_timeout(Some(SILENT));
     let _ = stream.set_write_timeout(None);
@@ -402,7 +448,7 @@ fn handle(mut stream: TcpStream, tx: Sender<Ev>, gate: Arc<Gate>) {
     spawn_writer(w, out_rx, cw);
     let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
     let (name, look) = (clean_name(&name), look.checked());
-    if tx.send(Ev::Join { name, look, local, feats, open, out, stream: keep, reply: reply_tx }).is_err() {
+    if tx.send(Ev::Join { name, look, local, feats, open, guest, out, stream: keep, reply: reply_tx }).is_err() {
         return;
     }
     let Ok(Some(peer)) = reply_rx.recv() else { return };
@@ -432,6 +478,8 @@ struct Peer {
     out: Outbox,
     stream: TcpStream,
     local: bool,
+    /// Came in with this board's own code: sees and opens only it.
+    guest: Option<String>,
     /// What their app can do (`proto::FEATS`).
     feats: u32,
     /// Last change they sent, and the last one we told them is on disk.
@@ -741,6 +789,8 @@ struct Core {
     status: Arc<Mutex<Status>>,
     changed: Arc<dyn Fn() + Send + Sync>,
     boards_sent: Vec<BoardInfo>,
+    /// The boards' own codes (shared with `Gate`).
+    invites: Arc<Mutex<Vec<Invite>>>,
     error: Option<String>,
     problem: Option<String>,
     keep_deleted: Duration,
@@ -832,7 +882,7 @@ impl Core {
         let infos = infos(&now);
         if infos != self.boards_sent {
             for p in self.lobby.values() {
-                p.out.send(&Msg::Boards { boards: infos.clone() });
+                p.out.send(&Msg::Boards { boards: seen_by(&infos, p.guest.as_deref()) });
             }
             self.boards_sent = infos;
         }
@@ -860,8 +910,8 @@ impl Core {
 
     fn handle(&mut self, ev: Ev) {
         match ev {
-            Ev::Join { name, look, local, feats, open, out, stream, reply } => {
-                let id = self.join((name, look), local, feats, open, out, stream);
+            Ev::Join { name, look, local, feats, open, guest, out, stream, reply } => {
+                let id = self.join((name, look), (local, guest), feats, open, out, stream);
                 let _ = reply.send(id);
             }
             Ev::Left(id) => self.leave(id),
@@ -927,9 +977,13 @@ impl Core {
                     self.clear_room(&id);
                 }
             }
-            Ev::Delete(id) => self.delete(&id),
+            Ev::Delete(id) => {
+                self.delete(&id);
+                self.set_invite(&id, None);
+            }
             Ev::CodeReset => {
-                let ids: Vec<u32> = self.place.keys().copied().collect();
+                // (Guests came with their board's own code: that still works.)
+                let ids: Vec<u32> = self.place.keys().copied().filter(|id| self.guest_of(*id).is_none()).collect();
                 for id in ids {
                     self.dismiss(id, RefuseKind::Code, "The host made a new studio link: ask for it.");
                 }
@@ -1000,14 +1054,19 @@ impl Core {
         self.leave(id);
     }
 
-    fn join(&mut self, (name, look): (String, proto::Look), local: bool, feats: u32, open: Option<String>, out: Outbox, stream: TcpStream) -> Option<u32> {
+    fn join(&mut self, (name, look): (String, proto::Look), (local, guest): (bool, Option<String>), feats: u32, open: Option<String>, out: Outbox, stream: TcpStream) -> Option<u32> {
         let id = self.next_peer;
         self.next_peer += 1;
-        let mut peer = Peer { info: PeerInfo { id, name, look }, out, stream, local, feats, seq: 0, saved: 0, known: HashSet::new() };
-        let here = if local { ", this PC" } else { "" };
+        // A guest opens only their board.
+        let open = match (open, &guest) {
+            (Some(b), Some(g)) if b != *g => Some(String::new()), // (no such board: "gone")
+            (open, _) => open,
+        };
+        let mut peer = Peer { info: PeerInfo { id, name, look }, out, stream, local, guest, feats, seq: 0, saved: 0, known: HashSet::new() };
+        let here = if local { ", this PC" } else if peer.guest.is_some() { ", guest" } else { "" };
         let Some(board) = open else {
             self.publish();
-            peer.out.send(&Msg::Boards { boards: self.boards_sent.clone() });
+            peer.out.send(&Msg::Boards { boards: seen_by(&self.boards_sent, peer.guest.as_deref()) });
             log::info!("server: {} is here (peer {id}{here})", peer.info.name);
             self.lobby.insert(id, peer);
             self.place.insert(id, None);
@@ -1091,6 +1150,10 @@ impl Core {
             self.create(from, &name, size);
             return;
         }
+        if let Msg::MakeInvite { new } = msg {
+            self.make_invite(from, new);
+            return;
+        }
         let (copy, downloads, checks) = (self.copy.clone(), self.downloads.clone(), self.checks.clone());
         let Some(r) = self.room_of(from) else { return };
         match msg {
@@ -1170,6 +1233,68 @@ impl Core {
             }
             _ => {}
         }
+    }
+
+    /// Which board this connection is a guest of.
+    fn guest_of(&self, id: u32) -> Option<&str> {
+        let peers = match self.place.get(&id)? {
+            Some(room) => &self.rooms.get(room)?.peers,
+            None => &self.lobby,
+        };
+        peers.get(&id)?.guest.as_deref()
+    }
+
+    /// Someone on a board (not a guest) asks for its own code.
+    fn make_invite(&mut self, from: u32, new: bool) {
+        let Some(Some(board)) = self.place.get(&from).cloned() else { return };
+        if self.guest_of(from).is_some() || !self.rooms.get(&board).is_some_and(|r| r.store.shared) {
+            return;
+        }
+        let have = self.invites.lock().unwrap().iter().find(|i| i.board == board).map(|i| i.code.clone());
+        let code = match have.filter(|_| !new) {
+            Some(code) => code,
+            None => {
+                let code = super::random_code();
+                if !self.set_invite(&board, Some(code.clone())) {
+                    return;
+                }
+                let name = self.rooms.get(&board).map_or(String::new(), |r| r.store.name.clone());
+                log::info!("server: \"{name}\" has a new invite link");
+                code
+            }
+        };
+        if let Some(p) = self.rooms.get(&board).and_then(|r| r.peers.get(&from)) {
+            p.out.send(&Msg::Invite { code });
+        }
+    }
+
+    /// A board's own code: a new one, or none. Guests with the old one have to leave.
+    fn set_invite(&mut self, board: &str, code: Option<String>) -> bool {
+        let mut list = self.invites.lock().unwrap();
+        let had = list.iter().any(|i| i.board == board);
+        if !had && code.is_none() {
+            return true;
+        }
+        if !had && list.len() >= MAX_INVITES {
+            return false;
+        }
+        list.retain(|i| i.board != board);
+        if let Some(code) = code {
+            list.push(Invite { psk: super::crypto::stretch_code(&code), board: board.to_string(), code });
+        }
+        let saved: Vec<SavedInvite> = list.iter().map(|i| SavedInvite { board: i.board.clone(), code: i.code.clone() }).collect();
+        drop(list);
+        let r = serde_json::to_vec_pretty(&saved).map_err(io::Error::other).and_then(|b| store::write_whole(&invites_file(&self.root), &b));
+        if let Err(e) = r {
+            log::warn!("server: can't write invites.json: {e}");
+        }
+        if had {
+            let gone: Vec<u32> = self.place.keys().copied().filter(|id| self.guest_of(*id) == Some(board)).collect();
+            for id in gone {
+                self.dismiss(id, RefuseKind::Code, "This invite link doesn't work any more: ask for a new one.");
+            }
+        }
+        true
     }
 
     fn create(&mut self, from: u32, name: &str, size: u64) {
@@ -1387,13 +1512,14 @@ mod tests {
     fn wrong_codes_are_slowed_down() {
         let g = Gate {
             code: Arc::new(Mutex::new("K7Q2XM9P4T".into())),
+            invites: Arc::default(),
             token: String::new(),
             wrong: Mutex::default(),
             greeting: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
         };
         let (bad, good): (IpAddr, IpAddr) = ("1.2.3.4".parse().unwrap(), "5.6.7.8".parse().unwrap());
-        let kind = |v, code: &str, ip| g.check(v, code, ip).map_err(|e| e.0);
+        let kind = |v, code: &str, ip| g.check(v, code, ip, "K7Q2XM9P4T").map_err(|e| e.0);
         let v = proto::VERSION;
         for _ in 0..WRONG_CODES {
             assert_eq!(kind(v, "AAAAAAAAAA", bad), Err(RefuseKind::Code));

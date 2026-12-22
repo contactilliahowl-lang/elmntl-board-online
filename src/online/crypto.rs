@@ -76,7 +76,10 @@ struct SessionKeys {
 }
 
 fn derive_keys(dh: &[u8; 32], code: &str, c_pk: &[u8; 32], s_pk: &[u8; 32], c_nonce: &[u8; 16], s_nonce: &[u8; 16]) -> SessionKeys {
-    let psk = stretch_code(code);
+    derive_keys_psk(dh, &stretch_code(code), c_pk, s_pk, c_nonce, s_nonce)
+}
+
+fn derive_keys_psk(dh: &[u8; 32], psk: &[u8; 32], c_pk: &[u8; 32], s_pk: &[u8; 32], c_nonce: &[u8; 16], s_nonce: &[u8; 16]) -> SessionKeys {
     let mut th = blake3::Hasher::new();
     th.update(&MAGIC);
     th.update(&HANDSHAKE_VER.to_le_bytes());
@@ -88,7 +91,7 @@ fn derive_keys(dh: &[u8; 32], code: &str, c_pk: &[u8; 32], s_pk: &[u8; 32], c_no
 
     let mut ikm = [0u8; 96];
     ikm[0..32].copy_from_slice(dh);
-    ikm[32..64].copy_from_slice(&psk);
+    ikm[32..64].copy_from_slice(psk);
     ikm[64..96].copy_from_slice(transcript.as_bytes());
     let master = blake3::derive_key("elmntl-board-v4-master", &ikm);
 
@@ -199,17 +202,19 @@ pub fn client_handshake(stream: &mut (impl Read + Write), code: &str) -> Result<
 }
 
 pub enum ServerAuth {
-    Ok(CipherReader, CipherWriter),
+    /// The last number: which of the codes they knew (`server_handshake`'s `psks`).
+    Ok(CipherReader, CipherWriter, usize),
     LegacyClient,
     Refused(RefuseKind),
     Io(io::Error),
 }
 
-/// Server side of the ELM4 handshake.
+/// Server side of the ELM4 handshake. `psks`: the codes that may come in (`stretch_code`: the
+/// studio code, then the boards' own invite codes); every one is tried, the same way.
 /// `is_locked` checks IP rate-limiting before accepting a guess; `on_guess(ok)` updates rate limits.
 pub fn server_handshake(
     stream: &mut (impl Read + Write),
-    code: &str,
+    psks: &[[u8; 32]],
     is_locked: impl FnOnce() -> bool,
     on_guess: impl FnOnce(bool),
 ) -> ServerAuth {
@@ -219,6 +224,10 @@ pub fn server_handshake(
     }
     if magic != MAGIC {
         // Legacy unencrypted V3 client: reply with a V3 Refused(AppOld) so it triggers update check.
+        // Its frame is read first (no more than a Hello's worth, into nothing): closing with
+        // unread bytes would reset the connection before it gets the answer.
+        let len = u32::from_le_bytes(magic) as u64;
+        let _ = io::copy(&mut Read::take(&mut *stream, len.min(proto::MAX_HELLO as u64)), &mut io::sink());
         let _ = proto::write_msg(
             stream,
             &proto::Msg::Refused {
@@ -275,12 +284,19 @@ pub fn server_handshake(
         on_guess(false);
         return ServerAuth::Io(e);
     }
-    let keys = derive_keys(dh.as_bytes(), code, c_pk.as_bytes(), s_pk.as_bytes(), &c_nonce, &s_nonce);
-    if !ct_eq(&their_c_auth, &keys.c_auth) {
+    // All of them, without stopping at the first that fits (no timing hint of which one).
+    let mut found: Option<(usize, SessionKeys)> = None;
+    for (i, psk) in psks.iter().enumerate() {
+        let keys = derive_keys_psk(dh.as_bytes(), psk, c_pk.as_bytes(), s_pk.as_bytes(), &c_nonce, &s_nonce);
+        if ct_eq(&their_c_auth, &keys.c_auth) && found.is_none() {
+            found = Some((i, keys));
+        }
+    }
+    let Some((which, keys)) = found else {
         on_guess(false);
         let _ = stream.write_all(&[ST_BAD_CODE]).and_then(|()| stream.flush());
         return ServerAuth::Refused(RefuseKind::Code);
-    }
+    };
     on_guess(true);
 
     let mut ok = [0u8; 33];
@@ -290,7 +306,7 @@ pub fn server_handshake(
         return ServerAuth::Io(e);
     }
 
-    ServerAuth::Ok(CipherReader::new(keys.c2s_key), CipherWriter::new(keys.s2c_key))
+    ServerAuth::Ok(CipherReader::new(keys.c2s_key), CipherWriter::new(keys.s2c_key), which)
 }
 
 fn write_status(w: &mut impl Write, st: u8) -> io::Result<()> {
@@ -403,16 +419,22 @@ mod tests {
         let addr = ln.local_addr().unwrap();
         let srv = std::thread::spawn(move || {
             let (mut s, _) = ln.accept().unwrap();
-            let ServerAuth::Ok(mut cr, mut cw) = server_handshake(&mut s, "K7Q2XM9P4T", || false, |_| {}) else {
+            let psks = [stretch_code("K7Q2XM9P4T"), stretch_code("BOARD12345")];
+            let ServerAuth::Ok(mut cr, mut cw, 0) = server_handshake(&mut s, &psks, || false, |_| {}) else {
                 panic!("server handshake failed");
             };
             let Frame::Msg(proto::Msg::Ping) = cr.read_frame(&mut s).unwrap() else { panic!() };
             cw.write_msg(&mut s, &proto::Msg::Ack { seq: 42 }).unwrap();
+            // A board's own code: the second one.
+            let (mut s, _) = ln.accept().unwrap();
+            assert!(matches!(server_handshake(&mut s, &psks, || false, |_| {}), ServerAuth::Ok(_, _, 1)));
         });
         let mut c = TcpStream::connect(addr).unwrap();
         let (mut cr, mut cw) = client_handshake(&mut c, "k7q2xm9p4t").ok().unwrap();
         cw.write_msg(&mut c, &proto::Msg::Ping).unwrap();
         let Frame::Msg(proto::Msg::Ack { seq: 42 }) = cr.read_frame(&mut c).unwrap() else { panic!() };
+        let mut c = TcpStream::connect(addr).unwrap();
+        assert!(client_handshake(&mut c, "board12345").is_ok());
         srv.join().unwrap();
     }
 
@@ -422,7 +444,7 @@ mod tests {
         let addr = ln.local_addr().unwrap();
         let srv = std::thread::spawn(move || {
             let (mut s, _) = ln.accept().unwrap();
-            assert!(matches!(server_handshake(&mut s, "K7Q2XM9P4T", || false, |_| {}), ServerAuth::Refused(RefuseKind::Code)));
+            assert!(matches!(server_handshake(&mut s, &[stretch_code("K7Q2XM9P4T")], || false, |_| {}), ServerAuth::Refused(RefuseKind::Code)));
         });
         let mut c = TcpStream::connect(addr).unwrap();
         assert!(matches!(client_handshake(&mut c, "WRONG12345"), Err(HandshakeError::Refused(RefuseKind::Code, _))));
@@ -442,8 +464,9 @@ mod tests {
         let ln = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = ln.local_addr().unwrap();
         let srv = std::thread::spawn(move || {
+            let psks = [stretch_code("K7Q2XM9P4T")]; // (before: the old app's frame is read at once)
             let (mut s, _) = ln.accept().unwrap();
-            assert!(matches!(server_handshake(&mut s, "K7Q2XM9P4T", || false, |_| {}), ServerAuth::LegacyClient));
+            assert!(matches!(server_handshake(&mut s, &psks, || false, |_| {}), ServerAuth::LegacyClient));
         });
         let mut c = TcpStream::connect(addr).unwrap();
         proto::write_msg(&mut c, &proto::Msg::Ping).unwrap();

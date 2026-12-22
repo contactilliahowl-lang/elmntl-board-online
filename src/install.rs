@@ -14,6 +14,8 @@ pub const EXE_NAME: &str = "ELMNTL Board Online.exe";
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "ELMNTL Board Server";
 const REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\ELMNTLBoardOnline";
+/// elmntl:// links (invites to a board) open in this app; browsers ask first.
+const LINK_KEY: &str = r"HKCU\Software\Classes\elmntl";
 
 pub fn install_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -123,6 +125,33 @@ pub fn set_version(version: &str) {
     }
 }
 
+/// Let Windows open elmntl:// links with this exe (nothing to do when it already does).
+pub fn register_links(exe: &Path) {
+    let command = format!("{LINK_KEY}\\shell\\open\\command");
+    let line = format!("\"{}\" \"%1\"", exe.display());
+    let mut q = hidden("reg.exe");
+    q.args(["query", &command, "/ve"]);
+    if q.output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains(&exe.display().to_string())) {
+        return;
+    }
+    let add = |key: &str, name: Option<&str>, value: &str| {
+        let mut c = hidden("reg.exe");
+        c.args(["add", key]);
+        match name {
+            Some(n) => c.args(["/v", n]),
+            None => c.arg("/ve"),
+        };
+        c.args(["/t", "REG_SZ", "/d", value, "/f"]);
+        run(c)
+    };
+    let r = add(LINK_KEY, None, "URL:ELMNTL Board Online")
+        .and_then(|()| add(LINK_KEY, Some("URL Protocol"), ""))
+        .and_then(|()| add(&command, None, &line));
+    if let Err(e) = r {
+        log::warn!("can't set up elmntl:// links: {e}");
+    }
+}
+
 /// Does the board server start with Windows?
 pub fn autostart() -> bool {
     let mut q = hidden("reg.exe");
@@ -214,6 +243,9 @@ pub fn run_uninstall(stop_server: impl FnOnce()) {
     remove_shortcuts();
     let mut c = hidden("reg.exe");
     c.args(["delete", REG_KEY, "/f"]);
+    let _ = run(c);
+    let mut c = hidden("reg.exe");
+    c.args(["delete", LINK_KEY, "/f"]);
     let _ = run(c);
     let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
     // Only ever delete the real install folder (pass path via env var to avoid cmd metacharacters).
