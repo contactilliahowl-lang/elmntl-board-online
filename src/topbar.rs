@@ -190,8 +190,6 @@ fn badge(ui: &mut egui::Ui, dot: Color32, label: &str, lilac: bool, muted: bool)
     let g = galley(&ctx, label, theme::rubik(12.0), color);
     let (r, resp) = ui.allocate_exact_size(Vec2::new(10.0 + 7.0 + 7.0 + g.size().x + 12.0, ITEM_H), egui::Sense::hover());
     let p = ui.painter();
-    let round = ITEM_H * 0.5;
-    p.rect_filled(r, round, theme::ITEM_FILL);
     let c = Pos2::new(r.left() + 13.5, r.center().y);
     if lilac {
         for (radius, a) in [(7.0, 0.10), (5.2, 0.22)] {
