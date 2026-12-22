@@ -397,21 +397,23 @@ pub fn extract_frame_exact(ff: &Path, path: &Path, t: f64, w: u32, h: u32) -> Re
 // Proxies (small, fast-seeking copies used when a clip is small on screen)
 // ---------------------------------------------------------------------------
 
-pub const PROXY_HEIGHTS: [u32; 2] = [180, 360];
+/// A clip plays the smallest of these that isn't stretched on screen (`video::Tier`).
+pub const PROXY_HEIGHTS: [u32; 3] = [180, 360, 720];
 
-pub fn proxy_paths(hash_hex: &str) -> [PathBuf; 2] {
+pub fn proxy_paths(hash_hex: &str) -> [PathBuf; 3] {
     let dir = cache_dir().join("proxies");
     let _ = std::fs::create_dir_all(&dir);
     PROXY_HEIGHTS.map(|h| dir.join(format!("{hash_hex}_{h}.mp4")))
 }
 
-/// Encode the 180p and 360p proxies in one ffmpeg run. Writes to temp names and
+/// Encode the 180p, 360p and 720p proxies in one ffmpeg run. Writes to temp names and
 /// renames at the end, so a half-written proxy is never used.
-pub fn make_proxies(ff: &Path, src: &Path, out: &[PathBuf; 2]) -> Result<(), String> {
+pub fn make_proxies(ff: &Path, src: &Path, out: &[PathBuf; 3]) -> Result<(), String> {
     let tmp: Vec<PathBuf> = out.iter().map(|p| p.with_extension("tmp.mp4")).collect();
+    // (bicubic: sharper than bilinear when making them smaller.)
     let filter = format!(
-        "[0:v]split=2[a][b];[a]scale=-2:'min({},ih)':flags=bilinear[o1];[b]scale=-2:'min({},ih)':flags=bilinear[o2]",
-        PROXY_HEIGHTS[0], PROXY_HEIGHTS[1]
+        "[0:v]split=3[a][b][c];[a]scale=-2:'min({},ih)':flags=bicubic[o1];[b]scale=-2:'min({},ih)':flags=bicubic[o2];[c]scale=-2:'min({},ih)':flags=bicubic[o3]",
+        PROXY_HEIGHTS[0], PROXY_HEIGHTS[1], PROXY_HEIGHTS[2]
     );
     let try_codec = |codec_args: &[&str]| -> Result<(), String> {
         let mut c = command_behind(ff);
@@ -428,9 +430,10 @@ pub fn make_proxies(ff: &Path, src: &Path, out: &[PathBuf; 2]) -> Result<(), Str
             Err(String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("proxy encode failed").to_string())
         }
     };
-    // Short GOP (15 frames) = fast seeking when switching quality tiers.
-    try_codec(&["-c:v", "libx264", "-preset", "veryfast", "-crf", "27", "-g", "15", "-sc_threshold", "0"])
-        .or_else(|_| try_codec(&["-c:v", "mpeg4", "-q:v", "6", "-g", "15"]))?;
+    // Short GOP (15 frames) = fast seeking when switching quality tiers. CRF 22: clean enough to
+    // look like the original at the size it's shown (27 was mushy).
+    try_codec(&["-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-g", "15", "-sc_threshold", "0"])
+        .or_else(|_| try_codec(&["-c:v", "mpeg4", "-q:v", "4", "-g", "15"]))?;
     for (t, o) in tmp.iter().zip(out) {
         std::fs::rename(t, o).map_err(|e| e.to_string())?;
     }
@@ -439,7 +442,7 @@ pub fn make_proxies(ff: &Path, src: &Path, out: &[PathBuf; 2]) -> Result<(), Str
 
 /// The proxies of a clip for the same clip at another rate (see `retime`). Not if they don't have
 /// all its frames: then they're made new, as for any clip.
-pub fn retime_proxies(ff: &Path, old: &[PathBuf; 2], from: u32, to: u32, new: &[PathBuf; 2]) {
+pub fn retime_proxies(ff: &Path, old: &[PathBuf; 3], from: u32, to: u32, new: &[PathBuf; 3]) {
     let whole = |p: &PathBuf| p.exists() && probe(ff, p).is_ok_and(|i| (i.fps - from as f64).abs() < 0.01);
     if old.iter().all(whole) && !new.iter().all(|p| p.exists()) {
         for (o, n) in old.iter().zip(new) {

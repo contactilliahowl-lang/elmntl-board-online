@@ -744,7 +744,7 @@ fn clips_tip(app: &App, playing: bool) -> String {
     let s = &app.video_stats;
     let what = if playing { "Pause all" } else { "Play all" };
     let mut tip = format!("{what} (Shift+P)\n{} of {} clips playing", s.playing.iter().sum::<usize>(), s.videos);
-    for t in [Tier::P180, Tier::P360, Tier::Full, Tier::Max] {
+    for t in [Tier::P180, Tier::P360, Tier::P720, Tier::Full, Tier::Max] {
         let n = s.playing[t as usize];
         if n > 0 {
             tip.push_str(&format!("\n{}: {n}", t.label()));

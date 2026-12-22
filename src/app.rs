@@ -49,7 +49,7 @@ const FAILED_COLOR: u32 = 0x4a1f1f;
 pub struct VideoStats {
     pub videos: usize,
     /// Clips currently decoding, by tier (index = Tier as usize).
-    pub playing: [usize; 5],
+    pub playing: [usize; 6],
 }
 
 /// Which texture a run of instances uses.
@@ -1276,15 +1276,18 @@ impl App {
                 paused.insert(id);
             }
             let tier = match heights.get(&id) {
-                Some(&h) if v.info.is_some() && (!v.paused || held.iter().any(|(_, k, _)| *k == id)) => Tier::for_height(h, v.tier),
+                Some(&h) if let Some(info) = v.info && (!v.paused || held.iter().any(|(_, k, _)| *k == id)) => {
+                    Tier::for_height(h, v.tier).min(Tier::enough_for(info.height))
+                }
                 _ => Tier::Poster,
             };
             desired.push((id, tier, heights.get(&id).copied().unwrap_or(0.0)));
         }
-        // Full-res budget goes to the biggest clips on screen, and what plays comes first.
+        // The best qualities go to the biggest clips on screen, and what plays comes first; the rest
+        // get the next one down.
         // (The same size: always in the same order, or they'd take turns.)
         desired.sort_by(|a, b| paused.contains(&a.0).cmp(&paused.contains(&b.0)).then(b.2.total_cmp(&a.2)).then(a.0.cmp(&b.0)));
-        let (mut full, mut max, mut playing) = (0, 0, 0);
+        let (mut full, mut max, mut p720, mut playing) = (0, 0, 0, 0);
         for d in desired.iter_mut() {
             if d.1 != Tier::Poster {
                 playing += 1;
@@ -1303,6 +1306,13 @@ impl App {
                 if full < video::FULL_BUDGET {
                     full += 1;
                 } else {
+                    d.1 = Tier::P720;
+                }
+            }
+            if d.1 == Tier::P720 {
+                if p720 < video::P720_BUDGET {
+                    p720 += 1;
+                } else {
                     d.1 = Tier::P360;
                 }
             }
@@ -1311,7 +1321,7 @@ impl App {
         // Clips without proxies decode the original: cap those (biggest first), rest wait on poster.
         let mut no_proxy = 0;
         for d in desired.iter_mut() {
-            if d.1 == Tier::P180 || d.1 == Tier::P360 {
+            if matches!(d.1, Tier::P180 | Tier::P360 | Tier::P720) {
                 let needs = self.media.get(d.0).and_then(|m| m.video.as_ref()).is_some_and(|v| v.needs_original(d.1));
                 if needs {
                     if no_proxy < video::NO_PROXY_BUDGET {
@@ -1343,9 +1353,38 @@ impl App {
             if let Some(rx) = &v.seek_rx {
                 if let Ok(result) = rx.try_recv() {
                     v.seek_rx = None;
-                    if let Some(r) = result {
-                        upload_frame(&self.renderer, &self.gpu, texture, r.width, r.height, &r.data);
+                    match result {
+                        Some(r) => {
+                            upload_frame(&self.renderer, &self.gpu, texture, r.width, r.height, &r.data);
+                            v.still_h = r.height;
+                        }
+                        None => v.still_h = u32::MAX, // (no sharper one from this file)
                     }
+                }
+            }
+
+            // Paused while small and looked at closer since: once the size has stood still for a
+            // moment, the same frame again, as sharp as it's shown now.
+            // (Only when it's stretched now: not for every clip paused at overview.)
+            let stretched = (v.still_h as f64) * 1.12 < on_screen_h;
+            let want_h = if v.paused && stretched && v.next.is_none() && v.seek_rx.is_none() && !v.want_seek && ff.is_some() {
+                v.seek_source(on_screen_h).map(|(_, _, h)| h).filter(|&h| h > v.still_h)
+            } else {
+                None
+            };
+            match (want_h, v.sharpen) {
+                (None, _) => v.sharpen = None,
+                (Some(h), Some((was, since))) if was == h => {
+                    if now - since >= video::SETTLE && spawns < video::MAX_SPAWNS_PER_FRAME {
+                        (v.want_seek, v.sharpen) = (true, None);
+                        spawns += 1;
+                    } else {
+                        self.animating = true; // (soon)
+                    }
+                }
+                (Some(h), _) => {
+                    v.sharpen = Some((h, now));
+                    self.animating = true;
                 }
             }
             if v.paused && v.want_seek && v.seek_rx.is_none() {
@@ -1371,6 +1410,7 @@ impl App {
                     && let Some(frame) = s.poll(now)
                 {
                     upload_frame(&self.renderer, &self.gpu, texture, s.width, s.height, &frame.data);
+                    v.still_h = s.height;
                 }
                 // Moved, or paused long ago: a decoder gets ready where it is now.
                 if v.session.is_none() && v.next.is_none() && selected.contains(&id) && ff.is_some() {
@@ -1410,6 +1450,7 @@ impl App {
                     moves = true;
                     let next = v.next.take().expect("next");
                     upload_frame(&self.renderer, &self.gpu, texture, next.width, next.height, &frame.data);
+                    v.still_h = next.height;
                     v.session = Some(next);
                 } else if next.dead {
                     v.next = None;
@@ -1420,6 +1461,7 @@ impl App {
                 if let Some(frame) = s.poll(now) {
                     moves = true;
                     upload_frame(&self.renderer, &self.gpu, texture, s.width, s.height, &frame.data);
+                    v.still_h = s.height;
                 }
                 if let Some(at) = v.resumed.filter(|_| moves) {
                     log::debug!("plays again after {:.0} ms", (now - at).as_secs_f64() * 1000.0);
@@ -2268,7 +2310,7 @@ impl App {
                     m.state = MediaState::Ready;
                     let hash = m.hash;
                     if let Some(v) = m.video.as_mut() {
-                        v.info = Some(info);
+                        (v.info, v.still_h) = (Some(info), h);
                         v.play_path = Some(play_path.clone());
                         if !v.proxies_requested {
                             v.proxies_requested = true;

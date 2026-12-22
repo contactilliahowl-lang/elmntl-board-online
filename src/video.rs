@@ -23,6 +23,8 @@ use crate::ffmpeg::{self, Decode, VideoInfo};
 
 pub const FULL_BUDGET: usize = 6;
 pub const MAX_BUDGET: usize = 2;
+/// Clips playing the 720p proxy at once (the biggest on screen; the rest get 360p).
+pub const P720_BUDGET: usize = 12;
 /// Clips without a proxy yet decode the big original (scaled down). Cap how many do
 /// that at once; the rest keep their poster for the few seconds until proxies exist.
 pub const NO_PROXY_BUDGET: usize = 12;
@@ -47,18 +49,23 @@ pub enum Tier {
     Poster = 0,
     P180 = 1,
     P360 = 2,
-    Full = 3,
-    Max = 4,
+    P720 = 3,
+    Full = 4,
+    Max = 5,
 }
 
 impl Tier {
-    const UP: [f64; 5] = [0.0, 12.0, 200.0, 420.0, 1300.0];
+    /// On-screen height (real pixels) above which each tier is needed: a picture is never shown
+    /// more than about 10 % bigger than it is (180p up to 200 px, 360p up to 400, 720p up to 800,
+    /// the original at 1080 up to 1200, above that at 1440).
+    const UP: [f64; 6] = [0.0, 12.0, 200.0, 400.0, 800.0, 1200.0];
 
     /// Pick a tier for an on-screen height (px), with hysteresis around `current`.
     pub fn for_height(h: f64, current: Tier) -> Tier {
         let raw = match h {
-            h if h > Self::UP[4] => Tier::Max,
-            h if h > Self::UP[3] => Tier::Full,
+            h if h > Self::UP[5] => Tier::Max,
+            h if h > Self::UP[4] => Tier::Full,
+            h if h > Self::UP[3] => Tier::P720,
             h if h > Self::UP[2] => Tier::P360,
             h if h > Self::UP[1] => Tier::P180,
             _ => Tier::Poster,
@@ -66,11 +73,23 @@ impl Tier {
         if raw < current && h > Self::UP[current as usize] * 0.75 { current } else { raw }
     }
 
+    /// The smallest tier that already has every line of a clip this tall: more costs and adds nothing.
+    pub fn enough_for(native_h: u32) -> Tier {
+        match native_h {
+            h if h <= ffmpeg::PROXY_HEIGHTS[0] => Tier::P180,
+            h if h <= ffmpeg::PROXY_HEIGHTS[1] => Tier::P360,
+            h if h <= ffmpeg::PROXY_HEIGHTS[2] => Tier::P720,
+            h if h <= 1080 => Tier::Full,
+            _ => Tier::Max,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Tier::Poster => "poster",
             Tier::P180 => "180p",
             Tier::P360 => "360p",
+            Tier::P720 => "720p",
             Tier::Full => "1080p",
             Tier::Max => "max",
         }
@@ -89,7 +108,7 @@ pub enum VideoSource {
 
 pub enum JobResult {
     Prepared { id: MediaId, play_path: PathBuf, info: VideoInfo, poster: (u32, u32, Vec<u8>) },
-    Proxies { id: MediaId, hash: [u8; 32], paths: Option<[PathBuf; 2]> },
+    Proxies { id: MediaId, hash: [u8; 32], paths: Option<[PathBuf; 3]> },
     Failed { id: MediaId, error: String },
     TestClips { paths: Vec<PathBuf> },
 }
@@ -545,7 +564,7 @@ pub fn spawn_seek(ff: &Path, path: &Path, t: f64, w: u32, h: u32) -> Receiver<Op
 pub struct VideoState {
     pub info: Option<VideoInfo>,
     pub play_path: Option<PathBuf>,
-    pub proxies: Option<[PathBuf; 2]>,
+    pub proxies: Option<[PathBuf; 3]>,
     pub proxies_requested: bool,
     /// Playback clock origin: media time = (now - epoch) mod duration.
     pub epoch: Instant,
@@ -566,6 +585,10 @@ pub struct VideoState {
     /// Paused at a new time: show that exact frame.
     pub want_seek: bool,
     pub seek_rx: Option<Receiver<Option<SeekResult>>>,
+    /// How tall the picture on screen is (pixels of the frame, not of the screen).
+    pub still_h: u32,
+    /// Paused and shown bigger than that picture: since when it wants how tall a one.
+    pub sharpen: Option<(u32, Instant)>,
     /// Playback speed (1 = normal; 0.1 / 0.25 / 0.5 for slow motion).
     pub speed: f64,
 }
@@ -589,6 +612,8 @@ impl VideoState {
             retry_at: None,
             want_seek: false,
             seek_rx: None,
+            still_h: 0,
+            sharpen: None,
             speed: 1.0,
         }
     }
@@ -687,11 +712,11 @@ impl VideoState {
     pub fn seek_source(&self, on_screen_h: f64) -> Option<(PathBuf, u32, u32)> {
         // (A still picture may be as sharp as the clip has it.)
         let info = self.info?;
-        if on_screen_h > 1300.0 {
+        if on_screen_h > Tier::UP[Tier::Max as usize] {
             let (w, h) = ffmpeg::fit_even(&info, 2160);
             return Some((self.play_path.clone()?, w, h));
         }
-        self.source_for(if on_screen_h > 420.0 { Tier::Full } else { Tier::P360 })
+        self.source_for(Tier::for_height(on_screen_h, Tier::Poster).clamp(Tier::P360, Tier::Full))
     }
 
     pub fn stop(&mut self) {
@@ -719,9 +744,11 @@ impl VideoState {
         let (path, max_h) = match (tier, &self.proxies) {
             (Tier::P180, Some(p)) => (p[0].clone(), ffmpeg::PROXY_HEIGHTS[0]),
             (Tier::P360, Some(p)) => (p[1].clone(), ffmpeg::PROXY_HEIGHTS[1]),
+            (Tier::P720, Some(p)) => (p[2].clone(), ffmpeg::PROXY_HEIGHTS[2]),
             // No proxy yet: decode the original but output small frames.
             (Tier::P180, None) => (play, ffmpeg::PROXY_HEIGHTS[0]),
             (Tier::P360, None) => (play, ffmpeg::PROXY_HEIGHTS[1]),
+            (Tier::P720, None) => (play, ffmpeg::PROXY_HEIGHTS[2]),
             (Tier::Full, _) => (play, 1080),
             (Tier::Max, _) => (play, 1440),
             (Tier::Poster, _) => return None,
@@ -756,6 +783,24 @@ impl VideoState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tiers_never_stretch_much() {
+        use super::Tier::*;
+        let t = |h| super::Tier::for_height(h, Poster);
+        assert_eq!([t(5.0), t(150.0), t(300.0), t(500.0), t(1000.0), t(1500.0)], [Poster, P180, P360, P720, Full, Max]);
+        // Every tier's picture is at least ~90 % of the height it's shown at.
+        for (tier, h) in [(P180, 180.0), (P360, 360.0), (P720, 720.0), (Full, 1080.0)] {
+            assert!(super::Tier::UP[tier as usize + 1] <= h * 1.12, "{tier:?}");
+        }
+        // Coming back down only a quarter below the step (no flicker at the edge).
+        assert_eq!(super::Tier::for_height(350.0, P720), P720);
+        assert_eq!(super::Tier::for_height(290.0, P720), P360);
+        // A small clip never asks for more than it has.
+        assert_eq!(super::Tier::enough_for(360), P360);
+        assert_eq!(super::Tier::enough_for(1080), Full);
+        assert_eq!(super::Tier::enough_for(2160), Max);
+    }
+
     use super::*;
 
     #[test]
