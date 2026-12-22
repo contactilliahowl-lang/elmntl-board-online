@@ -1,89 +1,93 @@
-//! The top bar ("TOP BAR" in his Figma file): the menu button, the board tabs, and on the right
-//! who's here and whether the board is live. The menu under it is in `hud`.
+//! The top bar: three glass islands ("B, three islands" on Page 3 of his Figma file, 22 Dec):
+//! the menu button, the board tabs beside it with a "+" for a new board, and on the right everyone
+//! who's here and the live badge ("Live · You host" when the board server is on this PC). Between
+//! them the board shows and can be used. The menu under the button is in `hud`.
 
 use std::time::Duration;
 
-use egui::{Align2, Color32, Pos2, Rect, Stroke, Vec2};
+use egui::{Align2, Color32, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
 use crate::app::{App, Link, TabInfo};
 use crate::hud::{EDGE, panel};
 use crate::theme;
 use crate::ui::{Backdrop, UiActions, backdrop, bar_button, cmd_label, elide, galley, hover_t, ink_on};
 
-const BAR_H: f32 = 36.0;
+/// An island's height, its inner padding, corners, and the space between islands.
+const BAR_H: f32 = 40.0;
+const PAD: f32 = 5.0;
+const ITEM_H: f32 = BAR_H - 2.0 * PAD;
+const ISLAND_R: f32 = 10.0;
+const ISLAND_GAP: f32 = 10.0;
 /// Its lower edge: what must not be under it starts below that.
 pub const BOTTOM: f32 = EDGE + BAR_H;
-const MENU_BUTTON: f32 = BAR_H;
-/// The two thin lines between its parts.
-const LINES: Vec2 = Vec2::new(3.2, 20.8);
-/// Around the lines after the menu button.
-const GAP: f32 = 10.0;
 
-const TAB_TEXT: f32 = 14.4;
-/// Left and right in a tab, and between its name and the "x".
-const TAB_PAD: f32 = 13.5;
+const TAB_TEXT: f32 = 12.0;
+/// In a tab: left, right, and between the live dot, name, unsaved dot and "x".
+const TAB_PAD_L: f32 = 12.0;
+const TAB_PAD_R: f32 = 10.0;
+const TAB_GAP: f32 = 8.0;
+const X_BOX: f32 = 10.0;
+const LIVE_DOT: f32 = 6.0;
+const UNSAVED_DOT: f32 = 5.0;
+/// The tabs island: left padding (the "+" button sits after the tabs).
+const TABS_PAD_L: f32 = 8.0;
 /// Longest name before it's shortened with "…", and how narrow tabs get when there are many.
 const TAB_NAME_MAX: f32 = 220.0;
 const TAB_MIN: f32 = 120.0;
 
-/// People shown; more are only counted.
-const SHOWN_PEERS: usize = 10;
-const PEER_R: f32 = 10.8;
+/// Everyone is shown (no "+2"): circles overlap a bit, more when there are very many.
+const PEER_D: f32 = 24.0;
+const PEER_OVERLAP: f32 = 3.0;
+const PEERS_MAX_W: f32 = 420.0;
 
-/// Where the menu button is.
+/// The menu island (the button is inside it).
 pub fn menu_button() -> Rect {
-    Rect::from_min_size(Pos2::new(EDGE, EDGE), Vec2::splat(MENU_BUTTON))
+    Rect::from_min_size(Pos2::new(EDGE, EDGE), Vec2::splat(BAR_H))
 }
 
 pub fn draw(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
     let tex = backdrop(app, true);
-    let bar = Rect::from_min_size(Pos2::new(EDGE, EDGE), Vec2::new(ctx.content_rect().width() - 2.0 * EDGE, BAR_H));
-    egui::Area::new(egui::Id::unique("top-bar")).fixed_pos(bar.min).constrain(false).show(ctx, |ui| {
-        ui.allocate_exact_size(bar.size(), egui::Sense::click());
-        ui.painter().add(panel(ctx, &tex, bar, 5.0));
-        draw_menu_button(app, ui, &tex);
-        // (Its left side is where the tabs have to end.)
-        let right = draw_live(app, ui, bar, actions).map_or(bar.right(), |x| x - 2.0) - GAP;
-        let left = menu_button().right() + GAP;
-        draw_tabs(app, ui, Rect::from_min_max(Pos2::new(left, bar.top()), Pos2::new(right.max(left), bar.bottom())), actions);
+    let screen = ctx.content_rect();
+    // (The live island first: the tabs end before it.)
+    let right = draw_live(app, ctx, &tex, actions).map_or(screen.right() - EDGE, |r| r.left() - ISLAND_GAP);
+    draw_menu_button(app, ctx, &tex);
+    let left = menu_button().right() + ISLAND_GAP;
+    draw_tabs(app, ctx, &tex, left, right.max(left), actions);
+}
+
+fn draw_menu_button(app: &mut App, ctx: &egui::Context, tex: &Backdrop) {
+    let island = menu_button();
+    egui::Area::new(egui::Id::unique("menu-island")).fixed_pos(island.min).constrain(false).show(ctx, |ui| {
+        ui.allocate_exact_size(island.size(), egui::Sense::hover());
+        let rect = island.shrink(PAD);
+        let open = app.file_menu_open;
+        let mut resp = ui.interact(rect, egui::Id::unique("menu-button"), egui::Sense::click());
+        let t = if open { 1.0 } else { hover_t(ctx, &resp) };
+        let p = ui.painter();
+        p.add(panel(ctx, tex, island, ISLAND_R));
+        p.rect_filled(rect, 6.0, theme::ITEM_FILL);
+        p.rect_filled(rect, 6.0, theme::BUTTON_FILL.gamma_multiply(t));
+        for y in [-5.4, 0.0, 5.4] {
+            let line = Rect::from_center_size(rect.center() + Vec2::new(0.0, y), Vec2::new(15.8, 1.4));
+            p.rect_filled(line, 0.0, theme::lerp_color(theme::GREY, theme::WHITE, t));
+        }
+        if !open {
+            resp = resp.on_hover_text("Menu: files, studio, recent boards, settings");
+        }
+        if resp.clicked() {
+            app.file_menu_open = !open;
+        }
     });
 }
 
-fn draw_menu_button(app: &mut App, ui: &mut egui::Ui, tex: &Backdrop) {
-    let ctx = ui.ctx().clone();
-    let (rect, open) = (menu_button(), app.file_menu_open);
-    let mut resp = ui.interact(rect, egui::Id::unique("menu-button"), egui::Sense::click());
-    let t = if open { 1.0 } else { hover_t(&ctx, &resp) };
-    let p = ui.painter();
-    p.add(panel(&ctx, tex, rect, 5.0));
-    p.rect_filled(rect, 5.0, theme::BUTTON_FILL.gamma_multiply(t));
-    for y in [-7.12, -0.4, 6.32] {
-        let line = Rect::from_center_size(rect.center() + Vec2::new(0.0, y), Vec2::new(19.76, 1.58));
-        p.rect_filled(line, 0.0, theme::lerp_color(theme::GREY, theme::WHITE, t));
-    }
-    if !open {
-        resp = resp.on_hover_text("Menu: files, studio, recent boards, settings");
-    }
-    if resp.clicked() {
-        app.file_menu_open = !open;
-    }
-}
-
-fn lines(p: &egui::Painter, left: f32, y: f32) {
-    for x in [left, left + LINES.x - 0.8] {
-        p.rect_filled(Rect::from_min_size(Pos2::new(x, y - LINES.y * 0.5), Vec2::new(0.8, LINES.y)), 0.0, theme::DARK_GREY);
-    }
-}
-
 // ---------------------------------------------------------------------------
-// Right: live
+// Right: who's here, live
 // ---------------------------------------------------------------------------
 
-/// While the showing board is online, from the right: its state, who's here, and what to do when
-/// it isn't live. Returns where that starts.
-fn draw_live(app: &App, ui: &mut egui::Ui, bar: Rect, actions: &mut UiActions) -> Option<f32> {
+/// While the showing board is online: everyone here, the badge, and what to do when it isn't
+/// live. Returns the island.
+fn draw_live(app: &App, ctx: &egui::Context, tex: &Backdrop, actions: &mut UiActions) -> Option<Rect> {
     let on = app.online_here()?;
-    let ctx = &ui.ctx().clone();
     let time = ctx.input(|i| i.time) as f32;
     let live = on.link == Link::Live;
     let waiting = on.auto && !live;
@@ -93,8 +97,9 @@ fn draw_live(app: &App, ui: &mut egui::Ui, bar: Rect, actions: &mut UiActions) -
         1 => format!("{what} · 1 change"),
         n => format!("{what} · {n} changes"),
     };
+    // (`local`: the board server runs on this PC: he hosts.)
     let (dot, label) = if live {
-        (theme::LIVE, "Live".to_string())
+        (theme::LIVE, if on.local { "Live · You host".to_string() } else { "Live".to_string() })
     } else if server_off {
         (theme::GREY, copy("Server is off"))
     } else if waiting {
@@ -108,48 +113,67 @@ fn draw_live(app: &App, ui: &mut egui::Ui, bar: Rect, actions: &mut UiActions) -
     // Not by choice: say why without hovering.
     let why = reason.filter(|_| !on.auto && !on.by_choice);
 
-    let room = Rect::from_min_max(bar.min, bar.max - Vec2::new(12.0, 0.0));
-    let layout = egui::Layout::right_to_left(egui::Align::Center);
-    let shown = ui.scope_builder(egui::UiBuilder::new().max_rect(room).layout(layout), |ui| {
-        ui.spacing_mut().item_spacing = Vec2::ZERO;
-        let g = galley(ctx, label, theme::rubik(12.0), Color32::WHITE);
-        let (r, resp) = ui.allocate_exact_size(Vec2::new(7.2 + 4.8 + g.size().x, BAR_H), egui::Sense::hover());
-        ui.painter().circle_filled(Pos2::new(r.left() + 3.6, r.center().y), 3.6, dot);
-        ui.painter().galley(Pos2::new(r.right() - g.size().x, r.center().y - g.size().y * 0.5), g, Color32::WHITE);
-        if let Some(r) = reason {
-            resp.on_hover_text(r);
-        }
-        if !on.peers.is_empty() {
-            ui.add_space(8.0);
-            let (r, _) = ui.allocate_exact_size(LINES, egui::Sense::hover());
-            lines(ui.painter(), r.left(), r.center().y);
-            ui.add_space(8.0);
-            if on.peers.len() > SHOWN_PEERS {
-                ui.label(egui::RichText::new(format!("+{}", on.peers.len() - SHOWN_PEERS)).font(theme::rubik(12.0)).color(theme::GREY));
-                ui.add_space(6.0);
-            }
-            draw_people(app, ui, actions);
-        }
-        if server_off {
-            ui.add_space(12.0);
-            actions.start_server |= bar_button(ui, "Start server", true).clicked();
-        } else if !live && !waiting && !on.old_copy() {
-            ui.add_space(12.0);
-            let push = bar_button(ui, "Push update to main", true).on_hover_text("Connect again and add your changes to the live board");
-            actions.push_online |= push.clicked();
-        }
-        if let Some(w) = why {
+    let area = egui::Area::new(egui::Id::unique("live-island")).anchor(Align2::RIGHT_TOP, Vec2::new(-EDGE, EDGE)).constrain(false).show(ctx, |ui| {
+        let bg = ui.painter().add(egui::Shape::Noop);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            ui.set_min_height(BAR_H);
             ui.add_space(10.0);
-            let font = theme::rubik(12.0);
-            let text = elide(ctx, w, font.clone(), 420.0);
-            ui.label(egui::RichText::new(text).font(font).color(theme::GREY)).on_hover_text(w);
-        }
-        ui.min_rect().left()
+            if !on.peers.is_empty() {
+                draw_people(app, ui, actions);
+                ui.add_space(10.0);
+            }
+            let resp = badge(ui, dot, &label, live || waiting, !live && !waiting);
+            if let Some(r) = reason {
+                resp.on_hover_text(r);
+            }
+            if server_off {
+                ui.add_space(8.0);
+                actions.start_server |= bar_button(ui, "Start server", true).clicked();
+            } else if !live && !waiting && !on.old_copy() {
+                ui.add_space(8.0);
+                let push = bar_button(ui, "Push update to main", true).on_hover_text("Connect again and add your changes to the live board");
+                actions.push_online |= push.clicked();
+            }
+            if let Some(w) = why {
+                ui.add_space(10.0);
+                let font = theme::rubik(12.0);
+                let text = elide(ctx, w, font.clone(), 420.0);
+                ui.label(egui::RichText::new(text).font(font).color(theme::GREY)).on_hover_text(w);
+            }
+            ui.add_space(PAD);
+        });
+        let r = ui.min_rect();
+        let island = Rect::from_min_size(r.min, Vec2::new(r.width(), BAR_H));
+        ui.painter().set(bg, panel(ctx, tex, island, ISLAND_R));
+        island
     });
-    Some(shown.inner)
+    Some(area.inner)
 }
 
-/// A circle for everyone else here (from the right, so the first one is on the left).
+/// "TopBar/Live badge": a pill with a dot (glowing when live) and its text.
+fn badge(ui: &mut egui::Ui, dot: Color32, label: &str, lilac: bool, muted: bool) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let color = if muted { theme::GREY } else { theme::WHITE };
+    let g = galley(&ctx, label, theme::rubik(12.0), color);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(10.0 + 7.0 + 7.0 + g.size().x + 12.0, ITEM_H), egui::Sense::hover());
+    let p = ui.painter();
+    let round = ITEM_H * 0.5;
+    p.rect_filled(r, round, theme::ITEM_FILL);
+    let edge = if lilac { theme::LIVE.gamma_multiply(0.35) } else { theme::GREY.gamma_multiply(0.25) };
+    p.rect_stroke(r, round, Stroke::new(1.0, edge), StrokeKind::Inside);
+    let c = Pos2::new(r.left() + 13.5, r.center().y);
+    if lilac {
+        for (radius, a) in [(7.0, 0.10), (5.2, 0.22)] {
+            p.circle_filled(c, radius, dot.gamma_multiply(a));
+        }
+    }
+    p.circle_filled(c, 3.5, dot);
+    p.galley(Pos2::new(r.left() + 24.0, r.center().y - g.size().y * 0.5), g, color);
+    resp
+}
+
+/// A circle for everyone else here, all of them, the first one on the left.
 fn draw_people(app: &App, ui: &mut egui::Ui, actions: &mut UiActions) {
     let Some(on) = app.online_here() else { return };
     let ctx = &ui.ctx().clone();
@@ -157,25 +181,28 @@ fn draw_people(app: &App, ui: &mut egui::Ui, actions: &mut UiActions) {
     let host = on.local; // (only the host can give a timeout)
     let right_alt = app.right_alt && host;
     let following = app.follow.as_ref().map(|f| f.peer);
-    let people: Vec<_> = on.peers.iter().take(SHOWN_PEERS).collect();
-    for (i, (id, p)) in people.into_iter().rev().enumerate() {
-        if i > 0 {
-            ui.add_space(4.0);
-        }
+    let n = on.peers.len();
+    let step = (PEER_D - PEER_OVERLAP).min((PEERS_MAX_W - PEER_D) / (n.max(2) - 1) as f32);
+    let (strip, _) = ui.allocate_exact_size(Vec2::new(PEER_D + step * (n - 1) as f32, PEER_D), egui::Sense::hover());
+    let r = PEER_D * 0.5;
+    for (i, (id, p)) in on.peers.iter().enumerate() {
+        let center = Pos2::new(strip.left() + r + step * i as f32, strip.center().y);
+        let resp = ui.interact(Rect::from_center_size(center, Vec2::splat(PEER_D)), egui::Id::unique("peer").with(*id), egui::Sense::click());
         let timed_out = p.timeout_until.is_some_and(|t| t > now);
-        let (r, resp) = ui.allocate_exact_size(Vec2::splat(PEER_R * 2.0), egui::Sense::click());
         let followed = following == Some(*id);
         let ring = if followed { 1.0 } else { hover_t(ctx, &resp) };
-        ui.painter().circle_filled(r.center(), PEER_R, p.color);
+        let painter = ui.painter();
+        painter.circle_filled(center, r + 2.0, theme::BG32); // (the dark edge between them)
+        painter.circle_filled(center, r, p.color);
         if timed_out {
-            ui.painter().circle_stroke(r.center(), PEER_R + 1.0, Stroke::new(2.0, theme::TIMEOUT_RED));
+            painter.circle_stroke(center, r + 1.0, Stroke::new(2.0, theme::TIMEOUT_RED));
             ctx.request_repaint_after(Duration::from_millis(500)); // (to take it off)
         } else if ring > 0.0 {
             let c = if right_alt { theme::TIMEOUT_RED } else { Color32::WHITE };
-            ui.painter().circle_stroke(r.center(), PEER_R + 0.8, Stroke::new(1.5, c.gamma_multiply(ring)));
+            painter.circle_stroke(center, r + 1.0, Stroke::new(1.5, c.gamma_multiply(ring)));
         }
         let initial: String = p.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, initial, theme::rubik(11.0), ink_on(p.color));
+        painter.text(center, Align2::CENTER_CENTER, initial, theme::rubik(11.0), ink_on(p.color));
         let name = &p.name;
         let tip = if timed_out {
             format!("{name} is in timeout")
@@ -219,21 +246,47 @@ pub struct TabRow {
     drag: Option<TabDrag>,
 }
 
-/// `room`: from the lines after the menu button to where the tabs have to end.
-fn draw_tabs(app: &mut App, ui: &mut egui::Ui, room: Rect, actions: &mut UiActions) {
+/// What a tab needs besides its name.
+fn tab_extras(t: &TabInfo) -> f32 {
+    TAB_PAD_L + TAB_GAP + X_BOX + TAB_PAD_R + if t.live { LIVE_DOT + TAB_GAP } else { 0.0 } + if t.dirty { UNSAVED_DOT + TAB_GAP } else { 0.0 }
+}
+
+fn tab_width(ctx: &egui::Context, t: &TabInfo) -> f32 {
+    (galley(ctx, t.name.as_str(), theme::rubik(TAB_TEXT), theme::WHITE).size().x.min(TAB_NAME_MAX) + tab_extras(t)).ceil()
+}
+
+/// The tabs island from `left`, ending before `right` at the most: the tabs, then "+" (a new board).
+fn draw_tabs(app: &mut App, ctx: &egui::Context, tex: &Backdrop, left: f32, right: f32, actions: &mut UiActions) {
     // Only boards with a file get a tab; the untitled board has none.
     let tabs: Vec<_> = app.tab_infos().into_iter().filter(|t| t.path.is_some() || t.team).collect();
     if tabs.is_empty() {
         app.tab_row.drag = None;
-        return;
     }
-    lines(ui.painter(), room.left(), room.center().y);
-    let view = Rect::from_min_max(Pos2::new(room.left() + LINES.x + GAP, room.top()), room.max);
-    if view.width() < 20.0 {
-        return; // (a very narrow window)
-    }
-    let x_tex = theme::Icons::get(&mut app.icons, ui.ctx()).x.clone();
-    tab_row(ui, view, &tabs, &x_tex, &mut app.tab_row, actions);
+    let want: f32 = tabs.iter().map(|t| tab_width(ctx, t)).sum();
+    let gap = if tabs.is_empty() { 0.0 } else { 2.0 };
+    let room = (right - left - TABS_PAD_L - gap - ITEM_H - PAD).max(0.0);
+    let view_w = want.min(room).floor();
+    let island = Rect::from_min_size(Pos2::new(left, EDGE), Vec2::new(TABS_PAD_L + view_w + gap + ITEM_H + PAD, BAR_H));
+    let x_tex = theme::Icons::get(&mut app.icons, ctx).x.clone();
+    egui::Area::new(egui::Id::unique("tabs-island")).fixed_pos(island.min).constrain(false).show(ctx, |ui| {
+        ui.allocate_exact_size(island.size(), egui::Sense::hover());
+        ui.painter().add(panel(ctx, tex, island, ISLAND_R));
+        let view = Rect::from_min_size(Pos2::new(island.left() + TABS_PAD_L, EDGE + PAD), Vec2::new(view_w, ITEM_H));
+        if !tabs.is_empty() && view_w >= 20.0 {
+            tab_row(ui, view, &tabs, &x_tex, &mut app.tab_row, actions);
+        }
+        let plus = Rect::from_min_size(Pos2::new(island.right() - PAD - ITEM_H, EDGE + PAD), Vec2::splat(ITEM_H));
+        let resp = ui.interact(plus, egui::Id::unique("new-board"), egui::Sense::click());
+        let t = hover_t(ctx, &resp);
+        let p = ui.painter();
+        p.rect_filled(plus, 6.0, theme::BUTTON_FILL.gamma_multiply(t));
+        let c = theme::lerp_color(theme::GREY, theme::WHITE, 0.6 + 0.4 * t);
+        p.rect_filled(Rect::from_center_size(plus.center(), Vec2::new(10.0, 1.4)), 0.7, c);
+        p.rect_filled(Rect::from_center_size(plus.center(), Vec2::new(1.4, 10.0)), 0.7, c);
+        if resp.on_hover_text(format!("New board ({}+N)", cmd_label())).clicked() {
+            actions.new_board = true;
+        }
+    });
 }
 
 /// How wide the tabs are: as they'd like, or with less room the widest ones narrower (not under
@@ -258,9 +311,7 @@ fn fit_widths(full: &[f32], room: f32) -> Vec<f32> {
 fn tab_row(ui: &mut egui::Ui, view: Rect, tabs: &[TabInfo], x_tex: &egui::TextureHandle, row: &mut TabRow, actions: &mut UiActions) {
     let ctx = ui.ctx().clone();
     let font = theme::rubik(TAB_TEXT);
-    let around = TAB_PAD * 3.0 + theme::X_SIZE.x;
-    let full: Vec<f32> =
-        tabs.iter().map(|t| (galley(&ctx, t.name.as_str(), font.clone(), theme::WHITE).size().x.min(TAB_NAME_MAX) + around).ceil()).collect();
+    let full: Vec<f32> = tabs.iter().map(|t| tab_width(&ctx, t)).collect();
     let widths = fit_widths(&full, view.width());
     // Where each one belongs (from the first one's left edge).
     let mut used = 0.0;
@@ -324,7 +375,7 @@ fn tab_row(ui: &mut egui::Ui, view: Rect, tabs: &[TabInfo], x_tex: &egui::Textur
             continue;
         }
         let body = ui.interact(rect, id, egui::Sense::click_and_drag());
-        let name = elide(&ctx, &t.name, font.clone(), w - around + 0.5);
+        let name = elide(&ctx, &t.name, font.clone(), w - tab_extras(t) + 0.5);
         let tab = board_tab(&mut ui, body, &name, t, Some(k) == held, x_tex);
         if tab.body.drag_started_by(egui::PointerButton::Primary) && tabs.len() > 1 {
             let grab = ctx.input(|i| i.pointer.press_origin()).map_or(0.0, |p| p.x - rect.left());
@@ -358,31 +409,48 @@ struct TabResponse {
     close: egui::Response,
 }
 
-/// "Sidebar/Tabs": the name and the close "x". Only the showing board's has a fill. Unsaved changes
-/// show a dot where the "x" is (the "x" comes back on hover).
+/// "TopBar/Tab", line style: the open board's has a lilac line under it, hovered ones a grey line
+/// and a light fill. A lilac dot before the name = that board is live, a white dot after it = unsaved
+/// changes. The "x" shows on the open one and on hover.
 fn board_tab(ui: &mut egui::Ui, body: egui::Response, name: &str, tab: &TabInfo, held: bool, x_tex: &egui::TextureHandle) -> TabResponse {
     let ctx = ui.ctx().clone();
     let rect = body.rect;
+    let inner = rect.shrink2(Vec2::new(1.0, 0.0)); // (2 apart, as drawn)
     let t = hover_t(&ctx, &body);
     // (On whole pixels, as it was drawn: it's so small that it would look soft.)
     let ppp = ctx.pixels_per_point();
     let size = (theme::X_SIZE * ppp).ceil() / ppp;
-    let at = Pos2::new(rect.right() - TAB_PAD - theme::X_SIZE.x, rect.center().y - size.y * 0.5);
+    let at = Pos2::new(rect.right() - TAB_PAD_R - X_BOX * 0.5, rect.center().y) - size * 0.5;
     let x_rect = Rect::from_min_size((at * ppp).round() / ppp, size);
-    let close = ui.interact(x_rect.expand(9.0), body.id.with("close"), egui::Sense::click());
+    let close = ui.interact(x_rect.expand(8.0), body.id.with("close"), egui::Sense::click());
 
     let p = ui.painter();
     if held {
-        p.rect_filled(rect, 0.0, theme::TAB_HELD); // (it's over the others)
+        p.rect_filled(inner, 0.0, theme::TAB_HELD); // (it's over the others)
     }
-    p.rect_filled(rect, 0.0, if tab.active { theme::TAB_ACTIVE } else { theme::BUTTON_FILL.gamma_multiply(t) });
-    let color = theme::lerp_color(theme::WHITE, Color32::WHITE, t);
+    p.rect_filled(inner, 0.0, theme::DARK_GREY.gamma_multiply(0.12 * t));
+    let line = Rect::from_min_max(Pos2::new(inner.left(), inner.bottom() - 2.0), inner.max);
+    if tab.active {
+        p.rect_filled(line, 0.0, theme::LILAC);
+    } else if t > 0.0 {
+        p.rect_filled(line, 0.0, theme::DARK_GREY.gamma_multiply(0.8 * t));
+    }
+    let mut x = rect.left() + TAB_PAD_L;
+    if tab.live {
+        p.circle_filled(Pos2::new(x + LIVE_DOT * 0.5, rect.center().y), LIVE_DOT * 0.5, theme::LIVE);
+        x += LIVE_DOT + TAB_GAP;
+    }
+    let color = if tab.active { theme::WHITE } else { theme::lerp_color(theme::GREY, theme::WHITE, t) };
     let g = galley(&ctx, name, theme::rubik(TAB_TEXT), color);
-    p.galley(Pos2::new(rect.left() + TAB_PAD, rect.center().y - g.size().y * 0.5), g, color);
-    if tab.dirty && !close.hovered() && !body.hovered() {
-        p.circle_filled(x_rect.center(), 3.2, theme::WHITE);
-    } else {
-        theme::paint_icon(p, x_tex, x_rect, theme::lerp_color(theme::WHITE, Color32::WHITE, hover_t(&ctx, &close)));
+    let name_w = g.size().x;
+    p.galley(Pos2::new(x, rect.center().y - g.size().y * 0.5), g, color);
+    x += name_w + TAB_GAP;
+    if tab.dirty {
+        p.circle_filled(Pos2::new(x + UNSAVED_DOT * 0.5, rect.center().y), UNSAVED_DOT * 0.5, theme::WHITE);
+    }
+    let shown = if tab.active { 1.0 } else { 0.6 * t }.max(hover_t(&ctx, &close));
+    if shown > 0.01 {
+        theme::paint_icon(p, x_tex, x_rect, theme::WHITE.gamma_multiply(shown));
     }
     TabResponse { body, close }
 }
@@ -474,6 +542,7 @@ mod tests {
             saving: false,
             path: None,
             team: true,
+            live: false,
         };
         let tabs = ["a", "b", "c", "d"].iter().enumerate().map(|(i, n)| tab(i, n)).collect();
         let mut ui = Clicks { ctx, time: 0.0, tabs, row: TabRow::default(), width: 600.0, clicked: None };

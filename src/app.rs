@@ -161,6 +161,8 @@ pub struct TabInfo {
     pub path: Option<PathBuf>,
     /// A teammate's online board (shown as a tab although it has no file).
     pub team: bool,
+    /// Its board is connected live right now.
+    pub live: bool,
 }
 
 /// Tab switch: darken for TAB_FADE_OUT, switch, lighten for TAB_FADE_IN (to TAB_FADE_DARK black).
@@ -3620,6 +3622,7 @@ impl App {
                     saving: d.save_rx.is_some(),
                     path: d.current_file.clone(),
                     team: d.team,
+                    live: d.online.as_ref().is_some_and(|o| o.link == Link::Live),
                 },
                 None => TabInfo {
                     slot: i,
@@ -3630,6 +3633,7 @@ impl App {
                     saving: self.is_saving(),
                     path: self.current_file.clone(),
                     team: self.team,
+                    live: self.online.as_ref().is_some_and(|o| o.link == Link::Live),
                 },
             })
             .collect()
