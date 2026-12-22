@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use egui::{Align2, Color32, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use egui::{Align2, Color32, Pos2, Rect, Stroke, Vec2};
 
 use crate::app::{App, Link, TabInfo};
 use crate::hud::{EDGE, panel};
@@ -192,8 +192,6 @@ fn badge(ui: &mut egui::Ui, dot: Color32, label: &str, lilac: bool, muted: bool)
     let p = ui.painter();
     let round = ITEM_H * 0.5;
     p.rect_filled(r, round, theme::ITEM_FILL);
-    let edge = if lilac { theme::LIVE.gamma_multiply(0.35) } else { theme::GREY.gamma_multiply(0.25) };
-    p.rect_stroke(r, round, Stroke::new(1.0, edge), StrokeKind::Inside);
     let c = Pos2::new(r.left() + 13.5, r.center().y);
     if lilac {
         for (radius, a) in [(7.0, 0.10), (5.2, 0.22)] {
