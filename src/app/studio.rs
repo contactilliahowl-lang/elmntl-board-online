@@ -24,12 +24,25 @@ pub struct Studio {
     pub guest: bool,
     /// Just invited: open the board when the list comes.
     open_first: bool,
+    /// This app's key for the studio, and whether the server knows it (`config::Joined`).
+    key: Option<String>,
+    member: bool,
     conn: Option<Conn>,
     retry_at: Option<Instant>,
     tries: u32,
 }
 
 impl Studio {
+    /// The code for the handshake, and the key to hand over: a member comes in with its own key; before
+    /// that (or on a server from before members), with the link, handing its key over.
+    pub(super) fn hello_codes(&self) -> (String, Option<String>) {
+        match &self.key {
+            Some(k) if !self.guest && !self.local && self.member => (k.clone(), None),
+            Some(k) if !self.guest && !self.local => (self.code.clone(), Some(k.clone())),
+            _ => (self.code.clone(), None),
+        }
+    }
+
     fn new(addr: String, code: String, local: bool) -> Studio {
         Studio {
             addr,
@@ -40,6 +53,8 @@ impl Studio {
             refused: false,
             guest: false,
             open_first: false,
+            key: None,
+            member: false,
             conn: None,
             retry_at: Some(Instant::now()),
             tries: 0,
@@ -79,19 +94,23 @@ pub struct LivePrompt {
 /// Where to connect for this studio, and the token when its server is on this PC.
 pub(super) fn target(addr: &str, code: &str) -> (Target, Option<String>) {
     match ServerConfig::load().filter(|c| c.code.eq_ignore_ascii_case(code)) {
-        Some(c) => (Target { addr: format!("127.0.0.1:{}", proto::port()), find: false }, Some(c.token)),
-        None => (Target { addr: addr.to_string(), find: true }, None),
+        Some(c) => (Target { addr: format!("127.0.0.1:{}", proto::port()), find: false, lan: None }, Some(c.token)),
+        None => (Target { addr: addr.to_string(), find: true, lan: None }, None),
     }
 }
 
 impl App {
     /// On launch.
     pub(super) fn load_studios(&mut self) {
-        self.studios = config::load_joined()
+        let mut list = config::load_joined();
+        if config::give_keys(&mut list) {
+            config::save_joined(&list);
+        }
+        self.studios = list
             .into_iter()
             .map(|j| {
                 let mut s = Studio::new(j.addr, j.code, false);
-                s.guest = j.guest;
+                (s.guest, s.key, s.member) = (j.guest, j.key, j.member);
                 s
             })
             .collect();
@@ -133,15 +152,18 @@ impl App {
         for i in 0..self.studios.len() {
             let s = &self.studios[i];
             if s.conn.is_none() && !s.refused && s.retry_at.is_some_and(|t| Instant::now() >= t) {
-                let (target, token) = target(&s.addr, &s.code);
+                let (mut target, token) = target(&s.addr, &s.code);
+                target.lan = Some(s.code.clone());
+                let (code, member) = s.hello_codes();
                 let hello = Msg::Hello {
                     version: proto::VERSION,
-                    code: s.code.clone(),
+                    code,
                     name: self.profile.name.clone(),
                     local_token: token,
                     open: None,
                     feats: proto::FEATS,
                     look: self.profile.look(),
+                    member,
                 };
                 let conn = Conn::connect(target, hello, self.waker());
                 let s = &mut self.studios[i];
@@ -176,8 +198,16 @@ impl App {
                 self.share = None;
                 self.set_status(format!("Couldn't share: {reason}"));
             }
+            Event::Msg(Msg::Member { code }) => self.member_ok(i, code),
             Event::Refused { mut reason, kind } => {
                 log::info!("online: the studio said no ({kind:?}): {reason}");
+                // Its own key isn't known there (any more): once more with the studio link (and the key).
+                if kind == RefuseKind::Code && std::mem::take(&mut s.member) {
+                    s.conn = None;
+                    s.retry_at = Some(Instant::now());
+                    self.save_member(i);
+                    return;
+                }
                 if s.guest && kind == RefuseKind::Code {
                     reason = "This board's invite link doesn't work any more: ask for a new one.".into();
                 }
@@ -206,6 +236,35 @@ impl App {
                 self.wake_in(d);
             }
             _ => {}
+        }
+    }
+
+    /// The server knows this app's key: in with it from now on. `code`: the studio link's code now (members
+    /// learn a new link by themselves).
+    fn member_ok(&mut self, i: usize, code: String) {
+        let s = &mut self.studios[i];
+        if s.key.is_none() || s.guest || s.local {
+            return;
+        }
+        let new_code = (8..=32).contains(&code.len()) && code.chars().all(|c| c.is_ascii_alphanumeric()) && !code.eq_ignore_ascii_case(&s.code);
+        if s.member && !new_code {
+            return;
+        }
+        if new_code {
+            log::info!("online: the studio has a new link (this app is a member: it knows it)");
+            s.code = code;
+        }
+        s.member = true;
+        self.save_member(i);
+    }
+
+    /// Write a studio's key state (and its link's code) to studios.json.
+    fn save_member(&self, i: usize) {
+        let s = &self.studios[i];
+        let mut list = config::load_joined();
+        if let Some(j) = list.iter_mut().find(|j| j.key.is_some() && j.key == s.key) {
+            (j.member, j.code) = (s.member, s.code.clone());
+            config::save_joined(&list);
         }
     }
 
@@ -281,10 +340,15 @@ impl App {
             return;
         }
         let mut list = config::load_joined();
-        config::join(&mut list, Joined { addr: addr.clone(), code: code.clone(), guest: false });
+        config::join(&mut list, Joined::new(addr.clone(), code.clone(), false));
+        config::give_keys(&mut list);
         config::save_joined(&list);
         self.studios.retain(|s| s.local || list.iter().any(|j| j.addr == s.addr && j.code == s.code && (j.addr != addr || j.code != code)));
-        self.studios.push(Studio::new(addr, code, false));
+        let mut s = Studio::new(addr, code, false);
+        if let Some(j) = list.last() {
+            (s.key, s.member) = (j.key.clone(), j.member);
+        }
+        self.studios.push(s);
         self.file_menu_open = true;
         self.set_status("Connecting to the studio...");
     }
@@ -301,7 +365,7 @@ impl App {
             return;
         }
         let mut list = config::load_joined();
-        config::join(&mut list, Joined { addr: addr.clone(), code: code.clone(), guest: true });
+        config::join(&mut list, Joined::new(addr.clone(), code.clone(), true));
         config::save_joined(&list);
         self.studios.retain(|s| s.local || list.iter().any(|j| j.addr == s.addr && j.code == s.code));
         let mut s = Studio::new(addr, code, false);

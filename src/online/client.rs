@@ -47,6 +47,8 @@ pub enum UploadSrc {
 pub struct Target {
     pub addr: String,
     pub find: bool,
+    /// The studio link's code for the search in the local network (when the handshake uses a member's key).
+    pub lan: Option<String>,
 }
 
 struct Download {
@@ -166,6 +168,7 @@ fn open(target: &Target, hello: &Msg) -> Result<(TcpStream, super::crypto::Ciphe
         Msg::Hello { code, .. } => code.as_str(),
         _ => "",
     };
+    let lan = target.lan.as_deref().unwrap_or(code);
     let (tx, rx) = crossbeam_channel::unbounded::<Result<TcpStream, (io::ErrorKind, String)>>();
     {
         let (tx, a) = (tx.clone(), target.addr.clone());
@@ -173,9 +176,9 @@ fn open(target: &Target, hello: &Msg) -> Result<(TcpStream, super::crypto::Ciphe
             let _ = tx.send(dial(&a));
         });
     }
-    if target.find && !code.is_empty() {
+    if target.find && !lan.is_empty() {
         let port = target.addr.rsplit_once(':').and_then(|(_, p)| p.parse().ok()).unwrap_or(proto::DEFAULT_PORT);
-        let (tx, code) = (tx.clone(), code.to_string());
+        let (tx, code) = (tx.clone(), lan.to_string());
         std::thread::spawn(move || {
             // (Says nothing when there's no server here: the other try explains why.)
             if let Some(a) = super::net::find_on_lan(&code, port, Duration::from_secs(4))
@@ -406,8 +409,24 @@ mod tests {
                 open: open.map(str::to_string),
                 feats: proto::FEATS,
                 look: Default::default(),
+                member: None,
             };
-            Conn::connect(Target { addr: format!("127.0.0.1:{}", self.port), find: false }, hello, Arc::new(|| {}))
+            Conn::connect(Target { addr: format!("127.0.0.1:{}", self.port), find: false, lan: None }, hello, Arc::new(|| {}))
+        }
+
+        /// An app with its own key: `code` for the handshake (the link's, or the key), `member` to hand it over.
+        fn conn_member(&self, name: &str, open: Option<&str>, code: &str, member: Option<&str>) -> Conn {
+            let hello = Msg::Hello {
+                version: proto::VERSION,
+                code: code.into(),
+                name: name.into(),
+                local_token: None,
+                open: open.map(str::to_string),
+                feats: proto::FEATS,
+                look: Default::default(),
+                member: member.map(str::to_string),
+            };
+            Conn::connect(Target { addr: format!("127.0.0.1:{}", self.port), find: false, lan: None }, hello, Arc::new(|| {}))
         }
 
         /// A new board, made from the lobby like the app does.
@@ -576,6 +595,56 @@ mod tests {
     }
 
     #[test]
+    fn members_have_their_own_key() {
+        let mut s = Studio::new();
+        let a = s.board("A");
+        let (key, other) = ("MEMBERKEY23456789ABC", "OTHERKEY23456789ABCD");
+        let srv = |s: &Studio| s.srv.as_ref().unwrap().status();
+        // Comes with the studio link and hands over its key: a member, told the link's code.
+        let m = s.conn_member("Mia", None, CODE, Some(key));
+        let Msg::Member { code } = msg(&m, |m| matches!(m, Msg::Member { .. })) else { unreachable!() };
+        assert_eq!(code, CODE);
+        let old = s.conn_member("Old", None, CODE, None); // (an app from before members)
+        msg(&old, |m| matches!(m, Msg::Boards { .. }));
+        let wait = |s: &Studio, f: &dyn Fn(&server::Status) -> bool| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !f(&srv(s)) {
+                assert!(Instant::now() < end, "{:?}", srv(s).members);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait(&s, &|st| st.members.len() == 2);
+        let mia = srv(&s).members.iter().find(|x| x.name == "Mia").cloned().unwrap();
+        assert!(mia.online && mia.kind == server::MemberKind::Member);
+        assert_eq!(srv(&s).members.iter().find(|x| x.name == "Old").map(|x| x.kind), Some(server::MemberKind::Older));
+        // Its own key opens the door too; the studio link is reset: members stay (and learn the new code), others go.
+        let k = s.conn_member("Mia", Some(&a), key, None);
+        msg(&k, |m| matches!(m, Msg::Welcome { .. }));
+        s.srv.as_ref().unwrap().set_code("NEWCODE234".into());
+        assert_eq!(refusal(&old), RefuseKind::Code);
+        let Msg::Member { code } = msg(&m, |m| matches!(m, Msg::Member { .. })) else { unreachable!() };
+        assert_eq!(code, "NEWCODE234");
+        // ... also after a restart (the test server has the first link again then).
+        s.stop();
+        s.start();
+        let k = s.conn_member("Mia", Some(&a), key, None);
+        msg(&k, |m| matches!(m, Msg::Welcome { .. }));
+        let o = s.conn_member("Otto", None, CODE, Some(other));
+        msg(&o, |m| matches!(m, Msg::Member { .. }));
+        // Removed: sent away, the key doesn't open the door, nor does handing it over again with the link.
+        wait(&s, &|st| st.members.iter().any(|x| x.name == "Mia" && x.online));
+        s.srv.as_ref().unwrap().remove_member(&mia.id);
+        assert_eq!(refusal(&k), RefuseKind::Code);
+        assert_eq!(refusal(&s.conn_member("Mia", None, key, None)), RefuseKind::Code);
+        let again = s.conn_member("Mia", None, CODE, Some(key));
+        let Event::Refused { reason, .. } = event(&again, |e| matches!(e, Event::Refused { .. })) else { unreachable!() };
+        assert!(reason.contains("removed"), "{reason}");
+        wait(&s, &|st| st.members.iter().all(|x| x.name != "Mia"));
+        let o2 = s.conn_member("Otto", None, other, None); // (the others are fine)
+        msg(&o2, |m| matches!(m, Msg::Boards { .. }));
+    }
+
+    #[test]
     fn looks_reach_everyone() {
         let s = Studio::new();
         let board = s.board("Finals");
@@ -588,8 +657,9 @@ mod tests {
             open: Some(board.clone()),
             feats: proto::FEAT_FILES,
             look: Default::default(),
+            member: None,
         };
-        let old = Conn::connect(Target { addr: format!("127.0.0.1:{}", s.port), find: false }, hello, Arc::new(|| {}));
+        let old = Conn::connect(Target { addr: format!("127.0.0.1:{}", s.port), find: false, lan: None }, hello, Arc::new(|| {}));
         msg(&old, |m| matches!(m, Msg::Welcome { .. }));
         let (max, _, _) = s.open("Max", false, &board);
         let look = proto::Look { color: Some([1, 2, 3]), skin: Some("spark".into()) };
@@ -737,8 +807,8 @@ mod tests {
         let crop = Some([0.25, 0.0, 1.0, 0.5]);
         anna.send(&ops(1, vec![ItemRec { crop, ..item(1, Some(&key)) }]));
         msg(&anna, |m| matches!(m, Msg::Ack { seq: 1 }));
-        let hello = Msg::Hello { version: proto::VERSION, code: CODE.into(), name: "Old".into(), local_token: None, open: Some(board.clone()), feats: proto::FEAT_FILES, look: Default::default() };
-        let old = Conn::connect(Target { addr: format!("127.0.0.1:{}", s.port), find: false }, hello, Arc::new(|| {}));
+        let hello = Msg::Hello { version: proto::VERSION, code: CODE.into(), name: "Old".into(), local_token: None, open: Some(board.clone()), feats: proto::FEAT_FILES, look: Default::default(), member: None };
+        let old = Conn::connect(Target { addr: format!("127.0.0.1:{}", s.port), find: false, lan: None }, hello, Arc::new(|| {}));
         msg(&old, |m| matches!(m, Msg::Welcome { .. }));
         old.send(&ops(1, vec![ItemRec { x: 50.0, ..item(1, Some(&key)) }]));
         msg(&anna, |m| matches!(m, Msg::Remote { upserts, .. } if upserts[0].x == 50.0 && upserts[0].crop == crop));
@@ -757,8 +827,8 @@ mod tests {
         let line = ItemRec { stroke: stroke.clone(), ..item(1, None) };
         anna.send(&ops(1, vec![line.clone()]));
         msg(&anna, |m| matches!(m, Msg::Ack { seq: 1 }));
-        let hello = |name: &str, feats| Msg::Hello { version: proto::VERSION, code: CODE.into(), name: name.into(), local_token: None, open: Some(board.clone()), feats, look: Default::default() };
-        let target = || Target { addr: format!("127.0.0.1:{}", s.port), find: false };
+        let hello = |name: &str, feats| Msg::Hello { version: proto::VERSION, code: CODE.into(), name: name.into(), local_token: None, open: Some(board.clone()), feats, look: Default::default(), member: None };
+        let target = || Target { addr: format!("127.0.0.1:{}", s.port), find: false, lan: None };
         let old = Conn::connect(target(), hello("Old", proto::FEAT_FILES | proto::FEAT_CROP), Arc::new(|| {}));
         msg(&old, |m| matches!(m, Msg::Welcome { items, .. } if items.is_empty()));
         let new = Conn::connect(target(), hello("Max", proto::FEATS), Arc::new(|| {}));
@@ -814,8 +884,8 @@ mod tests {
 
         // An app from before this feature is on the board too.
         let hello =
-            Msg::Hello { version: proto::VERSION, code: CODE.into(), name: "Old".into(), local_token: None, open: Some(board.clone()), feats: 0, look: Default::default() };
-        let old = Conn::connect(Target { addr: format!("127.0.0.1:{}", s.port), find: false }, hello, Arc::new(|| {}));
+            Msg::Hello { version: proto::VERSION, code: CODE.into(), name: "Old".into(), local_token: None, open: Some(board.clone()), feats: 0, look: Default::default(), member: None };
+        let old = Conn::connect(Target { addr: format!("127.0.0.1:{}", s.port), find: false, lan: None }, hello, Arc::new(|| {}));
         msg(&old, |m| matches!(m, Msg::Welcome { .. }));
         host.send(&Msg::CleanFiles { key: None });
         msg(&host, |m| matches!(m, Msg::Cleaned { files: 1, bytes: 70_000, busy: 0 }));

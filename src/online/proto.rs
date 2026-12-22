@@ -31,7 +31,9 @@ pub const VERSION: u32 = 3;
 /// 32: `Timeout` / `TimedOut`: a teammate can't change the board for a while.
 /// 64: links on pictures (`ItemRec::links`): kept by the server when an app without it moves one.
 /// 128: `MakeInvite` / `Invite`: a link to just one board (its own code, `server::Gate`).
-pub const FEATS: u32 = FEAT_FILES | FEAT_CROP | FEAT_LOOKS | FEAT_DRAW | FEAT_COMMENT | FEAT_TIMEOUT | FEAT_LINKS | FEAT_INVITES;
+/// 256: members (`Hello::member`, `Member`): each app has its own key for the studio, so the host sees who's in
+/// and can remove someone.
+pub const FEATS: u32 = FEAT_FILES | FEAT_CROP | FEAT_LOOKS | FEAT_DRAW | FEAT_COMMENT | FEAT_TIMEOUT | FEAT_LINKS | FEAT_INVITES | FEAT_MEMBERS;
 pub const FEAT_FILES: u32 = 1;
 pub const FEAT_CROP: u32 = 2;
 pub const FEAT_LOOKS: u32 = 4;
@@ -40,6 +42,7 @@ pub const FEAT_COMMENT: u32 = 16;
 pub const FEAT_TIMEOUT: u32 = 32;
 pub const FEAT_LINKS: u32 = 64;
 pub const FEAT_INVITES: u32 = 128;
+pub const FEAT_MEMBERS: u32 = 256;
 /// The web page an invite link opens (it hands the rest of the link to the app):
 /// `<JOIN_PAGE>#<address>/<code>`. The part after # never leaves the browser.
 pub const JOIN_PAGE: &str = "https://contactilliahowl-lang.github.io/elmntl-board-online/join/";
@@ -190,6 +193,10 @@ pub enum Msg {
         feats: u32,
         #[serde(default)]
         look: Look,
+        /// Came in with the studio link: the key this app made for the studio (`FEAT_MEMBERS`). Once the
+        /// server answered `Member`, the app comes in with that key instead of the link.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        member: Option<String>,
     },
     /// I changed my name, colour or cursor.
     Me { name: String, look: Look },
@@ -250,6 +257,9 @@ pub enum Msg {
     CreateFailed { reason: String },
     /// This board's own code (`MakeInvite`).
     Invite { code: String },
+    /// The server knows this app's key (`Hello::member`): come in with it from now on. `code` = the studio
+    /// link's code now (it changes when the host resets the link; members keep coming in).
+    Member { code: String },
     Welcome {
         peer: u32,
         board: String,
@@ -435,6 +445,11 @@ pub fn link(addr: &str, code: &str) -> String {
 
 /// A link to one board: the web page's (`invite_link`), or the one it hands to the app,
 /// `elmntl://board/<address>/<code>`. Studio links never look like these.
+/// A key an app made for a studio (`Hello::member`).
+pub fn valid_member_key(k: &str) -> bool {
+    (16..=40).contains(&k.len()) && k.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
 pub fn parse_invite(s: &str) -> Option<(String, String)> {
     let s = s.trim();
     let rest = match s.strip_prefix("elmntl://board/") {

@@ -176,6 +176,8 @@ enum Confirm {
     /// `empty`: nothing is on the board, so all its files go.
     Clean { id: String, name: String, bytes: u64, empty: bool },
     ResetLink,
+    /// Someone in the Members list (`server::MemberStatus`).
+    Remove { id: String, name: String, kind: server::MemberKind, board: Option<String> },
     Quit,
 }
 
@@ -208,6 +210,10 @@ struct ServerApp {
     copied: Option<Instant>,
     /// The archived boards are unfolded.
     archive_open: bool,
+    /// The Members list is showing (not the boards).
+    members_open: bool,
+    /// Removing someone also makes a new studio link.
+    remove_new_link: bool,
 }
 
 impl ServerApp {
@@ -239,6 +245,8 @@ impl ServerApp {
             web_name: None,
             copied: None,
             archive_open: false,
+            members_open: false,
+            remove_new_link: true,
         }
     }
 
@@ -344,6 +352,14 @@ impl ServerApp {
                     Run::Up(s) if what == "clean-now" => s.clean(&b.id),
                     _ => self.confirm = Some(Confirm::Clean { id: b.id.clone(), name: b.name.clone(), bytes: b.unused, empty: b.files == 0 }),
                 }
+            }
+            // (members|remove: the Members list, and asking to remove the first one that can be.)
+            self.members_open |= what == "members" || what == "remove";
+            if what == "remove"
+                && self.confirm.is_none()
+                && let Some(m) = self.status.members.iter().find(|m| m.kind != server::MemberKind::ThisPc)
+            {
+                self.confirm = Some(Confirm::Remove { id: m.id.clone(), name: m.name.clone(), kind: m.kind, board: m.board.clone() });
             }
             if what == "delete"
                 && self.confirm.is_none()
@@ -582,8 +598,28 @@ impl ServerApp {
         }
 
         ui.add_space(6.0);
-        ui.label(text("Boards", 13.0, theme::GREY));
+        // Boards | Members: one list at a time.
+        ui.horizontal(|ui| {
+            let shared = self.status.boards.iter().filter(|b| !b.archived).count();
+            if tab_button(ui, &format!("Boards ({shared})"), !self.members_open).clicked() {
+                self.members_open = false;
+            }
+            let on = self.status.members.iter().filter(|m| m.online).count();
+            if tab_button(ui, &format!("Members ({on} online)"), self.members_open).on_hover_text("Who's in the studio, and who's connected now").clicked() {
+                self.members_open = true;
+            }
+        });
         let list_h = (ui.available_height() - 104.0).max(60.0);
+        if self.members_open {
+            egui::ScrollArea::vertical().id_salt("members").max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                if self.status.members.is_empty() {
+                    ui.label(text("Nobody yet. Teammates show up here once their app (V0.8.15 or newer) connects.", 14.0, theme::WHITE));
+                }
+                for m in self.status.members.clone() {
+                    self.draw_member(ui, &m);
+                }
+            });
+        } else {
         egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
             if self.status.boards.is_empty() && matches!(self.run, Run::Up(_)) {
                 ui.label(text("None yet. In ELMNTL Board Online, open a board and choose File > Share online.", 14.0, theme::WHITE));
@@ -606,6 +642,7 @@ impl ServerApp {
                 }
             }
         });
+        }
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 12.0;
@@ -663,6 +700,65 @@ impl ServerApp {
                 });
             });
         });
+    }
+
+    /// One line of the Members list: who, where or when last, and Remove.
+    fn draw_member(&mut self, ui: &mut egui::Ui, m: &server::MemberStatus) {
+        use server::MemberKind::*;
+        let size = Vec2::new(ui.available_width(), 30.0);
+        ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.set_min_height(30.0);
+            ui.add_space(10.0);
+            if m.kind != ThisPc && matches!(self.run, Run::Up(_)) {
+                let tip = match m.kind {
+                    Guest => "Stop this board's invite link (everyone who came with it leaves)",
+                    _ => "Disconnect them, and they can't come in again",
+                };
+                if bar_button(ui, "Remove", false).on_hover_text(tip).clicked() {
+                    self.remove_new_link = m.kind != Guest;
+                    self.confirm = Some(Confirm::Remove { id: m.id.clone(), name: m.name.clone(), kind: m.kind, board: m.board.clone() });
+                }
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(12.0, 28.0), egui::Sense::hover());
+                let dot = if m.online { theme::LILAC } else { theme::GREY.gamma_multiply(0.5) };
+                ui.painter().circle_filled(r.center(), 4.0, dot);
+                let color = if m.online { theme::WHITE } else { theme::GREY };
+                ui.add(egui::Label::new(text(m.name.as_str(), 15.0, color)).truncate());
+                let place = match m.board.as_deref() {
+                    Some("") => "online".to_string(),
+                    Some(b) => format!("on \"{b}\""),
+                    None => format!("last here {}", ago(m.last)),
+                };
+                let what = match m.kind {
+                    Member => place,
+                    ThisPc => format!("this PC, {place}"),
+                    Guest => format!("guest, invited to {}", m.board.as_deref().map_or("a board".to_string(), |b| format!("\"{b}\""))),
+                    Older => format!("{place}, older app"),
+                };
+                let tip = match m.kind {
+                    Older => "Their app is from before the members list: it shows only while it's connected. Once it's updated it's a member",
+                    Guest => "Came with one board's invite link: sees only that board",
+                    _ => "",
+                };
+                let l = ui.add(egui::Label::new(text(what, 13.0, if m.online { theme::LILAC } else { theme::GREY })).truncate());
+                if !tip.is_empty() {
+                    l.on_hover_text(tip);
+                }
+            });
+        });
+    }
+
+    /// The studio gets a new link (the old one stops working).
+    fn reset_link(&mut self) {
+        if let Some(cfg) = &mut self.cfg {
+            cfg.code = crate::online::random_code();
+            cfg.save();
+            if let Run::Up(s) = &self.run {
+                s.set_code(cfg.code.clone());
+            }
+            log::info!("server: the link was reset");
+        }
     }
 
     /// One line of the list: the buttons on the right, the rest gets the space that's left.
@@ -755,8 +851,24 @@ impl ServerApp {
             ),
             Confirm::ResetLink => (
                 "Make a new studio link?".to_string(),
-                "The old link stops working and everyone is disconnected until they get the new one.".to_string(),
+                "The old link stops working. Members stay in and get the new one by themselves; apps older than \
+                 V0.8.15 and anyone new need the new link."
+                    .to_string(),
                 "Reset link",
+            ),
+            Confirm::Remove { name, kind, board, .. } => (
+                format!("Remove {name}?"),
+                match kind {
+                    server::MemberKind::Guest => format!(
+                        "The invite link to {} stops working, and everyone who came with it is disconnected.",
+                        board.as_deref().map_or("their board".to_string(), |b| format!("\"{b}\""))
+                    ),
+                    server::MemberKind::Older => {
+                        "They're disconnected. Their app is older than V0.8.15, so only a new studio link keeps them out.".to_string()
+                    }
+                    _ => "They're disconnected, and their app can't come in again.".to_string(),
+                },
+                "Remove",
             ),
             Confirm::Quit => (
                 "Quit the server?".to_string(),
@@ -770,8 +882,16 @@ impl ServerApp {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
             ui.label(text(title, 17.0, theme::WHITE));
             ui.label(text(body, 14.0, theme::GREY));
+            if matches!(c, Confirm::Remove { kind: server::MemberKind::Member | server::MemberKind::Older, .. }) {
+                ui.checkbox(&mut self.remove_new_link, text("Also make a new studio link", 14.0, theme::WHITE));
+                ui.label(text(
+                    "Then nobody can join with the old link, not even on another PC. Members stay in and get the new link by themselves.",
+                    13.0,
+                    theme::GREY,
+                ));
+            }
             ui.horizontal(|ui| {
-                let delete = matches!(c, Confirm::Delete { .. } | Confirm::Clean { empty: true, .. });
+                let delete = matches!(c, Confirm::Delete { .. } | Confirm::Clean { empty: true, .. } | Confirm::Remove { .. });
                 if (if delete { danger_button(ui, yes) } else { bar_button(ui, yes, true) }).clicked() {
                     answer = Some(true);
                 }
@@ -788,14 +908,11 @@ impl ServerApp {
             (Confirm::StopSharing { id, .. }, Run::Up(s)) => s.set_shared(&id, false),
             (Confirm::Delete { id, .. }, Run::Up(s)) => s.delete(&id),
             (Confirm::Clean { id, .. }, Run::Up(s)) => s.clean(&id),
-            (Confirm::ResetLink, _) => {
-                if let Some(cfg) = &mut self.cfg {
-                    cfg.code = crate::online::random_code();
-                    cfg.save();
-                    if let Run::Up(s) = &self.run {
-                        s.set_code(cfg.code.clone());
-                    }
-                    log::info!("server: the link was reset");
+            (Confirm::ResetLink, _) => self.reset_link(),
+            (Confirm::Remove { id, kind, .. }, Run::Up(s)) => {
+                s.remove_member(&id);
+                if self.remove_new_link && kind != server::MemberKind::Guest {
+                    self.reset_link();
                 }
             }
             (Confirm::Quit, _) => self.quit = true,
@@ -854,6 +971,33 @@ fn clean_web_name(s: &str) -> Option<String> {
         && !s.ends_with(['.', '-'])
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
     ok.then_some(s)
+}
+
+/// "3 days ago" (`secs`: since 1970).
+fn ago(secs: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let s = now.saturating_sub(secs);
+    match s {
+        _ if secs == 0 => "a while ago".into(),
+        0..120 => "just now".into(),
+        120..7200 => format!("{} minutes ago", s / 60),
+        7200..86_400 => format!("{} hours ago", s / 3600),
+        86_400..172_800 => "yesterday".into(),
+        _ => format!("{} days ago", s / 86_400),
+    }
+}
+
+/// A tab over the list: lilac underline when it's the one showing.
+fn tab_button(ui: &mut egui::Ui, label: &str, on: bool) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(label.to_string(), theme::rubik(13.0), if on { theme::WHITE } else { theme::GREY });
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 16.0, 24.0), egui::Sense::click());
+    let color = if on || resp.hovered() { theme::WHITE } else { theme::GREY };
+    let g = ui.painter().layout_no_wrap(label.to_string(), theme::rubik(13.0), color);
+    ui.painter().galley(egui::Pos2::new(r.left() + 8.0, r.center().y - g.size().y * 0.5 - 2.0), g, color);
+    if on {
+        ui.painter().hline(r.left() + 8.0..=r.right() - 8.0, r.bottom() - 2.0, Stroke::new(2.0, theme::LILAC));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn text(s: impl Into<String>, size: f32, color: Color32) -> RichText {

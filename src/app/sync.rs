@@ -525,7 +525,11 @@ impl App {
         if let Some(s) = self.studios.iter().find(|s| s.boards.iter().any(|b| b.id == on.board_id)) {
             (on.addr, on.code) = (s.addr.clone(), s.code.clone());
         }
-        let (target, token) = studio::target(&on.addr, &on.code);
+        // (A member comes in with its own key.)
+        let studio = self.studios.iter().find(|s| s.addr == on.addr && s.code.eq_ignore_ascii_case(&on.code));
+        let (code, member) = studio.map_or_else(|| (on.code.clone(), None), |s| s.hello_codes());
+        let (mut target, token) = studio::target(&on.addr, &on.code);
+        target.lan = Some(on.code.clone());
         on.local = token.is_some();
         on.auto = true;
         on.by_choice = false;
@@ -534,12 +538,13 @@ impl App {
         on.me_sent = (self.profile.name.clone(), self.profile.look());
         let hello = Msg::Hello {
             version: proto::VERSION,
-            code: on.code.clone(),
+            code,
             name: self.profile.name.clone(),
             local_token: token,
             open: Some(on.board_id.clone()),
             feats: proto::FEATS,
             look: self.profile.look(),
+            member,
         };
         on.conn = Some(Conn::connect(target, hello, self.waker()));
     }

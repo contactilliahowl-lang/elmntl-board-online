@@ -56,6 +56,10 @@ const MAX_NOTE_BYTES: usize = 64 * 1024;
 const MAX_STROKE_COORDS: usize = 100_000;
 /// Boards with their own invite code (one each).
 const MAX_INVITES: usize = 1000;
+/// Members a studio remembers, and removed keys it keeps saying no to.
+const MAX_MEMBERS: usize = 500;
+const MAX_REMOVED: usize = 1000;
+const REMOVED: &str = "You were removed from this studio.";
 
 pub struct Options {
     /// The folder with one folder per board.
@@ -91,6 +95,8 @@ pub struct BoardStatus {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
     pub boards: Vec<BoardStatus>,
+    /// Who's in the studio: members (their apps have a key), and who's connected without one.
+    pub members: Vec<MemberStatus>,
     /// Boards open right now, counted once per person and board.
     pub open: usize,
     pub error: Option<String>,
@@ -143,7 +149,12 @@ impl Server {
         let _ = self.tx.send(Ev::Delete(id.to_string()));
     }
 
-    /// Reset link: from now on only the new code works; everyone is disconnected.
+    /// Send someone away for good (`MemberStatus::id`). A member's key stops working.
+    pub fn remove_member(&self, id: &str) {
+        let _ = self.tx.send(Ev::Remove(id.to_string()));
+    }
+
+    /// Reset link: from now on only the new code works; everyone without their own key is disconnected.
     pub fn set_code(&self, code: String) {
         *self.code.lock().unwrap() = code;
         let _ = self.tx.send(Ev::CodeReset);
@@ -159,6 +170,8 @@ pub fn start(o: Options) -> io::Result<Server> {
     let stop = Arc::new(AtomicBool::new(false));
     let code = Arc::new(Mutex::new(o.code));
     let invites = Arc::new(Mutex::new(load_invites(&o.root)));
+    let saved = load_members(&o.root);
+    let gate_members = Arc::new(Mutex::new(saved.members.iter().map(|m| (m.key.clone(), m.psk)).collect::<Vec<_>>()));
     let status = Arc::new(Mutex::new(Status::default()));
     // Bounded: a fast uploader waits for the disk instead of filling the memory.
     let (tx, rx) = crossbeam_channel::bounded::<Ev>(256);
@@ -222,6 +235,10 @@ pub fn start(o: Options) -> io::Result<Server> {
         changed: o.changed,
         boards_sent: Vec::new(),
         invites: invites.clone(),
+        members: saved.members,
+        removed: saved.removed,
+        gate_members: gate_members.clone(),
+        code: code.clone(),
         error: None,
         problem: None,
         keep_deleted: o.keep_deleted,
@@ -242,6 +259,7 @@ pub fn start(o: Options) -> io::Result<Server> {
         let gate = Arc::new(Gate {
             code: code.clone(),
             invites,
+            members: gate_members,
             token: o.token,
             wrong: Mutex::default(),
             greeting: AtomicUsize::new(0),
@@ -286,6 +304,8 @@ struct Gate {
     code: Arc<Mutex<String>>,
     /// Codes that open just one board (`Msg::MakeInvite`); the core thread changes them.
     invites: Arc<Mutex<Vec<Invite>>>,
+    /// Members' keys (and what they make in the handshake); the core thread changes them.
+    members: Arc<Mutex<Vec<(String, [u8; 32])>>>,
     token: String,
     /// Wrong codes per address: how many in a row, and when the last one was.
     wrong: Mutex<HashMap<IpAddr, (u32, Instant)>>,
@@ -369,6 +389,75 @@ fn load_invites(root: &Path) -> Vec<Invite> {
     saved.into_iter().filter(fine).take(MAX_INVITES).map(|s| Invite { psk: super::crypto::stretch_code(&s.code), board: s.board, code: s.code }).collect()
 }
 
+/// Someone whose app has its own key for the studio (`Hello::member`).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Member {
+    key: String,
+    name: String,
+    /// Seconds since 1970: the first and the last time here.
+    first: u64,
+    last: u64,
+    #[serde(skip)]
+    psk: [u8; 32],
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct SavedMembers {
+    members: Vec<Member>,
+    #[serde(default)]
+    removed: Vec<String>,
+}
+
+/// One line of the server window's list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemberStatus {
+    /// For `Server::remove_member`.
+    pub id: String,
+    pub name: String,
+    pub kind: MemberKind,
+    pub online: bool,
+    /// Where they are now ("Moodboard", or "" in the list of boards).
+    pub board: Option<String>,
+    /// Seconds since 1970 (members only).
+    pub last: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MemberKind {
+    Member,
+    /// The app on the server's own PC.
+    ThisPc,
+    /// Came with one board's invite link.
+    Guest,
+    /// An app from before members (0.8.15): no key, known only while connected.
+    Older,
+}
+
+fn members_file(root: &Path) -> PathBuf {
+    root.join("members.json")
+}
+
+fn load_members(root: &Path) -> SavedMembers {
+    let mut s: SavedMembers = std::fs::read(members_file(root)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    s.members.retain(|m| proto::valid_member_key(&m.key));
+    s.members.truncate(MAX_MEMBERS);
+    for m in &mut s.members {
+        m.name = clean_name(&m.name);
+        m.psk = super::crypto::stretch_code(&m.key);
+    }
+    s.removed.retain(|k| proto::valid_member_key(k));
+    s.removed.truncate(MAX_REMOVED);
+    s
+}
+
+fn member_id(key: &str) -> String {
+    blake3::hash(key.as_bytes()).to_hex()[..16].to_string()
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 /// The boards someone sees in the lobby: a guest only theirs.
 fn seen_by(all: &[BoardInfo], guest: Option<&str>) -> Vec<BoardInfo> {
     match guest {
@@ -378,7 +467,8 @@ fn seen_by(all: &[BoardInfo], guest: Option<&str>) -> Vec<BoardInfo> {
 }
 
 enum Ev {
-    Join { name: String, look: proto::Look, local: bool, feats: u32, open: Option<String>, guest: Option<String>, out: Outbox, stream: TcpStream, reply: Sender<Option<u32>> },
+    /// `member`: their app's key, and what it makes in the handshake.
+    Join { name: String, look: proto::Look, local: bool, feats: u32, open: Option<String>, guest: Option<String>, member: Option<(String, [u8; 32])>, out: Outbox, stream: TcpStream, reply: Sender<Option<u32>> },
     Msg(u32, Msg),
     Chunk(u32, String, u64, Vec<u8>),
     Left(u32),
@@ -390,6 +480,7 @@ enum Ev {
     Delete(String),
     Clean(String),
     CodeReset,
+    Remove(String),
 }
 
 /// One connection: ELM4 encrypted handshake, check its Hello, join it, then pass everything to the core.
@@ -404,7 +495,11 @@ fn handle(mut stream: TcpStream, tx: Sender<Ev>, gate: Arc<Gate>) {
 
     let cur_code = gate.code.lock().unwrap().clone();
     let invites = gate.invites.lock().unwrap().clone();
-    let psks: Vec<[u8; 32]> = std::iter::once(super::crypto::stretch_code(&cur_code)).chain(invites.iter().map(|i| i.psk)).collect();
+    let members = gate.members.lock().unwrap().clone();
+    let psks: Vec<[u8; 32]> = std::iter::once(super::crypto::stretch_code(&cur_code))
+        .chain(invites.iter().map(|i| i.psk))
+        .chain(members.iter().map(|m| m.1))
+        .collect();
     let (mut cr, mut cw, which) = match super::crypto::server_handshake(
         &mut stream,
         &psks,
@@ -428,15 +523,25 @@ fn handle(mut stream: TcpStream, tx: Sender<Ev>, gate: Arc<Gate>) {
 
     let hello = cr.read_frame_max(&mut stream, proto::MAX_HELLO);
     drop(greeting_guard);
-    let Ok(Frame::Msg(Msg::Hello { version, code, name, local_token, open, feats, look })) = hello else { return };
-    // Came in with a board's own code: a guest of that board.
+    let Ok(Frame::Msg(Msg::Hello { version, code, name, local_token, open, feats, look, member: new_key })) = hello else { return };
+    // Came in with a board's own code: a guest of that board. With a member's key: that member.
     let guest = which.checked_sub(1).and_then(|i| invites.get(i));
-    let came_with = guest.map_or(cur_code.as_str(), |g| g.code.as_str());
+    let known = which.checked_sub(1 + invites.len()).and_then(|i| members.get(i));
+    let came_with = guest.map(|g| g.code.as_str()).or(known.map(|m| m.0.as_str())).unwrap_or(cur_code.as_str());
     if let Err((kind, reason)) = gate.check(version, &code, ip, came_with) {
         log::info!("server: {ip} refused ({kind:?}, app protocol {version})");
         let _ = cw.write_msg(&mut stream, &Msg::Refused { reason, kind });
         return;
     }
+    // (With the studio link and a key: a new member, or one coming back. Its stretch is done here, not on the core thread.)
+    let member = match known {
+        Some(m) => Some(m.clone()),
+        None if guest.is_none() => new_key.filter(|k| proto::valid_member_key(k)).map(|k| {
+            let psk = members.iter().find(|m| m.0 == k).map_or_else(|| super::crypto::stretch_code(&k), |m| m.1);
+            (k, psk)
+        }),
+        None => None,
+    };
     let guest = guest.map(|g| g.board.clone());
     let local = guest.is_none()
         && ip.is_loopback()
@@ -448,7 +553,7 @@ fn handle(mut stream: TcpStream, tx: Sender<Ev>, gate: Arc<Gate>) {
     spawn_writer(w, out_rx, cw);
     let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
     let (name, look) = (clean_name(&name), look.checked());
-    if tx.send(Ev::Join { name, look, local, feats, open, guest, out, stream: keep, reply: reply_tx }).is_err() {
+    if tx.send(Ev::Join { name, look, local, feats, open, guest, member, out, stream: keep, reply: reply_tx }).is_err() {
         return;
     }
     let Ok(Some(peer)) = reply_rx.recv() else { return };
@@ -480,6 +585,8 @@ struct Peer {
     local: bool,
     /// Came in with this board's own code: sees and opens only it.
     guest: Option<String>,
+    /// Their app's key for the studio (`Member`).
+    member: Option<String>,
     /// What their app can do (`proto::FEATS`).
     feats: u32,
     /// Last change they sent, and the last one we told them is on disk.
@@ -791,6 +898,13 @@ struct Core {
     boards_sent: Vec<BoardInfo>,
     /// The boards' own codes (shared with `Gate`).
     invites: Arc<Mutex<Vec<Invite>>>,
+    members: Vec<Member>,
+    /// Keys of removed members: they don't come in again.
+    removed: Vec<String>,
+    /// The members' keys for `Gate`.
+    gate_members: Arc<Mutex<Vec<(String, [u8; 32])>>>,
+    /// The studio link's code.
+    code: Arc<Mutex<String>>,
     error: Option<String>,
     problem: Option<String>,
     keep_deleted: Duration,
@@ -878,7 +992,8 @@ impl Core {
             })
             .collect();
         boards.sort_by_key(|b| b.name.to_lowercase());
-        let now = Status { open: boards.iter().map(|b| b.people.len()).sum(), boards, error: self.error.clone(), problem: self.problem.clone() };
+        let members = self.member_list();
+        let now = Status { open: boards.iter().map(|b| b.people.len()).sum(), boards, members, error: self.error.clone(), problem: self.problem.clone() };
         let infos = infos(&now);
         if infos != self.boards_sent {
             for p in self.lobby.values() {
@@ -910,8 +1025,8 @@ impl Core {
 
     fn handle(&mut self, ev: Ev) {
         match ev {
-            Ev::Join { name, look, local, feats, open, guest, out, stream, reply } => {
-                let id = self.join((name, look), (local, guest), feats, open, out, stream);
+            Ev::Join { name, look, local, feats, open, guest, member, out, stream, reply } => {
+                let id = self.join((name, look), (local, guest, member), feats, open, out, stream);
                 let _ = reply.send(id);
             }
             Ev::Left(id) => self.leave(id),
@@ -982,12 +1097,23 @@ impl Core {
                 self.set_invite(&id, None);
             }
             Ev::CodeReset => {
-                // (Guests came with their board's own code: that still works.)
-                let ids: Vec<u32> = self.place.keys().copied().filter(|id| self.guest_of(*id).is_none()).collect();
+                // (Guests came with their board's own code, members come with their own key: that still works.
+                // Members' apps learn the new link.)
+                let code = self.code.lock().unwrap().clone();
+                let ids: Vec<u32> = self.place.keys().copied().collect();
                 for id in ids {
-                    self.dismiss(id, RefuseKind::Code, "The host made a new studio link: ask for it.");
+                    match self.peer(id) {
+                        Some(p) if p.guest.is_some() => {}
+                        Some(p) if p.member.is_some() => {
+                            if p.feats & proto::FEAT_MEMBERS != 0 {
+                                p.out.send(&Msg::Member { code: code.clone() });
+                            }
+                        }
+                        _ => self.dismiss(id, RefuseKind::Code, "The host made a new studio link: ask for it."),
+                    }
                 }
             }
+            Ev::Remove(id) => self.remove(&id),
         }
     }
 
@@ -1054,7 +1180,28 @@ impl Core {
         self.leave(id);
     }
 
-    fn join(&mut self, (name, look): (String, proto::Look), (local, guest): (bool, Option<String>), feats: u32, open: Option<String>, out: Outbox, stream: TcpStream) -> Option<u32> {
+    #[allow(clippy::type_complexity)]
+    fn join(
+        &mut self,
+        (name, look): (String, proto::Look),
+        (local, guest, member): (bool, Option<String>, Option<(String, [u8; 32])>),
+        feats: u32,
+        open: Option<String>,
+        out: Outbox,
+        stream: TcpStream,
+    ) -> Option<u32> {
+        let member = match member {
+            Some((key, _)) if self.removed.contains(&key) => {
+                log::info!("server: a removed member ({name}) tried to come in");
+                out.send(&Msg::Refused { reason: REMOVED.into(), kind: RefuseKind::Code });
+                return None;
+            }
+            Some((key, psk)) => self.note_member(key, psk, &name),
+            None => None,
+        };
+        if member.is_some() && feats & proto::FEAT_MEMBERS != 0 {
+            out.send(&Msg::Member { code: self.code.lock().unwrap().clone() });
+        }
         let id = self.next_peer;
         self.next_peer += 1;
         // A guest opens only their board.
@@ -1062,7 +1209,7 @@ impl Core {
             (Some(b), Some(g)) if b != *g => Some(String::new()), // (no such board: "gone")
             (open, _) => open,
         };
-        let mut peer = Peer { info: PeerInfo { id, name, look }, out, stream, local, guest, feats, seq: 0, saved: 0, known: HashSet::new() };
+        let mut peer = Peer { info: PeerInfo { id, name, look }, out, stream, local, guest, member, feats, seq: 0, saved: 0, known: HashSet::new() };
         let here = if local { ", this PC" } else if peer.guest.is_some() { ", guest" } else { "" };
         let Some(board) = open else {
             self.publish();
@@ -1108,11 +1255,15 @@ impl Core {
     fn leave(&mut self, id: u32) {
         let Some(place) = self.place.remove(&id) else { return };
         let Some(r) = place.and_then(|b| self.rooms.get_mut(&b)) else {
-            self.lobby.remove(&id);
+            if let Some(key) = self.lobby.remove(&id).and_then(|p| p.member) {
+                self.seen(&key);
+            }
             return;
         };
+        let mut key = None;
         if let Some(p) = r.peers.remove(&id) {
             log::info!("server: {} left \"{}\"", p.info.name, r.store.name);
+            key = p.member;
         }
         r.send_all(&Msg::PeerLeft { peer: id });
         // What they were uploading stays in .parts; somebody else (or they, when they're
@@ -1121,6 +1272,113 @@ impl Core {
         for key in cut {
             r.uploads.remove(&key);
             r.next_upload(&key);
+        }
+        if let Some(key) = key {
+            self.seen(&key);
+        }
+    }
+
+    /// A member came in (`key` from their app): remembered, with the name they have now.
+    fn note_member(&mut self, key: String, psk: [u8; 32], name: &str) -> Option<String> {
+        let now = now_secs();
+        let full = self.members.len() >= MAX_MEMBERS;
+        match self.members.iter_mut().find(|m| m.key == key) {
+            Some(m) => (m.name, m.last) = (name.to_string(), now),
+            None if !full => {
+                log::info!("server: {name} is a member now");
+                self.members.push(Member { key: key.clone(), name: name.to_string(), first: now, last: now, psk });
+            }
+            None => return None,
+        }
+        self.save_members();
+        Some(key)
+    }
+
+    /// A member left: when that was.
+    fn seen(&mut self, key: &str) {
+        if let Some(m) = self.members.iter_mut().find(|m| m.key == key) {
+            m.last = now_secs();
+            self.save_members();
+        }
+    }
+
+    fn save_members(&self) {
+        *self.gate_members.lock().unwrap() = self.members.iter().map(|m| (m.key.clone(), m.psk)).collect();
+        let saved = SavedMembers { members: self.members.clone(), removed: self.removed.clone() };
+        let r = serde_json::to_vec_pretty(&saved).map_err(io::Error::other).and_then(|b| store::write_whole(&members_file(&self.root), &b));
+        if let Err(e) = r {
+            log::warn!("server: can't write members.json: {e}");
+        }
+    }
+
+    fn peer(&self, id: u32) -> Option<&Peer> {
+        let peers = match self.place.get(&id)? {
+            Some(room) => &self.rooms.get(room)?.peers,
+            None => &self.lobby,
+        };
+        peers.get(&id)
+    }
+
+    /// Everyone connected, and the board they have open (None = the list of boards).
+    fn connected(&self) -> Vec<(&Peer, Option<&str>)> {
+        let in_rooms = self.rooms.values().flat_map(|r| r.peers.values().map(move |p| (p, Some(r.store.name.as_str()))));
+        in_rooms.chain(self.lobby.values().map(|p| (p, None))).collect()
+    }
+
+    /// The server window's list: members (online first), then who's connected without a key.
+    fn member_list(&self) -> Vec<MemberStatus> {
+        let on = self.connected();
+        let board_of = |ps: &[&(&Peer, Option<&str>)]| ps.iter().find_map(|(_, b)| b.map(str::to_string)).or(ps.first().map(|_| String::new()));
+        let mut list: Vec<MemberStatus> = self
+            .members
+            .iter()
+            .map(|m| {
+                let mine: Vec<&(&Peer, Option<&str>)> = on.iter().filter(|(p, _)| p.member.as_ref() == Some(&m.key)).collect();
+                MemberStatus { id: member_id(&m.key), name: m.name.clone(), kind: MemberKind::Member, online: !mine.is_empty(), board: board_of(&mine), last: m.last }
+            })
+            .collect();
+        // Without a key: by name and kind (one app has the list of boards and each board open, all connections).
+        let mut others: BTreeMap<(String, u8), Vec<&(&Peer, Option<&str>)>> = BTreeMap::new();
+        for c in on.iter().filter(|(p, _)| p.member.is_none()) {
+            let kind = if c.0.local { 0 } else if c.0.guest.is_some() { 1 } else { 2 };
+            others.entry((c.0.info.name.clone(), kind)).or_default().push(c);
+        }
+        for ((name, kind), ps) in others {
+            let ids: Vec<String> = ps.iter().map(|(p, _)| p.info.id.to_string()).collect();
+            let kind = [MemberKind::ThisPc, MemberKind::Guest, MemberKind::Older][kind as usize];
+            list.push(MemberStatus { id: format!("p:{}", ids.join(",")), name, kind, online: true, board: board_of(&ps), last: 0 });
+        }
+        list.sort_by(|a, b| b.online.cmp(&a.online).then((a.kind != MemberKind::ThisPc).cmp(&(b.kind != MemberKind::ThisPc))).then(b.last.cmp(&a.last)).then(a.name.cmp(&b.name)));
+        list
+    }
+
+    /// The host removes someone: a member's key stops working; a guest's board gets no invite link any more
+    /// (all who came with it leave); an older app is sent away (it comes back with the studio link, unless
+    /// that's new).
+    fn remove(&mut self, id: &str) {
+        if let Some(i) = self.members.iter().position(|m| member_id(&m.key) == id) {
+            let m = self.members.remove(i);
+            log::info!("server: {} was removed", m.name);
+            self.removed.push(m.key.clone());
+            if self.removed.len() > MAX_REMOVED {
+                self.removed.remove(0);
+            }
+            self.save_members();
+            let ids: Vec<u32> = self.connected().iter().filter(|(p, _)| p.member.as_ref() == Some(&m.key)).map(|(p, _)| p.info.id).collect();
+            for id in ids {
+                self.dismiss(id, RefuseKind::Code, REMOVED);
+            }
+            return;
+        }
+        let Some(ids) = id.strip_prefix("p:") else { return };
+        for id in ids.split(',').filter_map(|n| n.parse::<u32>().ok()) {
+            match self.peer(id).map(|p| (p.local, p.guest.clone())) {
+                Some((true, _)) | None => {}
+                Some((_, Some(board))) => {
+                    self.set_invite(&board, None);
+                }
+                Some(_) => self.dismiss(id, RefuseKind::Code, REMOVED),
+            }
         }
     }
 
@@ -1237,11 +1495,7 @@ impl Core {
 
     /// Which board this connection is a guest of.
     fn guest_of(&self, id: u32) -> Option<&str> {
-        let peers = match self.place.get(&id)? {
-            Some(room) => &self.rooms.get(room)?.peers,
-            None => &self.lobby,
-        };
-        peers.get(&id)?.guest.as_deref()
+        self.peer(id)?.guest.as_deref()
     }
 
     /// Someone on a board (not a guest) asks for its own code.
@@ -1513,6 +1767,7 @@ mod tests {
         let g = Gate {
             code: Arc::new(Mutex::new("K7Q2XM9P4T".into())),
             invites: Arc::default(),
+            members: Arc::default(),
             token: String::new(),
             wrong: Mutex::default(),
             greeting: AtomicUsize::new(0),
