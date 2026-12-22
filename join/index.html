@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Open in ELMNTL Board Online</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: #0d0d0d;
+    color: #d7d7d7;
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; align-items: center; justify-content: center;
+  }
+  main { width: min(420px, 100% - 48px); text-align: center; }
+  .name { color: #82878c; font-size: 13px; letter-spacing: .04em; margin-bottom: 28px; }
+  h1 { font-size: 22px; font-weight: 500; margin: 0 0 8px; color: #d7d7d7; }
+  p { color: #82878c; margin: 0 0 28px; }
+  .open {
+    display: inline-flex; align-items: center; gap: 10px;
+    background: #c2bcff; color: #0d0d0d; text-decoration: none;
+    padding: 11px 22px; border-radius: 10px; font-weight: 500;
+  }
+  .open:hover { background: #d4cfff; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #0d0d0d; }
+  .small { margin-top: 26px; font-size: 13px; color: #82878c; }
+  .small a { color: #d7d7d7; }
+  .bad .open, .bad .small { display: none; }
+</style>
+</head>
+<body>
+<main id="page">
+  <div class="name">ELMNTL BOARD ONLINE</div>
+  <h1 id="title">You're invited to a board</h1>
+  <p id="text">It opens in the app. Only this board is added, nothing else.</p>
+  <a class="open" id="open" href="#"><span class="dot"></span>Open in ELMNTL Board</a>
+  <div class="small">Nothing happened? <a href="https://github.com/contactilliahowl-lang/elmntl-board-online/releases/latest">Get the app for Windows</a>, then open this link again.</div>
+</main>
+<script>
+  // The part after # never leaves this browser: the page only hands it to the app.
+  var rest = location.hash.slice(1);
+  if (/^[A-Za-z0-9.:\-]{1,253}\/[A-Za-z0-9]{8,32}\/?$/.test(rest)) {
+    var link = "elmntl://board/" + rest;
+    document.getElementById("open").href = link;
+    setTimeout(function () { location.href = link; }, 300);
+  } else {
+    document.getElementById("page").className = "bad";
+    document.getElementById("title").textContent = "This invite link isn't complete";
+    document.getElementById("text").textContent = "Ask for the link again and open it as a whole.";
+  }
+</script>
+</body>
+</html>
