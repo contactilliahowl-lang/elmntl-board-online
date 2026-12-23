@@ -328,7 +328,7 @@ impl App {
                 d.error = Some(if old {
                     "That's an invite from an older version. Ask the host for the studio link.".into()
                 } else {
-                    "That doesn't look like a studio link (elmntl://...)".into()
+                    "That doesn't look like a studio link: copy it from the host's server window".into()
                 });
             }
             return;

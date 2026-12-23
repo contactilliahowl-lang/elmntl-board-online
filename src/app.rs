@@ -2780,7 +2780,7 @@ impl App {
                 return;
             }
             let one = text.trim().lines().count() == 1;
-            if one && (text.trim().starts_with("elmntl://") || crate::online::proto::parse_invite(&text).is_some()) {
+            if one && crate::online::proto::is_join_link(&text) {
                 self.open_join_dialog(text.trim().to_string());
                 return;
             }

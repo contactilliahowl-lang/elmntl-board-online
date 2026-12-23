@@ -205,9 +205,10 @@ mod tests {
         assert_eq!(c.link(), None);
         c.code = "K7Q2XM9P4T".into();
         c.public_ip = Some("178.54.1.2".into());
-        assert_eq!(c.link().unwrap(), "elmntl://178.54.1.2/K7Q2XM9P4T");
+        let read = |c: &ServerConfig| proto::parse_link(&c.link().unwrap()).unwrap();
+        assert_eq!(read(&c), ("178.54.1.2:47800".into(), "K7Q2XM9P4T".into()));
         c.web_name = Some("board.example.com".into());
-        assert_eq!(c.link().unwrap(), "elmntl://board.example.com/K7Q2XM9P4T");
+        assert_eq!(read(&c), ("board.example.com:47800".into(), "K7Q2XM9P4T".into()));
         let back: ServerConfig = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
         assert_eq!(back, c);
     }

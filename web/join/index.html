@@ -42,14 +42,26 @@
 </main>
 <script>
   // The part after # never leaves this browser: the page only hands it to the app.
-  var rest = location.hash.slice(1);
-  if (/^[A-Za-z0-9.:\-]{1,253}\/[A-Za-z0-9]{8,32}\/?$/.test(rest)) {
-    var link = "elmntl://board/" + rest;
+  // #s/... a studio, #b/... one board (the address is packed in, not readable); #address/code: links from before.
+  var rest = location.hash.slice(1), link = null, studio = false;
+  var m = /^([sb])\/([A-Za-z0-9_\-]{8,400})\/?$/.exec(rest);
+  if (m) {
+    studio = m[1] === "s";
+    link = (studio ? "elmntl://studio/" : "elmntl://board/") + m[2];
+  } else if (/^[A-Za-z0-9.:\-]{1,253}\/[A-Za-z0-9]{8,32}\/?$/.test(rest)) {
+    link = "elmntl://board/" + rest;
+  }
+  if (studio) {
+    document.title = "Join a studio in ELMNTL Board Online";
+    document.getElementById("title").textContent = "You're invited to a studio";
+    document.getElementById("text").textContent = "It opens in the app: press Join there, and the studio's boards are yours to open.";
+  }
+  if (link) {
     document.getElementById("open").href = link;
     setTimeout(function () { location.href = link; }, 300);
   } else {
     document.getElementById("page").className = "bad";
-    document.getElementById("title").textContent = "This invite link isn't complete";
+    document.getElementById("title").textContent = "This link isn't complete";
     document.getElementById("text").textContent = "Ask for the link again and open it as a whole.";
   }
 </script>

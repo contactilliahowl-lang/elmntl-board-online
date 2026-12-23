@@ -422,11 +422,19 @@ pub fn apply_ops(items: &mut Vec<ItemRec>, upserts: &[ItemRec], removes: &[u64],
     }
 }
 
-/// The studio link: `elmntl://<address or web name>[:port]/<code>`. The port is left out when
-/// it's the usual one. Also accepted without the scheme.
+/// The studio link (0.8.16): the web page's, `<JOIN_PAGE>#s/<packed>`, or the one it hands to the app,
+/// `elmntl://studio/<packed>` (`pack`: the address isn't readable in it). Also the older
+/// `elmntl://<address or web name>[:port]/<code>`, with or without the scheme.
 pub fn parse_link(s: &str) -> Option<(String, String)> {
     let s = s.trim();
+    if let Some(p) = packed(s, 's') {
+        return unpack(p);
+    }
     let s = s.strip_prefix("elmntl://").unwrap_or(s).trim_end_matches('/');
+    // (Board invites and web links are never read as an address.)
+    if s.starts_with("board/") || s.starts_with("studio/") || s.contains('#') {
+        return None;
+    }
     let (addr, code) = s.rsplit_once('/')?;
     let odd = |t: &str| t.is_empty() || t.contains(|c: char| c.is_whitespace() || c == '/');
     // (Links from before the board server listed several addresses with commas.)
@@ -438,9 +446,79 @@ pub fn parse_link(s: &str) -> Option<(String, String)> {
     Some((addr, code.to_ascii_uppercase()))
 }
 
+/// The studio link teammates get: a web page that opens the app (`JOIN_PAGE`).
 pub fn link(addr: &str, code: &str) -> String {
+    format!("{JOIN_PAGE}#s/{}", pack(addr, code))
+}
+
+/// The part of a new link after `#s/` / `#b/` (web page) or `elmntl://studio/` / `elmntl://board/` (`kind` s or b).
+fn packed(s: &str, kind: char) -> Option<&str> {
+    let app = if kind == 's' { "elmntl://studio/" } else { "elmntl://board/" };
+    let rest = match s.get(..app.len()).filter(|p| p.eq_ignore_ascii_case(app)) {
+        Some(_) => &s[app.len()..],
+        None => s.strip_prefix(JOIN_PAGE).or_else(|| s.strip_prefix(JOIN_PAGE.trim_end_matches('/')))?.strip_prefix('#')?.strip_prefix(kind)?.strip_prefix('/')?,
+    };
+    let rest = rest.trim_end_matches('/');
+    (!rest.is_empty() && rest.len() <= MAX_PACKED && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).then_some(rest)
+}
+
+const MAX_PACKED: usize = 400;
+/// Mixes the bytes so the address can't be read off the link. Not a secret (this code is public): whoever
+/// joins connects to that address anyway.
+const PACK_MIX: &[u8] = b"ELMNTL-studio-link/1";
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// `address/code` (no usual port), mixed, as URL-safe base64.
+pub fn pack(addr: &str, code: &str) -> String {
     let addr = addr.strip_suffix(&format!(":{DEFAULT_PORT}")).unwrap_or(addr);
-    format!("elmntl://{addr}/{code}")
+    let mut b: Vec<u8> = format!("1{addr}/{code}").into_bytes();
+    for (i, x) in b.iter_mut().enumerate() {
+        *x ^= PACK_MIX[i % PACK_MIX.len()];
+    }
+    let mut out = String::with_capacity(b.len() * 4 / 3 + 3);
+    for c in b.chunks(3) {
+        let n = c.iter().enumerate().fold(0u32, |n, (i, &x)| n | (x as u32) << (16 - 8 * i));
+        for i in 0..=c.len() {
+            out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+fn unpack(p: &str) -> Option<(String, String)> {
+    if p.len() > MAX_PACKED {
+        return None;
+    }
+    let mut bits = 0u32;
+    let mut n = 0;
+    let mut b = Vec::with_capacity(p.len() * 3 / 4);
+    for c in p.bytes() {
+        bits = bits << 6 | B64.iter().position(|&x| x == c)? as u32;
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            b.push((bits >> n) as u8);
+        }
+    }
+    for (i, x) in b.iter_mut().enumerate() {
+        *x ^= PACK_MIX[i % PACK_MIX.len()];
+    }
+    let s = String::from_utf8(b).ok()?;
+    let rest = s.strip_prefix('1')?;
+    if !rest.chars().all(|c| c.is_ascii_alphanumeric() || ".:-/".contains(c)) {
+        return None;
+    }
+    let (addr, code) = rest.rsplit_once('/')?;
+    if !(4..=32).contains(&code.len()) {
+        return None;
+    }
+    parse_link(&format!("elmntl://{addr}/{code}"))
+}
+
+/// A link the app opens (paste, browser): a studio link or an invite to one board.
+pub fn is_join_link(s: &str) -> bool {
+    let s = s.trim();
+    s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("elmntl:")) || parse_link(s).is_some() && s.starts_with(JOIN_PAGE) || parse_invite(s).is_some()
 }
 
 /// A link to one board: the web page's (`invite_link`), or the one it hands to the app,
@@ -452,19 +530,22 @@ pub fn valid_member_key(k: &str) -> bool {
 
 pub fn parse_invite(s: &str) -> Option<(String, String)> {
     let s = s.trim();
+    if let Some(p) = packed(s, 'b') {
+        return unpack(p);
+    }
     let rest = match s.strip_prefix("elmntl://board/") {
         Some(rest) => rest,
         None => s.strip_prefix(JOIN_PAGE).or_else(|| s.strip_prefix(JOIN_PAGE.trim_end_matches('/')))?.strip_prefix('#')?,
     };
-    if !rest.chars().all(|c| c.is_ascii_alphanumeric() || ".:-/".contains(c)) {
+    // (`s/...`, `b/...`: new links, read above.)
+    if rest.starts_with("s/") || rest.starts_with("b/") || !rest.chars().all(|c| c.is_ascii_alphanumeric() || ".:-/".contains(c)) {
         return None;
     }
     parse_link(rest)
 }
 
 pub fn invite_link(addr: &str, code: &str) -> String {
-    let addr = addr.strip_suffix(&format!(":{DEFAULT_PORT}")).unwrap_or(addr);
-    format!("{JOIN_PAGE}#{addr}/{code}")
+    format!("{JOIN_PAGE}#b/{}", pack(addr, code))
 }
 
 #[cfg(test)]
@@ -512,16 +593,32 @@ mod tests {
         for bad in ["hello", "elmntl://", "elmntl:///X", "elmntl://1.2.3.4/", "elmntl://1.2.3.4:x/A", "elmntl://1.2.3.4:47800,192.168.0.5:47800/A"] {
             assert_eq!(parse_link(bad), None, "{bad}");
         }
-        assert_eq!(link("178.54.1.2:47800", code), "elmntl://178.54.1.2/K7Q2XM9P4T");
-        assert_eq!(link("178.54.1.2:5000", code), "elmntl://178.54.1.2:5000/K7Q2XM9P4T");
+        // The new link: a web page; the address can't be read in it.
+        for addr in ["178.54.1.2:47800", "178.54.1.2:5000", "board.example.com:47800"] {
+            let l = link(addr, code);
+            assert!(l.starts_with(&format!("{JOIN_PAGE}#s/")) && !l.contains("178.54") && !l.contains(code), "{l}");
+            assert_eq!(parse_link(&l), Some((addr.into(), code.into())));
+            let app = l.replace(&format!("{JOIN_PAGE}#s/"), "elmntl://studio/");
+            assert_eq!(parse_link(&app), Some((addr.into(), code.into())));
+            assert_eq!(parse_invite(&l), None);
+            assert!(is_join_link(&l) && is_join_link(&app));
+        }
+        for bad in ["elmntl://studio/", "elmntl://studio/AAAA", "elmntl://studio/a b", &format!("{JOIN_PAGE}#s/{}", "A".repeat(500))] {
+            assert_eq!(parse_link(bad), None, "{bad}");
+        }
+        assert!(!is_join_link("https://example.com/") && !is_join_link("hello"));
     }
 
     #[test]
     fn invite_links_parse() {
         let web = invite_link("178.54.1.2:47800", "K7Q2XM9P4T");
-        assert_eq!(web, format!("{JOIN_PAGE}#178.54.1.2/K7Q2XM9P4T"));
+        assert!(web.starts_with(&format!("{JOIN_PAGE}#b/")) && !web.contains("178.54"), "{web}");
         let want = Some(("178.54.1.2:47800".to_string(), "K7Q2XM9P4T".to_string()));
         assert_eq!(parse_invite(&web), want);
+        assert_eq!(parse_link(&web), None);
+        assert_eq!(parse_invite(&web.replace(&format!("{JOIN_PAGE}#b/"), "elmntl://board/")), want);
+        // (Links from 0.8.11 to 0.8.15.)
+        assert_eq!(parse_invite(&format!("{JOIN_PAGE}#178.54.1.2/K7Q2XM9P4T")), want);
         assert_eq!(parse_invite("elmntl://board/178.54.1.2/k7q2xm9p4t/"), want);
         assert_eq!(parse_invite("elmntl://board/10.0.0.2:5000/K7Q2XM9P4T"), Some(("10.0.0.2:5000".into(), "K7Q2XM9P4T".into())));
         // A board link is never a studio link, and the other way round.

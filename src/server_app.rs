@@ -566,12 +566,14 @@ impl ServerApp {
         // The link.
         let link = self.cfg.as_ref().and_then(|c| c.link());
         ui.add_space(4.0);
-        ui.label(text("Studio link (teammates paste it once)", 13.0, theme::GREY));
+        ui.label(text("Studio link (teammates open it once; the address isn't readable in it)", 13.0, theme::GREY));
         ui.horizontal(|ui| {
             ui.set_min_height(28.0);
             match &link {
                 Some(l) => {
-                    ui.add(egui::Label::new(text(l.as_str(), 15.0, theme::WHITE)).truncate().selectable(true));
+                    // (Short on screen: the page part and a bit of the rest.)
+                    let short = l.strip_prefix(proto::JOIN_PAGE).map_or(l.clone(), |r| format!("elmntl-board-online/join/{}...", &r[..r.len().min(14)]));
+                    ui.add(egui::Label::new(text(short, 15.0, theme::WHITE)).truncate()).on_hover_text("Copy it and send it to your teammates: it opens the app and joins this studio");
                     let just = self.copied.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
                     if bar_button(ui, if just { "Copied" } else { "Copy" }, true).clicked() {
                         ui.ctx().copy_text(l.clone());

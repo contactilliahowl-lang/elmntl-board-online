@@ -1882,7 +1882,7 @@ fn draw_join(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
                     .margin(egui::Margin::symmetric(10, 8)),
             )
         };
-        let invite = field(ui, &mut d.link, "elmntl://...");
+        let invite = field(ui, &mut d.link, "Paste the link");
         if d.link.is_empty() && !invite.has_focus() && ctx.memory(|m| m.focused().is_none()) {
             invite.request_focus();
         }
