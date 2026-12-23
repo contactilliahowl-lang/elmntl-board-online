@@ -125,7 +125,7 @@ pub static SKINS: [Skin; 7] = [
     Skin { id: "palochka", name: "Palochka", png: png!("palochka"), tip: [3.5, 0.4], tinted: false },
     Skin { id: "round", name: "Round", png: png!("round"), tip: [2.6, 2.6], tinted: true },
     // (Illia's, 23 Dec: the spiky E. Points with its top-left spike.)
-    Skin { id: "elmntl", name: "ELMNTL", png: png!("elmntl"), tip: [5.3, 2.1], tinted: true },
+    Skin { id: "eduard", name: "Eduard", png: png!("eduard"), tip: [5.3, 2.1], tinted: true },
 ];
 
 pub fn skin(id: Option<&str>) -> &'static Skin {
