@@ -116,7 +116,7 @@ macro_rules! png {
 }
 
 /// The first one is everybody's until they pick another (and for ones this version doesn't know).
-pub static SKINS: [Skin; 6] = [
+pub static SKINS: [Skin; 7] = [
     Skin { id: "arrow", name: "Arrow", png: png!("arrow"), tip: [2.0, 2.0], tinted: true },
     // (Made for this app.)
     Skin { id: "block", name: "Block", png: png!("block"), tip: [0.5, 0.5], tinted: true },
@@ -124,6 +124,8 @@ pub static SKINS: [Skin; 6] = [
     Skin { id: "paw", name: "Paw", png: png!("paw"), tip: [10.0, 0.3], tinted: false },
     Skin { id: "palochka", name: "Palochka", png: png!("palochka"), tip: [3.5, 0.4], tinted: false },
     Skin { id: "round", name: "Round", png: png!("round"), tip: [2.6, 2.6], tinted: true },
+    // (Illia's, 23 Dec: the spiky E. Points with its top-left spike.)
+    Skin { id: "elmntl", name: "ELMNTL", png: png!("elmntl"), tip: [5.3, 2.1], tinted: true },
 ];
 
 pub fn skin(id: Option<&str>) -> &'static Skin {
@@ -399,8 +401,12 @@ fn profile(app: &mut App, ui: &mut egui::Ui, d: &mut Dialog) {
     let color = Color32::from_rgb(r, g, b);
     let now = skin(app.profile.skin.as_deref()).id;
     ui.horizontal_wrapped(|ui| {
+        // (All of them in one row: narrower tiles when there are more.)
+        let gap = ui.spacing().item_spacing.x;
+        let n = SKINS.len() as f32;
+        let w = ((ui.available_width() - gap * (n - 1.0)) / n).floor().clamp(56.0, 75.0);
         for s in &SKINS {
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(75.0, 74.0), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 74.0), Sense::click());
             let on = s.id == now;
             let t = hover_t(ui.ctx(), &resp);
             let p = ui.painter();
