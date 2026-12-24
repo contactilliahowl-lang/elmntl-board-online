@@ -24,7 +24,7 @@ import traceback
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "1.8.1"
+VERSION = "1.8.2"
 HERE = Path(__file__).resolve().parent
 LOG_FILE = HERE / "grab_host.log"
 COOKIE_DIR = HERE / ".cookies"
@@ -285,6 +285,66 @@ def ensure_js_runtime(job_id):
     return js_runtime_args()
 
 
+_IMPERSONATE_TRIED = False
+
+
+def is_vimeo(url):
+    host = (urlparse(url).hostname or "").lower()
+    return host == "vimeo.com" or host.endswith(".vimeo.com")
+
+
+def ensure_impersonation(job_id):
+    """One-time: curl_cffi lets yt-dlp look like a real browser. Vimeo's player refuses it otherwise
+       (and its page wants a login since late 2026)."""
+    global _IMPERSONATE_TRIED
+    import importlib.util
+    if _IMPERSONATE_TRIED or importlib.util.find_spec("curl_cffi") is not None:
+        return
+    _IMPERSONATE_TRIED = True
+    send({"type": "status", "id": job_id, "text": "Adding Vimeo support (one-time)…"})
+    try:
+        r = run_quiet([*PY, "-m", "pip", "install", "--disable-pip-version-check", "--only-binary", ":all:",
+                       "curl_cffi>=0.10,<0.18"], timeout=600)
+        log("curl_cffi install:", r.returncode, r.stdout.decode("utf-8", "replace")[-300:])
+    except Exception as e:
+        log("curl_cffi install failed:", e)
+    importlib.invalidate_caches()
+
+
+# Asks yt-dlp what a page shows without downloading: pin.it -> the pin -> another site's player.
+EMBED_SCRIPT = r"""
+import sys, json, yt_dlp
+url = sys.argv[2]
+with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True}) as y:
+    for _ in range(3):
+        info = y.extract_info(url, download=False, process=False)
+        if info.get("_type") not in ("url", "url_transparent") or not info.get("url") or info["url"] == url:
+            break
+        url = info["url"]
+        if info["_type"] == "url_transparent":
+            break
+print(json.dumps({"type": info.get("_type"), "url": url}))
+"""
+
+
+def pinterest_embed(url):
+    """A pin that is a video from another site (Vimeo, YouTube...): that site's player link, else None.
+       gallery-dl would only get the pin's still picture."""
+    host = (urlparse(url).hostname or "").lower()
+    if not ("pinterest." in host or host == "pin.it"):
+        return None
+    try:
+        r = run_quiet([*PY, "-c", EMBED_SCRIPT, "--", url], timeout=40)
+        out = json.loads(r.stdout.decode("utf-8", "replace")[-4000:].strip().splitlines()[-1])
+    except Exception as e:
+        log("pin check failed:", e)
+        return None
+    src = out.get("url") if out.get("type") == "url_transparent" else None
+    if not src or not is_http_url(src) or "pinterest." in (urlparse(src).hostname or "").lower():
+        return None
+    return re.sub(r"^http://", "https://", src)
+
+
 def child_env():
     env = os.environ.copy()
     if IS_MAC:  # browsers start the helper with a minimal PATH; add Homebrew locations
@@ -528,6 +588,8 @@ def ytdlp_smart(job, dest, cookie_args, ffmpeg, url=None, **kw):
     yt = is_youtube(url)
     if yt and not js_runtime_args():
         ensure_js_runtime(job["id"])
+    if is_vimeo(url):
+        ensure_impersonation(job["id"])
     first = [] if yt else cookie_args
     try:
         return run_ytdlp(job, dest, first, ffmpeg, url=url, **kw)
@@ -538,8 +600,8 @@ def ytdlp_smart(job, dest, cookie_args, ffmpeg, url=None, **kw):
         player = vimeo_player(url)
         if player:  # the page wants a login, the player that other sites embed doesn't
             log("vimeo page failed, trying its player:", e)
-            try:
-                return run_ytdlp(job, dest, cookie_args, ffmpeg, url=player, **{"referer": "https://vimeo.com/", **kw})
+            try:  # (no logins: with a Vimeo cookie yt-dlp takes the login road, which fails)
+                return run_ytdlp(job, dest, [], ffmpeg, url=player, **{"referer": "https://vimeo.com/", **kw})
             except JobError as again:
                 log("vimeo player failed too:", again)
                 raise again if str(again) == "Cancelled" else e
@@ -1018,7 +1080,7 @@ def grab_or_repair(job, *args):
             pass
         send({"type": "status", "id": job_id, "text": "Updating the download engines, then trying again\u2026"})
         r = run_quiet([*PY, "-m", "pip", "install", "-U", "--disable-pip-version-check",
-                       "yt-dlp[default]", "gallery-dl"], timeout=600)
+                       "yt-dlp[default,curl-cffi]", "gallery-dl"], timeout=600)
         log("engines update:", r.returncode, "| yt-dlp", module_version("yt_dlp"), "| gallery-dl", module_version("gallery_dl"))
         if job_id in CANCELLED:
             raise JobError("Cancelled")
@@ -1039,6 +1101,10 @@ def _grab(job, engine, dest, cookie_args, ffmpeg):
     job_id = job["id"]
     files = []
     if engine == "gallery":
+        embed = pinterest_embed(job["url"].strip())
+        if embed:  # (a login on Pinterest doesn't count on the other site)
+            log("pin shows a video from", urlparse(embed).hostname)
+            return ytdlp_smart(job, dest, [], ffmpeg, url=embed, referer="https://www.pinterest.com/")
         first = None
         for cookies in ([cookie_args, []] if cookie_args else [[]]):  # an old login can be refused where none is fine
             try:
@@ -1357,7 +1423,7 @@ def pick_folder(current):
 def update_engines(req_id):
     send({"type": "status", "id": req_id, "text": "Updating yt-dlp and gallery-dl…"})
     r = run_quiet([*PY, "-m", "pip", "install", "-U", "--disable-pip-version-check",
-                   "yt-dlp[default]", "gallery-dl", "deno"], timeout=900)
+                   "yt-dlp[default,curl-cffi]", "gallery-dl", "deno"], timeout=900)
     ok = r.returncode == 0
     send({"type": "updated", "id": req_id, "ok": ok,
           "ytdlp": module_version("yt_dlp"), "gallerydl": module_version("gallery_dl"),

@@ -139,7 +139,7 @@ fn build(work: &Path, site: &Path) -> Result<(), String> {
     let exe = python.join("python.exe");
     let mut c = Command::new(&exe);
     c.args(["-X", "utf8", "-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check", "--no-warn-script-location"])
-        .args(["--only-binary", ":all:", "yt-dlp[default]", "gallery-dl"]);
+        .args(["--only-binary", ":all:", "yt-dlp[default,curl-cffi]", "gallery-dl"]);
     run(c, "pip")?;
     let mut c = Command::new(&exe);
     c.args(["-X", "utf8", "-c", "import yt_dlp, gallery_dl"]);
