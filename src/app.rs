@@ -1049,6 +1049,9 @@ impl App {
         if a.fit {
             self.fit_view();
         }
+        if a.normalize {
+            self.normalize_board();
+        }
         if a.commit_note {
             self.commit_edit();
         }
@@ -2941,6 +2944,50 @@ impl App {
         self.window.request_redraw();
     }
 
+    /// How much the whole board would have to grow so a typical picture or video shows at its
+    /// real pixels at 100 % (the middle one of all of them, by how big each is shown compared to
+    /// its real size). None: nothing with a known size on it.
+    pub fn normalize_factor(&self) -> Option<f64> {
+        let mut shown: Vec<f64> = self
+            .board
+            .items()
+            .iter()
+            .filter(|it| it.note.is_none() && it.stroke.is_none() && it.comment.is_none())
+            .filter_map(|it| {
+                let px = self.media.get(it.media)?.pixels()?;
+                let part = it.crop.map_or(1.0, |c| (c[2] - c[0]).max(1e-6));
+                let s = it.size.x / (px.x * part);
+                (s.is_finite() && s > 0.0).then_some(s)
+            })
+            .collect();
+        if shown.is_empty() {
+            return None;
+        }
+        shown.sort_by(f64::total_cmp);
+        let mid = shown[shown.len() / 2];
+        Some((1.0 / mid).clamp(1e-3, 1e3))
+    }
+
+    /// Ctrl+click on the zoom number: the whole board bigger or smaller in one piece so pictures
+    /// are at real size at 100 %. Around the middle of the window, and the zoom changes with it,
+    /// so nothing moves on screen: only the number changes. One undo step.
+    pub fn normalize_board(&mut self) {
+        let Some(s) = self.normalize_factor() else {
+            return self.set_status("No pictures or videos to size the board by");
+        };
+        if (s - 1.0).abs() < 0.03 {
+            return self.set_status("Pictures are already at real size");
+        }
+        self.motion.stop();
+        let anchor = self.camera.center;
+        self.board.checkpoint();
+        self.board.scale_all(anchor, s);
+        self.camera.zoom = (self.camera.zoom / s).clamp(crate::camera::MIN_ZOOM, crate::camera::MAX_ZOOM);
+        self.refresh_zoom_floor();
+        self.set_status(format!("Board resized x{} so pictures are at real size (Ctrl+Z to undo)", times(s)));
+        self.window.request_redraw();
+    }
+
     pub fn toggle_pause_selected(&mut self) {
         let now = Instant::now();
         let ids: HashSet<MediaId> =
@@ -4199,6 +4246,11 @@ impl XorShift {
     }
 }
 
+/// "10", "2.5", "0.25": how many times.
+fn times(s: f64) -> String {
+    if s >= 10.0 { format!("{s:.0}") } else if s >= 1.0 { format!("{s:.1}") } else { format!("{s:.2}") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4244,3 +4296,4 @@ mod tests {
         assert!(off.length() < 200.0, "{off:?}");
     }
 }
+

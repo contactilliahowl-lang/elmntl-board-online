@@ -493,13 +493,22 @@ pub fn draw_corners(app: &mut App, ctx: &egui::Context, actions: &mut UiActions)
         p.galley(Pos2::new(x, rect.center().y - nw.y * 0.5), num, theme::WHITE);
         p.galley(Pos2::new(x + nw.x + 2.0, rect.center().y - pw.y * 0.5), pct, theme::GREY);
 
-        let mut tip = format!("Zoom · click to fit (F) · 0 = actual size (100%)\n{} items", app.board.len());
+        let mut tip = format!("Zoom · click to fit (F) · 0 = actual size (100%)\nCtrl+click = resize the whole board so pictures are at real size\n{} items", app.board.len());
         if !app.selection.is_empty() {
             tip.push_str(&format!(" ({} selected)", app.selection.len()));
         }
         tip.push_str(&format!("\n{:.0} fps (capped at {:.0}) · slowest frame {:.0} ms", app.fps, app.prefs.min_frame().as_secs_f64().recip(), app.worst_ms));
         if resp.on_hover_text(tip).clicked() {
-            actions.fit = true;
+            // (Ctrl held now, or with the click itself.)
+            let ctrl = ui.input(|i| {
+                i.modifiers.command
+                    || i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { modifiers, .. } if modifiers.command))
+            });
+            if ctrl {
+                actions.normalize = true;
+            } else {
+                actions.fit = true;
+            }
         }
     });
 }

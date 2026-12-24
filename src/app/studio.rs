@@ -898,8 +898,8 @@ impl App {
                     self.cursor_in_window = true;
                 }
                 // A click in the HUD or a popup (x,y in points).
-                // ("tapat:u,v,dx,dy": that many points from a place of the window.)
-                "tap" | "tapat" => {
+                // ("tapat:u,v,dx,dy": that many points from a place of the window; "ctrltapat" with Ctrl.)
+                "tap" | "tapat" | "ctrltapat" => {
                     let n: Vec<f32> = arg.split(',').filter_map(|n| n.parse().ok()).collect();
                     let pos = match n[..] {
                         [u, v, dx, dy] => {
@@ -908,7 +908,8 @@ impl App {
                         }
                         _ => egui::pos2(uv.x as f32, uv.y as f32),
                     };
-                    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                    let modifiers = if what == "ctrltapat" { egui::Modifiers::COMMAND } else { Default::default() };
+                    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
                     self.egui_state.egui_input_mut().events.extend([egui::Event::PointerMoved(pos), button(true), button(false)]);
                 }
                 "type" => self.egui_state.egui_input_mut().events.push(egui::Event::Text(arg.into())),

@@ -318,6 +318,18 @@ impl Board {
         }
     }
 
+    /// Everything bigger or smaller by `s` around `anchor`: positions and sizes alike, so the
+    /// gaps and proportions stay and nothing comes to overlap. (Notes, drawings and comments are
+    /// drawn from their box, so they follow.) Call `checkpoint` first.
+    pub fn scale_all(&mut self, anchor: DVec2, s: f64) {
+        for it in &mut self.items {
+            it.pos = anchor + (it.pos - anchor) * s;
+            it.size *= s;
+        }
+        self.tree_dirty = true;
+        self.edits += 1;
+    }
+
     /// Mark the board as changed without an undo step (e.g. pausing a video).
     pub fn touch(&mut self) {
         self.revision += 1;
@@ -418,6 +430,23 @@ impl Board {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scale_all_keeps_gaps_in_proportion() {
+        let mut b = Board::new();
+        let a = b.new_item(1, DVec2::new(0.0, 0.0), DVec2::new(100.0, 50.0));
+        let c = b.new_item(2, DVec2::new(110.0, 0.0), DVec2::new(40.0, 40.0));
+        b.checkpoint();
+        b.scale_all(DVec2::new(50.0, 25.0), 10.0);
+        let (ia, ic) = (b.get(a).unwrap().clone(), b.get(c).unwrap().clone());
+        assert_eq!(ia.size, DVec2::new(1000.0, 500.0));
+        assert_eq!(ic.size, DVec2::new(400.0, 400.0));
+        // The 10-unit gap is now 100: still apart, same proportions.
+        assert!((ic.pos.x - ia.max().x - 100.0).abs() < 1e-9);
+        assert_eq!(ia.pos, DVec2::new(-450.0, -225.0));
+        assert!(b.undo());
+        assert_eq!(b.get(a).unwrap().size, DVec2::new(100.0, 50.0));
+    }
+
     use super::*;
 
     #[test]

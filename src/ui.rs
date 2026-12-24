@@ -34,6 +34,8 @@ pub struct UiActions {
     pub save: bool,
     pub save_as: bool,
     pub fit: bool,
+    /// Ctrl+click on the zoom number: `App::normalize_board`.
+    pub normalize: bool,
     pub commit_note: bool,
     pub open_recent: Option<std::path::PathBuf>,
     pub clear_recent: bool,
