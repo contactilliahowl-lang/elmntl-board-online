@@ -8,7 +8,7 @@ use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
 use crate::app::App;
-use crate::board::{Item, ItemId};
+use crate::board::{Item, ItemId, MediaId};
 use crate::draw::Pen;
 use crate::frames::with_contents;
 use crate::shape_edit::{ArrowEnd, ShapeEdit, Turning};
@@ -171,6 +171,13 @@ impl App {
         note.link_at((p - it.pos) / it.size * note.natural_size())
     }
 
+    /// The clip under a point of the window (the top one).
+    pub fn clip_at(&self, screen: DVec2) -> Option<MediaId> {
+        let p = self.camera.screen_to_world(screen);
+        let it = self.board.items().iter().rev().find(|it| p.cmpge(it.pos).all() && p.cmple(it.max()).all())?;
+        self.media.get(it.media).and_then(|m| m.video.as_ref()).map(|_| it.media)
+    }
+
     /// The photo that's being cropped right now.
     pub fn cropping(&self) -> Option<ItemId> {
         match &self.tool.drag {
@@ -188,6 +195,27 @@ impl App {
             (MouseButton::Middle | MouseButton::Right, ElementState::Pressed) => {
                 self.motion.stop_glide();
                 self.tool.drag = Drag::Pan { last: self.cursor };
+                self.right_press = (button == MouseButton::Right).then_some(self.cursor);
+            }
+            // A right click (not a drag) on a clip: its menu.
+            (MouseButton::Right, ElementState::Released)
+                if self.right_press.take().is_some_and(|p| (p - self.cursor).length() < 5.0) && self.clip_at(self.cursor).is_some() =>
+            {
+                self.tool.drag = Drag::None;
+                let mid = self.clip_at(self.cursor).expect("a clip");
+                let selected: Vec<MediaId> = self
+                    .board
+                    .items()
+                    .iter()
+                    .filter(|it| self.selection.contains(&it.id) && self.media.get(it.media).is_some_and(|m| m.video.is_some()))
+                    .map(|it| it.media)
+                    .collect();
+                let mut clips: Vec<MediaId> = if selected.contains(&mid) { selected } else { vec![mid] };
+                clips.sort();
+                clips.dedup();
+                let ppp = self.egui_ctx.pixels_per_point() as f64;
+                let at = self.cursor / ppp;
+                self.clip_menu = Some((egui::pos2(at.x as f32, at.y as f32), clips));
             }
             // In timeout: looking only (right / middle still move the view).
             (MouseButton::Left, ElementState::Pressed) if self.timed_out().is_some() => {}
@@ -622,6 +650,11 @@ impl App {
                 }
             }
             KeyCode::F1 => self.show_help = !self.show_help,
+            // What the app draws and why, what video costs (`stats.rs`).
+            KeyCode::F3 => {
+                self.stats.overlay = !self.stats.overlay;
+                self.stats.shown = Default::default();
+            }
             KeyCode::KeyF if !cmd => self.fit_view(),
             KeyCode::Digit0 | KeyCode::Numpad0 if !cmd => {
                 self.motion.stop();
@@ -849,11 +882,16 @@ impl Motion {
             let k = 1.0 - (-dt / ZOOM_EASE).exp();
             // Ease in log space so zooming in and out feel the same.
             let z = (camera.zoom.ln() + (target.ln() - camera.zoom.ln()) * k).exp();
+            let before = camera.zoom;
             if !self.smooth || (target / z - 1.0).abs() < 0.002 {
                 camera.set_zoom_at(anchor, target);
                 self.zoom_target = None;
             } else {
                 camera.set_zoom_at(anchor, z);
+                // (A target past the limits: it stands still there. Done, or it would draw forever.)
+                if (camera.zoom / before - 1.0).abs() < 1e-9 {
+                    self.zoom_target = None;
+                }
             }
         }
         if let Some(v) = self.glide {

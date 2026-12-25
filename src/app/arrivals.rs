@@ -263,7 +263,7 @@ impl App {
         }
         self.cards.retain(|c| c.gone.is_none_or(|g| g.elapsed().as_secs_f32() < CARD_OUT));
         if !self.waiting.is_empty() || !self.cards.is_empty() {
-            self.animating = true;
+            self.anim_why |= why::MOTION;
         }
     }
 

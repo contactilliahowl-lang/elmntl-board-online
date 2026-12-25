@@ -270,7 +270,7 @@ impl App {
                 m.texture = picture;
             }
             if let Some(v) = app.video_mut(s.old) {
-                let (paused, at, speed) = (v.paused, v.media_time(now) * v.fps(), v.speed);
+                let (paused, at, speed, always) = (v.paused, v.media_time(now) * v.fps(), v.speed, v.always_play);
                 let (playing, tier, since) = (v.session.take(), v.tier, v.tier_since);
                 v.want_seek = paused;
                 v.stop();
@@ -279,6 +279,7 @@ impl App {
                     v.restart();
                     let t = (at / v.fps()).min(v.duration());
                     v.speed = speed;
+                    v.always_play = always;
                     v.epoch = now - Duration::from_secs_f64(t / speed);
                     if paused {
                         v.seek_to(t, now);

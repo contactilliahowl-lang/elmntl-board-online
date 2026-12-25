@@ -29,8 +29,10 @@ pub const P720_BUDGET: usize = 12;
 /// that at once; the rest keep their poster for the few seconds until proxies exist.
 pub const NO_PROXY_BUDGET: usize = 12;
 pub const MAX_SPAWNS_PER_FRAME: usize = 8;
-/// More clips than this don't play at once (the smallest on screen stand still).
-pub const PLAY_BUDGET: usize = 60;
+/// Clips this far outside the window (a part of its size) count as in view: they play already, small.
+pub const VIEW_MARGIN: f64 = 0.20;
+/// Out of view this long: the decoder stops (the last picture stays). Panning past doesn't stop it.
+pub const OUT_OF_VIEW_WAIT: Duration = Duration::from_millis(500);
 /// Another quality only once it has been the right one for this long: zooming through all of them
 /// doesn't start and stop decoders all the way.
 pub const SETTLE: Duration = Duration::from_millis(250);
@@ -58,7 +60,7 @@ impl Tier {
     /// On-screen height (real pixels) above which each tier is needed: a picture is never shown
     /// more than about 10 % bigger than it is (180p up to 200 px, 360p up to 400, 720p up to 800,
     /// the original at 1080 up to 1200, above that at 1440).
-    const UP: [f64; 6] = [0.0, 12.0, 200.0, 400.0, 800.0, 1200.0];
+    pub const UP: [f64; 6] = [0.0, 12.0, 200.0, 400.0, 800.0, 1200.0];
 
     /// Pick a tier for an on-screen height (px), with hysteresis around `current`.
     pub fn for_height(h: f64, current: Tier) -> Tier {
@@ -339,8 +341,9 @@ pub struct DecodeSession {
     held: Option<Instant>,
     /// Frames per second of wall time (fps x speed).
     pace: f64,
-    /// When the newest frame we got was due.
+    /// When the newest frame we got was due, and its number.
     shown: Option<Instant>,
+    last_index: Option<u64>,
     /// The clip goes on somewhere else (another speed, a jump): plays until the next one is ready.
     pub stale: bool,
     pub width: u32,
@@ -350,6 +353,8 @@ pub struct DecodeSession {
     /// File being decoded (lets us switch to a proxy as soon as it's ready).
     pub path: PathBuf,
     pub dead: bool,
+    /// Asked for the card and got it (ffmpeg said so).
+    card: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What a decoder plays.
@@ -418,6 +423,8 @@ impl DecodeSession {
         let frame_len = (w * h * 4) as usize;
         let clock = Arc::new(Mutex::new(start));
         let clock_there = clock.clone();
+        let card = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let card_there = card.clone();
         let spawned = thread::Builder::new().name("decoder".into()).spawn(move || {
             let mut child = match ffmpeg::spawn_decoder(&ff_owned, &path_owned, from, len, w, h, fps, how) {
                 Ok(c) => c,
@@ -426,11 +433,25 @@ impl DecodeSession {
                     return; // dropping tx marks the session dead
                 }
             };
+            let pid = child.id();
+            crate::priority::decoder_started(pid);
+            if let Some(err) = child.stderr.take() {
+                // (Read to the end, or ffmpeg would wait on a full pipe.)
+                let _ = thread::Builder::new().name("decoder-log".into()).spawn(move || {
+                    use std::io::BufRead;
+                    for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                        if line.contains("hwaccel type") {
+                            card_there.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
             if let Some(mut stdout) = child.stdout.take() {
                 let mut index = 0u64;
                 let mut skip = Skip::default();
                 let mut data = vec![0u8; frame_len];
                 while stdout.read_exact(&mut data).is_ok() {
+                    crate::stats::decoded();
                     let start = *clock_there.lock().unwrap();
                     let late = start.map_or(0.0, |s| (Instant::now() - due(s, index, pace)).as_secs_f64());
                     if !skip.frame(late, 1.0 / pace, Instant::now()) {
@@ -444,6 +465,7 @@ impl DecodeSession {
             }
             let _ = child.kill();
             let _ = child.wait();
+            crate::priority::decoder_ended(pid);
         });
         if let Err(e) = spawned {
             log::warn!("couldn't start decoder thread: {e}");
@@ -456,6 +478,7 @@ impl DecodeSession {
             held: None,
             pace,
             shown: None,
+            last_index: None,
             stale: false,
             width: w,
             height: h,
@@ -463,7 +486,17 @@ impl DecodeSession {
             how,
             path: reel.path.to_path_buf(),
             dead: false,
+            card,
         }
+    }
+
+    pub fn how(&self) -> Decode {
+        self.how
+    }
+
+    /// Decodes on the graphics card (asked for it, and ffmpeg got it).
+    pub fn on_card(&self) -> bool {
+        self.card.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The newest frame that is due now (older due frames are skipped).
@@ -486,6 +519,7 @@ impl DecodeSession {
             if due <= now {
                 self.stale |= now - due > TOO_LATE;
                 self.shown = Some(due);
+                self.last_index = Some(frame.index);
                 latest = Some(frame);
             } else {
                 self.pending = Some(frame);
@@ -493,6 +527,14 @@ impl DecodeSession {
             }
         }
         latest
+    }
+
+    /// When the next frame is due (None: no clock or no frame yet; poll soon). Frames that came late
+    /// may be left out: then it's a little later, and that poll finds nothing yet.
+    pub fn next_due(&self) -> Option<Instant> {
+        let start = self.start?;
+        let i = self.pending.as_ref().map(|f| f.index).or(self.last_index.map(|i| i + 1))?;
+        Some(due(start, i, self.pace))
     }
 
     /// How long ago the next frame should have been there (0: in step).
@@ -591,6 +633,9 @@ pub struct VideoState {
     pub sharpen: Option<(u32, Instant)>,
     /// Playback speed (1 = normal; 0.1 / 0.25 / 0.5 for slow motion).
     pub speed: f64,
+    /// "Always play when out of view" (right-click): decodes out of view too. Saved in the board file
+    /// like `speed`; never sent to others.
+    pub always_play: bool,
 }
 
 impl VideoState {
@@ -615,6 +660,7 @@ impl VideoState {
             still_h: 0,
             sharpen: None,
             speed: 1.0,
+            always_play: false,
         }
     }
 

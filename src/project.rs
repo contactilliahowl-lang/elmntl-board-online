@@ -62,6 +62,9 @@ pub struct MediaRec {
     /// Playback speed (1 = normal).
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub speed: f64,
+    /// "Always play when out of view" (25 Dec). Not there in older files: off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always: bool,
 }
 
 fn one() -> f64 {
@@ -126,6 +129,7 @@ pub struct SaveMedia {
     pub paused: bool,
     pub time: f64,
     pub speed: f64,
+    pub always: bool,
 }
 
 pub struct SaveItem {
@@ -377,6 +381,7 @@ fn write_board(job: &SaveJob) -> Result<SaveOutcome, String> {
                 paused: m.paused,
                 time: m.time,
                 speed: m.speed,
+                always: m.always,
             });
         }
     }
@@ -547,6 +552,7 @@ mod tests {
             paused: false,
             time: 0.0,
             speed: 1.0,
+            always: false,
         }
     }
 

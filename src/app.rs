@@ -18,6 +18,7 @@ use crate::gpu::Gpu;
 use crate::media::{self, Animation, Decoded, Loader, MediaKind, MediaState, MediaStore, Origin, Source};
 use crate::notes::{self, Note, RasterJob, Rasterizer};
 use crate::project::{self, CameraRec, NoteRec, SaveItem, SaveJob, SaveMedia, SaveOutcome};
+use crate::stats::{self, why};
 use crate::render::{Batch, GpuTexture, Globals, Instance, NO_FX, Renderer, Seg, rgb_hex};
 use crate::tools::ToolState;
 use crate::ui;
@@ -34,6 +35,14 @@ pub use sequences::SeqPrompt;
 pub use studio::{JoinDialog, LivePrompt, Studio};
 pub use sync::Link;
 
+/// Videos, GIFs, live cursors: at most this often (the view moving: the frame cap).
+const SLOW_FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
+/// Background work (loading, proxies, saving) is looked after this often.
+const WORK_EVERY: Duration = Duration::from_millis(100);
+/// A message shows this long.
+const STATUS_FOR: Duration = Duration::from_secs(5);
+/// Reasons that draw at the frame cap.
+const FAST: u16 = why::INPUT | why::UI | why::MOTION;
 /// Max bytes of texture data uploaded per frame, so big drops don't cause a hitch.
 const UPLOAD_BUDGET_PER_FRAME: usize = 96 * 1024 * 1024;
 /// Boards that have a file are saved on their own this long after their last save
@@ -269,6 +278,21 @@ pub struct App {
     pub exit_requested: bool,
     /// A redraw was skipped by the frame cap and is still owed.
     redraw_deferred: bool,
+    /// Why the next frame is drawn (`stats::why`), and why it keeps drawing at the frame cap (set
+    /// during a frame: `animate`).
+    why_next: u16,
+    anim_why: u16,
+    /// The F3 overlay's numbers.
+    pub stats: stats::Stats,
+    gpu_timer: Option<stats::GpuTimer>,
+    /// When the next video frame / GIF frame is due (`about_to_wait` wakes then, one frame for all).
+    video_due: Option<Instant>,
+    gif_due: Option<Instant>,
+    /// egui wants a frame then (a tooltip after a delay, the text cursor blinking).
+    ui_due: Option<Instant>,
+    /// The window has the keyboard (another app is in front: false), is minimized.
+    pub focused: bool,
+    pub minimized: bool,
     saved_revision: u64,
     save_rx: Option<Receiver<Result<SaveOutcome, String>>>,
     last_autosave: Instant,
@@ -304,6 +328,10 @@ pub struct App {
     autosaving: bool,
     /// Crop editor popup (one clip at a time) and running cuts.
     pub crop: Option<crate::crop::CropEditor>,
+    /// Right-click on a clip (without moving): its menu, where (points), for which clips.
+    pub clip_menu: Option<(egui::Pos2, Vec<MediaId>)>,
+    /// Where the right button went down (a click opens the clip menu, a drag pans).
+    pub right_press: Option<DVec2>,
     pub cut_jobs: Vec<crate::crop::CutJob>,
     /// Image sequences (`app/sequences.rs`): dropped frames that were asked about, clips being
     /// made, refreshed ones on their way to the board, and which clip came from which frames.
@@ -335,7 +363,6 @@ pub struct App {
     cards: Vec<arrivals::Card>,
     last_frame: Instant,
     start: Instant,
-    animating: bool,
     linear_output: bool,
     /// egui texture updates not yet applied (kept if a frame is skipped).
     pending_textures: egui::TexturesDelta,
@@ -484,6 +511,15 @@ impl App {
             unsaved_dialog: None,
             exit_requested: false,
             redraw_deferred: false,
+            why_next: 0,
+            anim_why: 0,
+            stats: stats::Stats::new(),
+            gpu_timer: None,
+            video_due: None,
+            gif_due: None,
+            ui_due: None,
+            focused: true,
+            minimized: false,
             saved_revision: 0,
             save_rx: None,
             last_autosave: Instant::now(),
@@ -509,6 +545,8 @@ impl App {
             grids: Vec::new(),
             pdf_jobs: Vec::new(),
             crop: None,
+            clip_menu: None,
+            right_press: None,
             crop_hook_done: false,
             cut_jobs: Vec::new(),
             seq_prompts: Vec::new(),
@@ -527,7 +565,6 @@ impl App {
             cards: Vec::new(),
             last_frame: Instant::now(),
             start: Instant::now(),
-            animating: false,
             linear_output,
             pending_textures: egui::TexturesDelta::default(),
             stage_log: String::new(),
@@ -600,7 +637,7 @@ impl App {
     }
 
     fn status_visible(&self) -> bool {
-        self.status.as_ref().is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(5))
+        self.status.as_ref().is_some_and(|(_, t)| t.elapsed() < STATUS_FOR)
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -659,6 +696,14 @@ impl App {
         if input && std::env::var_os("ELMNTL_TEST_DO").is_some() {
             return;
         }
+        if self.stats.log {
+            let name = format!("{event:?}");
+            let name = name.split([' ', '(', '{']).next().unwrap_or("").to_string();
+            *self.stats.events.entry(name).or_insert(0) += 1;
+        }
+        if input || matches!(event, WindowEvent::Resized(_) | WindowEvent::Focused(_) | WindowEvent::DroppedFile(_) | WindowEvent::ModifiersChanged(_)) {
+            self.why_next |= why::INPUT;
+        }
         match &event {
             WindowEvent::KeyboardInput { event: k, .. }
                 if k.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::AltRight) =>
@@ -682,7 +727,10 @@ impl App {
             }
         }
         let response = self.egui_state.on_window_event(&self.window, &event);
-        if response.repaint {
+        // (egui says "repaint" for RedrawRequested too: asking again there drew nonstop, at the frame
+        // cap, on every board, also an empty one. Found 25 Dec with the F3 overlay.)
+        if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
+            self.why_next |= why::INPUT;
             self.window.request_redraw();
         }
 
@@ -690,7 +738,12 @@ impl App {
             WindowEvent::CloseRequested => {
                 self.request_quit();
             }
+            // (Test copies: the steps say it, `focus:`.)
+            WindowEvent::Focused(f) if std::env::var_os("ELMNTL_TEST_DO").is_none() => self.set_focused(f),
             WindowEvent::Resized(size) => {
+                // (Minimized: Windows makes it 0 x 0. `is_minimized` said yes for test copies, which start
+                // without taking the focus.)
+                self.minimized = size.width == 0 || size.height == 0;
                 self.gpu.resize(size.width, size.height);
                 if let Some(b) = self.blur.as_mut() {
                     b.resize(&self.gpu.device, &mut self.egui_renderer, self.gpu.config.width, self.gpu.config.height);
@@ -743,36 +796,129 @@ impl App {
         }
     }
 
+    /// Asleep until the next thing that needs a frame (Illia, 25 Dec: "the whole PC micro-freezes"
+    /// with the app open; it drew nonstop). Each reason has its own pace, and all that's due goes into
+    /// one frame: moving the view, dragging and the interface at the frame cap; videos, GIFs and live
+    /// cursors at most 60 a second (`SLOW_FRAME`); background work looked at 10 times a second;
+    /// another app in front: Settings "In the background" (30) for all of it; minimized: work only,
+    /// nothing drawn. An empty or paused board draws nothing at all.
     pub fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let busy = self.redraw_deferred
-            || self.animating
-            || self.loader.in_flight > 0
+        self.tick_stats();
+        let now = Instant::now();
+        let work = self.loader.in_flight > 0
             || self.video_jobs.preparing > 0
             || self.video_jobs.proxies_pending > 0
             || self.is_saving()
-            || !self.pending_drops.is_empty()
-            || self.status_visible()
-            || matches!(ffmpeg::status(), ffmpeg::Status::Searching | ffmpeg::Status::Downloading);
-        // Frame cap (Settings): never redraw sooner than one frame after the last frame.
-        let next = self.last_frame + self.prefs.min_frame();
-        if !busy {
-            // Asleep until something happens, or the next look for updates is due.
-            match self.updater.due() {
-                Some(t) if Instant::now() >= t.max(next) => {
-                    event_loop.set_control_flow(ControlFlow::Wait);
-                    self.window.request_redraw();
-                }
-                Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t.max(next))),
-                None => event_loop.set_control_flow(ControlFlow::Wait),
+            || matches!(ffmpeg::status(), ffmpeg::Status::Searching | ffmpeg::Status::Downloading)
+            || self.anim_why & why::WORK != 0;
+        let last = self.last_frame;
+        let (fast, slow) = (last + self.frame_gap(true), last + self.frame_gap(false));
+        let mut wants: Vec<(Instant, u16)> = Vec::new();
+        if self.redraw_deferred {
+            let fast_one = self.why_next & FAST != 0;
+            wants.push((if fast_one { fast } else { slow }, self.why_next.max(why::OTHER)));
+        }
+        if !self.pending_drops.is_empty() {
+            wants.push((now, why::INPUT));
+        }
+        if work {
+            wants.push((last + WORK_EVERY, why::WORK));
+        }
+        if let Some((_, at)) = &self.status {
+            let end = *at + STATUS_FOR;
+            if end > last {
+                wants.push((end, why::MESSAGE)); // (once more, to take it away)
             }
-        } else if Instant::now() >= next {
-            self.redraw_deferred = false;
-            event_loop.set_control_flow(ControlFlow::Wait);
-            self.window.request_redraw();
-        } else {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(next)); // wakes us for the next slot
+        }
+        if let Some(t) = self.updater.due() {
+            wants.push((t, why::WORK));
+        }
+        if !self.minimized {
+            if self.anim_why & (why::MOTION | why::UI | why::TEST) != 0 {
+                wants.push((fast, self.anim_why & (why::MOTION | why::UI | why::TEST)));
+            }
+            if self.anim_why & why::LIVE != 0 {
+                wants.push((slow, why::LIVE));
+            }
+            if let Some(t) = self.video_due {
+                wants.push((t.max(slow), why::VIDEO));
+            }
+            if let Some(t) = self.gif_due {
+                wants.push((t.max(slow), why::MOTION));
+            }
+            if let Some(t) = self.ui_due {
+                wants.push((t.max(fast), why::UI));
+            }
+        } else if self.anim_why & why::LIVE != 0 {
+            wants.push((last + WORK_EVERY, why::LIVE));
+        }
+        let next = wants.iter().map(|w| w.0).min();
+        let stats = self.stats.next_tick();
+        match next {
+            Some(t) if t <= now => {
+                self.redraw_deferred = false;
+                self.why_next |= wants.iter().filter(|w| w.0 <= now).fold(0, |a, w| a | w.1);
+                self.window.request_redraw();
+                event_loop.set_control_flow(stats.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+            }
+            Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(stats.map_or(t, |s| s.min(t)))),
+            None => event_loop.set_control_flow(stats.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)),
         }
     }
+
+    /// The least time between two frames: at the frame cap (`fast`: moving, dragging, the interface)
+    /// or at most 60 a second; another app in front, Settings "In the background" too.
+    fn frame_gap(&self, fast: bool) -> Duration {
+        let mut gap = self.prefs.min_frame();
+        if !fast {
+            gap = gap.max(SLOW_FRAME);
+        }
+        if !self.focused
+            && let Some(bg) = self.prefs.background_frame()
+        {
+            gap = gap.max(bg);
+        }
+        gap
+    }
+
+    /// Once a second, while the F3 overlay is on (or a test copy logs them): new numbers.
+    fn tick_stats(&mut self) {
+        let now = Instant::now();
+        if !self.stats.due(now) {
+            return;
+        }
+        let mut decoders = [0usize; 3];
+        let mut hw_ok = 0;
+        let mut clips = [0usize; 3];
+        let owner = self.media.owner;
+        for (_, m) in self.media.videos_mut() {
+            let v = m.video.as_ref().expect("video");
+            for s in [&v.session, &v.next].into_iter().flatten() {
+                decoders[s.how() as usize] += 1;
+                hw_ok += s.on_card() as usize;
+            }
+            if m.owner == owner {
+                let i = if v.paused { 2 } else if v.session.is_some() || v.next.is_some() { 0 } else { 1 };
+                clips[i] += 1;
+            }
+        }
+        let (focused, minimized) = (self.focused, self.minimized);
+        self.stats.tick(now, |s| {
+            (s.decoders, s.hw_ok, s.clips, s.focused, s.minimized) = (decoders, hw_ok, clips, focused, minimized);
+        });
+        if self.stats.overlay {
+            self.why_next |= why::OVERLAY;
+            self.window.request_redraw();
+        }
+    }
+
+    /// Another app came in front (false) or this one again.
+    pub fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+        crate::priority::set_background(!focused);
+        self.window.request_redraw();
+    }
+
 
     // -----------------------------------------------------------------------
     // Frame
@@ -782,10 +928,15 @@ impl App {
         let now = Instant::now();
         // Frame cap (Settings, 120 fps at first): input (mouse moves etc.) can ask for redraws
         // far more often. Skip this one; about_to_wait schedules a redraw at the next allowed time.
-        if now < self.last_frame + self.prefs.min_frame() {
+        if now < self.last_frame + self.frame_gap(self.why_next & FAST != 0) {
             self.redraw_deferred = true;
             return;
         }
+        // (What the last frame wanted to keep going counts too: it may have come by another way.)
+        let reasons = match std::mem::take(&mut self.why_next) | self.anim_why {
+            0 => why::OTHER,
+            w => w,
+        };
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
         if dt > 0.0 {
@@ -831,25 +982,28 @@ impl App {
         let visible: Vec<Item> = visible_ids.iter().filter_map(|id| self.board.get(*id).cloned()).collect();
         stages.mark("prep");
 
-        self.animating = false;
+        self.anim_why = 0;
         if let Some(s) = &mut self.splash {
             s.tick(dt);
-            self.animating = s.animating();
+            if s.animating() {
+                self.anim_why |= why::MOTION;
+            }
             if s.done() {
                 self.splash = None;
                 self.egui_renderer.callback_resources.remove::<crate::splash::SplashGpu>();
             }
         }
-        if moving
-            || self.grab.busy()
+        if moving || self.tab_fade.is_some() {
+            self.anim_why |= why::MOTION;
+        }
+        if self.grab.busy()
             || !self.cut_jobs.is_empty()
             || self.sequences.busy()
             || self.exporting.is_some()
             || self.copy_rx.is_some()
             || self.picker.busy()
-            || self.tab_fade.is_some()
         {
-            self.animating = true; // keep polling the helper / cuts and moving the progress
+            self.anim_why |= why::WORK; // keep polling the helper / cuts and moving the progress
         }
         self.pump_online();
         if let Some(msg) = self.updater.poll() {
@@ -860,7 +1014,7 @@ impl App {
             }
         }
         if self.updater.busy() {
-            self.animating = true;
+            self.anim_why |= why::WORK;
         }
         // ELMNTL_UPDATE_AUTO=1: install a found update without clicking, one try (for testing).
         static TRIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -876,6 +1030,12 @@ impl App {
         self.update_waiting();
         self.update_crop();
         stages.mark("video");
+        if self.minimized {
+            // Nothing to see: the work above goes on (at `WORK_EVERY`), no drawing.
+            self.poll_unsaved_dialog();
+            self.stats.frame(reasons, now.elapsed().as_secs_f64() * 1000.0);
+            return;
+        }
         self.poll_unsaved_dialog();
         self.pump_notes();
         self.update_notes(&visible);
@@ -895,6 +1055,20 @@ impl App {
         stages.mark("ui");
 
         // Acquire the frame.
+        let acquire_start = now.elapsed();
+        // (F3 overlay: the card's own time for this frame.)
+        let timing = self.stats.next_tick().is_some();
+        if timing && self.gpu_timer.is_none() {
+            self.gpu_timer = stats::GpuTimer::new(&self.gpu.device, &self.gpu.queue);
+        }
+        if timing {
+            let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+            if let Some(ms) = self.gpu_timer.as_ref().and_then(|t| t.take()) {
+                self.stats.gpu_frame(ms);
+            }
+        }
+        let timer = self.gpu_timer.as_ref().filter(|_| timing);
+        let timed = timer.is_some_and(|t| t.writes(0).is_some());
         let surface_texture = match self.gpu.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => t,
             wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
@@ -909,6 +1083,7 @@ impl App {
             _ => return,
         };
         stages.mark("acquire");
+        let acquire = now.elapsed();
         let view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let canvas_view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.gpu.canvas_format),
@@ -944,7 +1119,7 @@ impl App {
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: if timed { timer.and_then(|t| t.writes(0)) } else { None },
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -993,7 +1168,7 @@ impl App {
                         ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: if timed { timer.and_then(|t| t.writes(1)) } else { None },
                     occlusion_query_set: None,
                     multiview_mask: None,
                 })
@@ -1004,7 +1179,14 @@ impl App {
             pixel = self.picker.read(device, &mut encoder, &surface_texture.texture, mouse);
         }
 
+        if timed && let Some(t) = timer {
+            t.resolve(&mut encoder);
+        }
         queue.submit(egui_cmds.into_iter().chain(std::iter::once(encoder.finish())));
+        if timed && let Some(t) = timer {
+            t.submitted();
+        }
+        let cpu = now.elapsed().saturating_sub(acquire.saturating_sub(acquire_start));
         if let Some(b) = pixel {
             self.picker.sent(b);
         }
@@ -1020,13 +1202,15 @@ impl App {
 
         let had_action = actions.any();
         self.run_actions(actions);
-        let repaint_now = full_output
-            .viewport_output
-            .get(&egui::ViewportId::ROOT)
-            .is_some_and(|v| v.repaint_delay.is_zero());
+        let delay = full_output.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay);
+        let repaint_now = delay.is_some_and(|d| d.is_zero());
+        // (Later: a tooltip that shows after a moment, the text cursor blinking.)
+        self.ui_due = delay.filter(|d| !d.is_zero() && *d < Duration::from_secs(5)).map(|d| Instant::now() + d);
         if repaint_now || had_action {
+            self.why_next |= why::UI;
             self.window.request_redraw();
         }
+        self.stats.frame(reasons, cpu.as_secs_f64() * 1000.0);
     }
 
     fn run_actions(&mut self, a: ui::UiActions) {
@@ -1140,6 +1324,17 @@ impl App {
         if let Some((from, to)) = a.move_tab {
             self.move_tab(from, to);
         }
+        if let Some((clips, on)) = a.always_play {
+            for mid in clips {
+                if let Some(v) = self.video_mut(mid) {
+                    v.always_play = on;
+                }
+            }
+            self.board.touch(); // (saved in the board file, like the speed)
+        }
+        if a.always_play_done {
+            self.clip_menu = None;
+        }
         if let Some(id) = a.timeout_peer {
             self.timeout_peer(id);
         }
@@ -1209,6 +1404,10 @@ impl App {
     }
 
     fn update_animations(&mut self, visible: &[Item]) {
+        self.gif_due = None;
+        if self.minimized {
+            return;
+        }
         let t_ms = self.start.elapsed().as_millis() as u64;
         let mut seen: HashSet<MediaId> = HashSet::new();
         for item in visible {
@@ -1218,7 +1417,10 @@ impl App {
             let Some(m) = self.media.map.get_mut(&item.media) else { continue };
             let media::Media { animation, texture, .. } = m;
             if let (Some(anim), Some(tex)) = (animation.as_mut(), texture.as_ref()) {
-                self.animating = true;
+                if let Some(ms) = anim.next_change_ms(t_ms) {
+                    let at = Instant::now() + Duration::from_millis(ms);
+                    self.gif_due = Some(self.gif_due.map_or(at, |d| d.min(at)));
+                }
                 let f = anim.frame_at(t_ms);
                 if f != anim.shown {
                     self.renderer.update_texture(&self.gpu.queue, tex, &anim.frames[f]);
@@ -1233,21 +1435,46 @@ impl App {
     fn update_videos(&mut self, visible: &[Item]) {
         let now = Instant::now();
         let zoom = self.camera.zoom;
+        // When the next frame of a playing clip is due (all clips: one frame, `about_to_wait`).
+        let mut due: Option<Instant> = None;
+        let mut due_at = |t: Instant| due = Some(due.map_or(t, |d: Instant| d.min(t)));
+        let soon = now + Duration::from_millis(30);
 
         // (Clips just outside play too, small: moving or zooming out, they're there already.)
+        // Minimized: none (the app plays no sound, so nothing is heard either).
         let mut heights: HashMap<MediaId, f64> = HashMap::new();
         let (vmin, vmax) = self.camera.visible_world();
-        let margin = (vmax - vmin) * 0.15;
-        for id in self.board.query_rect(vmin - margin, vmax + margin) {
+        let margin = (vmax - vmin) * video::VIEW_MARGIN;
+        let around = if self.minimized { Vec::new() } else { self.board.query_rect(vmin - margin, vmax + margin) };
+        for id in around {
             let Some((media, h)) = self.board.get(id).map(|it| (it.media, it.size.y * zoom)) else { continue };
             if self.media.get(media).is_some_and(|m| m.video.is_some()) {
                 let near = heights.entry(media).or_insert(0.0);
                 *near = near.max(h.min(200.0));
             }
         }
-        for it in visible {
+        for it in visible.iter().filter(|_| !self.minimized) {
             if let Some(h) = heights.get_mut(&it.media) {
                 *h = h.max(it.size.y * zoom);
+            }
+        }
+        // "Always play when out of view" (right-click a clip): it goes on decoding, small, out of view
+        // too (not on other tabs, not minimized).
+        if !self.minimized {
+            let owner = self.media.owner;
+            let mut sizes: HashMap<MediaId, f64> = HashMap::new();
+            for it in self.board.items() {
+                let h = sizes.entry(it.media).or_insert(0.0);
+                *h = h.max(it.size.y * zoom);
+            }
+            for (id, m) in self.media.videos_mut() {
+                let v = m.video.as_ref().expect("video");
+                if v.always_play && !v.paused && m.owner == owner && !heights.contains_key(&id) {
+                    let h = sizes.get(&id).copied().unwrap_or(0.0);
+                    if h > 0.0 {
+                        heights.insert(id, h.clamp(Tier::UP[1] + 1.0, 200.0));
+                    }
+                }
             }
         }
 
@@ -1294,7 +1521,7 @@ impl App {
         for d in desired.iter_mut() {
             if d.1 != Tier::Poster {
                 playing += 1;
-                if playing > video::PLAY_BUDGET {
+                if playing > self.prefs.decoders() {
                     d.1 = Tier::Poster;
                 }
             }
@@ -1382,12 +1609,12 @@ impl App {
                         (v.want_seek, v.sharpen) = (true, None);
                         spawns += 1;
                     } else {
-                        self.animating = true; // (soon)
+                        due_at(soon);
                     }
                 }
                 (Some(h), _) => {
                     v.sharpen = Some((h, now));
-                    self.animating = true;
+                    due_at(soon);
                 }
             }
             if v.paused && v.want_seek && v.seek_rx.is_none() {
@@ -1398,12 +1625,15 @@ impl App {
                 }
             }
             if v.seek_rx.is_some() {
-                self.animating = true; // keep polling until the frame arrives
+                due_at(soon); // keep polling until the frame arrives
             }
 
             // While zooming, what plays goes on as it is until the size has settled.
             let settled = now - v.tier_since >= video::SETTLE || (v.session.is_none() && v.next.is_none());
-            if tier == Tier::Poster && (settled || v.paused) {
+            // Out of view (paused by the view, never by the user): stops decoding after a moment, so
+            // panning past doesn't stop and start it; the last picture stays. Minimized: at once.
+            let gone = now - v.tier_since >= video::OUT_OF_VIEW_WAIT || self.minimized || (v.session.is_none() && v.next.is_none());
+            if tier == Tier::Poster && (gone || v.paused) {
                 v.stop(); // the last decoded frame stays on screen
                 continue;
             }
@@ -1418,7 +1648,7 @@ impl App {
                 // Moved, or paused long ago: a decoder gets ready where it is now.
                 if v.session.is_none() && v.next.is_none() && selected.contains(&id) && ff.is_some() {
                     if v.want_seek || v.seek_rx.is_some() || now - v.paused_since < video::SETTLE || spawns >= video::MAX_SPAWNS_PER_FRAME {
-                        self.animating = true; // (soon)
+                        due_at(soon);
                     } else if v.retry_at.is_none_or(|t| now >= t)
                         && let (Some(ff), Some((path, w, h)), Some(info)) = (&ff, v.source_for(tier), v.info)
                     {
@@ -1482,10 +1712,21 @@ impl App {
             if let Some(t) = v.active_tier() {
                 stats.playing[t as usize] += 1;
             }
-            if v.session.is_some() || v.next.is_some() {
-                self.animating = true;
+            for s in [&v.session, &v.next].into_iter().flatten() {
+                match s.next_due() {
+                    Some(t) => due_at(t),
+                    None => due_at(soon), // (warming up: no clock yet)
+                }
             }
         }
+        // (A paused clip's decoder that hasn't shown its frame yet.)
+        for (_, m) in self.media.videos_mut() {
+            let v = m.video.as_ref().expect("video");
+            if v.paused && [&v.session, &v.next].into_iter().flatten().any(|s| !s.worked()) {
+                due_at(soon);
+            }
+        }
+        self.video_due = due;
         self.video_stats = stats;
         if self.play_log.since.elapsed() > Duration::from_secs(1) {
             let PlayLog { late, starts, .. } = std::mem::replace(&mut self.play_log, PlayLog::new());
@@ -1530,7 +1771,7 @@ impl App {
             }
             keep
         });
-        self.animating = true; // keep drawing until every fade is done
+        self.anim_why |= why::MOTION; // keep drawing until every fade is done
     }
 
     /// 0..1 opacity of an item that's fading in (1 = normal).
@@ -1743,7 +1984,7 @@ impl App {
             }
         }
         if !self.note_pending.is_empty() || (!still && visible.iter().any(|it| it.is_note())) {
-            self.animating = true;
+            self.anim_why |= why::MOTION;
         }
     }
 
@@ -2074,7 +2315,7 @@ impl App {
         let Some(ed) = self.crop.as_mut() else { return };
         let ffmpeg::Status::Ready(ff) = ffmpeg::status() else { return };
         if ed.update(&ff, Instant::now()) {
-            self.animating = true;
+            self.anim_why |= why::WORK;
         }
     }
 
@@ -2690,7 +2931,7 @@ impl App {
             return Some(id);
         }
         let (name, kind, ext, origin, hash) = (m.name.clone(), m.kind, m.ext.clone(), m.origin.clone(), m.hash);
-        let playing = m.video.as_ref().map(|v| (v.paused, v.paused_at, v.speed));
+        let playing = m.video.as_ref().map(|v| (v.paused, v.paused_at, v.speed, v.always_play));
         let max_side = self.gpu.max_texture_side;
         let source = match (&origin, kind) {
             (Origin::Pending, _) | (Origin::Memory(_), MediaKind::Video) => return None,
@@ -2706,10 +2947,11 @@ impl App {
         let new = self.media.create(name, kind, origin, ext);
         if let Some(m) = self.media.map.get_mut(&new) {
             m.hash = hash;
-            if let (Some(v), Some((paused, at, speed))) = (m.video.as_mut(), playing) {
+            if let (Some(v), Some((paused, at, speed, always))) = (m.video.as_mut(), playing) {
                 v.paused = paused;
                 v.paused_at = at;
                 v.speed = speed;
+                v.always_play = always;
                 v.want_seek = paused && at > 0.0;
             }
         }
@@ -3090,6 +3332,7 @@ impl App {
                         v.paused = rec.paused;
                         v.paused_at = rec.time;
                         v.speed = rec.speed.clamp(0.05, 4.0);
+                        v.always_play = rec.always;
                         v.want_seek = rec.paused && rec.time > 0.0;
                     }
                     self.video_jobs.prepare(
@@ -4068,6 +4311,7 @@ fn save_media(id: MediaId, m: &media::Media) -> SaveMedia {
         paused: m.video.as_ref().is_some_and(|v| v.paused),
         time: m.video.as_ref().map_or(0.0, |v| v.media_time(Instant::now())),
         speed: m.video.as_ref().map_or(1.0, |v| v.speed),
+        always: m.video.as_ref().is_some_and(|v| v.always_play),
     }
 }
 

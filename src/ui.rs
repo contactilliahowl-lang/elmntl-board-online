@@ -29,6 +29,10 @@ pub enum PlayAction {
 
 #[derive(Default)]
 pub struct UiActions {
+    /// The clip menu (right-click): "Always play when out of view" for these clips, on or off;
+    /// the menu goes.
+    pub always_play: Option<(Vec<MediaId>, bool)>,
+    pub always_play_done: bool,
     pub new_board: bool,
     pub open: bool,
     pub save: bool,
@@ -92,7 +96,9 @@ pub struct UiActions {
 
 impl UiActions {
     pub fn any(&self) -> bool {
-        self.new_board
+        self.always_play.is_some()
+            || self.always_play_done
+            || self.new_board
             || self.open
             || self.save
             || self.save_as
@@ -138,6 +144,74 @@ pub(crate) fn cmd_label() -> &'static str {
     if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" }
 }
 
+/// Right-click on a clip: "Always play when out of view" (25 Dec). Several selected clips: all of
+/// them. Off at first: a clip out of view stops decoding and keeps its picture.
+fn draw_clip_menu(app: &App, ctx: &egui::Context, actions: &mut UiActions) {
+    let Some((at, clips)) = &app.clip_menu else { return };
+    let video = |m: &MediaId| app.media.get(*m).and_then(|m| m.video.as_ref());
+    let on = clips.iter().all(|m| video(m).is_some_and(|v| v.always_play));
+    let area = egui::Area::new(egui::Id::unique("clip-menu")).fixed_pos(*at).order(egui::Order::Foreground).constrain(true).show(ctx, |ui| {
+        egui::Frame::menu(ui.style()).show(ui, |ui| {
+            let mut v = on;
+            let label = if clips.len() > 1 { format!("Always play when out of view ({} clips)", clips.len()) } else { "Always play when out of view".into() };
+            if ui.checkbox(&mut v, label).on_hover_text("Off: it stops when you look away and goes on where it would be").clicked() {
+                actions.always_play = Some((clips.clone(), v));
+                actions.always_play_done = true;
+            }
+        });
+    });
+    let outside = ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer();
+    if outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        actions.always_play_done = true;
+    }
+}
+
+/// F3: what the app draws and why, what video costs (`stats.rs`), top left under the bar.
+fn draw_stats(app: &App, ctx: &egui::Context) {
+    if !app.stats.overlay {
+        return;
+    }
+    let s = &app.stats.shown;
+    let why: Vec<String> =
+        s.why.iter().zip(crate::stats::why::NAMES).filter(|(n, _)| **n > 0).map(|(n, w)| format!("{w} {n}")).collect();
+    let text = format!(
+        "redraws  {}/s   {}\n\
+         cpu      {:.1} ms a frame (slowest {:.1})\n\
+         gpu      {:.1} ms a frame (slowest {:.1})\n\
+         decoders {} small, {} normal, {} on the card ({} really on the card)\n\
+         decoded  {} frames/s\n\
+         uploads  {:.1} MB/s\n\
+         memory   textures {:.0} MB, video memory {}\n\
+         clips    {} playing, {} out of view, {} paused\n\
+         window   {}{}",
+        s.frames,
+        if why.is_empty() { "-".to_string() } else { why.join(", ") },
+        s.cpu_ms,
+        s.cpu_max,
+        s.gpu_ms,
+        s.gpu_max,
+        s.decoders[0],
+        s.decoders[1],
+        s.decoders[2],
+        s.hw_ok,
+        s.decoded,
+        s.upload_mb,
+        s.tex_mb,
+        s.vram_mb.map_or("?".to_string(), |v| format!("{v:.0} MB")),
+        s.clips[0],
+        s.clips[1],
+        s.clips[2],
+        if s.focused { "focused" } else { "not focused" },
+        if s.minimized { ", minimized" } else { "" },
+    );
+    let at = Pos2::new(12.0, crate::topbar::BOTTOM + 8.0);
+    egui::Area::new(egui::Id::unique("stats-overlay")).fixed_pos(at).interactable(false).order(egui::Order::Foreground).show(ctx, |ui| {
+        egui::Frame::new().fill(Color32::from_black_alpha(200)).corner_radius(6.0).inner_margin(10.0).show(ui, |ui| {
+            ui.label(egui::RichText::new(text).monospace().size(12.0).color(Color32::from_rgb(0xd7, 0xd7, 0xd7)));
+        });
+    });
+}
+
 pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     let ctx = ui.ctx().clone();
     let mut actions = UiActions::default();
@@ -179,6 +253,8 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     draw_update_popup(app, &ctx, &mut actions);
     draw_note_colors(app, &ctx, ppp);
     draw_note_editor(app, &ctx, ppp, &mut actions);
+    draw_stats(app, &ctx);
+    draw_clip_menu(app, &ctx, &mut actions);
 
     if app.show_help {
         let mut open = true;

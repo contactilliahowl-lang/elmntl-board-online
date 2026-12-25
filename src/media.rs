@@ -357,6 +357,16 @@ impl Animation {
         Self { frames, ends_ms, total_ms: acc.max(1), shown: 0 }
     }
 
+    /// Milliseconds until another frame shows (None: one frame only).
+    pub fn next_change_ms(&self, t_ms: u64) -> Option<u64> {
+        if self.frames.len() < 2 {
+            return None;
+        }
+        let t = (t_ms % self.total_ms as u64) as u32;
+        let end = self.ends_ms.get(self.frame_at(t_ms)).copied().unwrap_or(self.total_ms);
+        Some(end.saturating_sub(t).max(1) as u64)
+    }
+
     pub fn frame_at(&self, t_ms: u64) -> usize {
         let t = (t_ms % self.total_ms as u64) as u32;
         self.ends_ms.partition_point(|&end| end <= t).min(self.frames.len() - 1)

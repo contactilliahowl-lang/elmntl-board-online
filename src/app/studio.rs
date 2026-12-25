@@ -522,7 +522,7 @@ impl App {
 
     fn pump_share(&mut self) {
         let Some(share) = &mut self.share else { return };
-        self.animating = true; // (keeps looking for the server)
+        self.anim_why |= why::WORK; // (keeps looking for the server)
         let doc = share.doc;
         if let Some(s) = self.studios.iter().find(|s| s.local && s.live()) {
             if !share.asked
@@ -609,8 +609,6 @@ impl App {
         if !testing() {
             return;
         }
-        self.animating = true;
-        self.wake_in(Duration::from_millis(50)); // (keep going while covered by other windows)
         let t = self.test.get_or_insert_with(|| {
             let var = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
             TestPlan {
@@ -632,8 +630,34 @@ impl App {
                 started: Instant::now(),
                 last: Instant::now(),
                 count: 0,
+                wake_at: None,
             }
         });
+        // Frames only when the next thing is due (it used to draw nonstop: a test copy cost more than
+        // the real app, and `stats` couldn't be measured). (Woken from a thread: covered by other
+        // windows too.)
+        let now = Instant::now();
+        let soon = now + Duration::from_millis(50);
+        let busy = t.join.is_some() || t.share || !t.open.is_empty() || t.add.is_some() || t.grab.is_some();
+        let next = [
+            busy.then_some(soon),
+            t.menu.as_ref().map(|_| t.last + Duration::from_secs(3)),
+            (!t.steps.is_empty()).then(|| (t.started + Duration::from_secs(6)).max(t.last_step + Duration::from_millis(1001))),
+            (!t.view.is_empty()).then(|| t.started + Duration::from_secs(3) * (t.views_shown + 1)),
+            t.goto.as_ref().map(|_| t.started + Duration::from_secs(6)),
+            t.notes.map(|every| t.last + every),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        if let Some(at) = next
+            && t.wake_at.is_none_or(|w| w <= now || at < w)
+        {
+            t.wake_at = Some(at.max(soon));
+            let d = at.max(soon) - now;
+            self.wake_in(d);
+        }
+        let Some(t) = self.test.as_mut() else { return };
         if let Some(link) = t.join.take() {
             self.join_studio(&link);
             self.file_menu_open = false;
@@ -670,6 +694,7 @@ impl App {
             t.last_step = Instant::now();
             let step = t.steps.remove(0);
             log::info!("test: {step}");
+            self.why_next |= why::TEST;
             self.save_prompt = None;
             let (what, arg) = step.split_once(':').unwrap_or((&step, ""));
             let uv = arg.split_once(',').and_then(|(u, v)| Some(DVec2::new(u.parse().ok()?, v.parse().ok()?))).unwrap_or_default();
@@ -804,6 +829,32 @@ impl App {
                 }
                 "shift" => self.mods = if arg == "1" { winit::keyboard::ModifiersState::SHIFT } else { Default::default() },
                 "look" => {} // (time for a picture)
+                // What it costs (`stats`): the F3 overlay; all clips paused or playing; as if another app
+                // were in front (1) or not; minimized and back.
+                "overlay" => self.stats.overlay = arg != "0",
+                "pauseall" => self.set_all_paused(arg != "0"),
+                // "Always play when out of view" for the selected clips (as the clip menu does it); the
+                // clip menu at the selected item (as a right click there).
+                "always" => {
+                    let clips: Vec<MediaId> = self.board.items().iter().filter(|it| self.selection.contains(&it.id)).map(|it| it.media).collect();
+                    let mut a = crate::ui::UiActions { always_play: Some((clips, arg != "0")), ..Default::default() };
+                    a.always_play_done = true;
+                    self.run_actions(a);
+                }
+                "clipmenu" => {
+                    if let Some((a, b)) = self.board.bounds(Some(&self.selection)) {
+                        let at = self.camera.world_to_screen((a + b) * 0.5);
+                        self.on_cursor_moved(at);
+                        self.on_mouse_button(winit::event::MouseButton::Right, Pressed);
+                        self.on_mouse_button(winit::event::MouseButton::Right, Released);
+                    }
+                }
+                "focus" => self.set_focused(arg != "0"),
+                "minimize" => self.window.set_minimized(true),
+                "restore" => {
+                    self.window.set_minimized(false);
+                    self.window.request_redraw();
+                }
                 "tools" => {} // (they always show now; old test scripts still say it)
                 "dup" => self.duplicate_selection(),
                 "align" => {
@@ -1008,6 +1059,8 @@ pub struct TestPlan {
     started: Instant,
     last: Instant,
     count: u64,
+    /// A frame is asked for then (from a thread).
+    wake_at: Option<Instant>,
 }
 
 impl App {

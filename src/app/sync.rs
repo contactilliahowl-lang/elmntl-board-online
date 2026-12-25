@@ -699,7 +699,7 @@ impl App {
             n += 1;
             if n >= 2000 {
                 on.more = true;
-                self.animating = true;
+                self.anim_why |= why::LIVE;
                 break;
             }
         }
@@ -717,7 +717,7 @@ impl App {
                 let d = c - p.shown;
                 if d.length() * self.camera.zoom > 0.5 {
                     p.shown += d * (1.0 - (-dt * 18.0).exp());
-                    self.animating = true;
+                    self.anim_why |= why::LIVE;
                 } else {
                     p.shown = c;
                 }
@@ -783,7 +783,7 @@ impl App {
             return;
         }
         if on.last_send.elapsed() < SEND_EVERY {
-            self.animating = true; // send on a later frame
+            self.anim_why |= why::LIVE; // send on a later frame
             on.more = true;
             return;
         }
@@ -812,7 +812,7 @@ impl App {
             return;
         }
         if on.me_at.elapsed() < CURSOR_EVERY {
-            self.animating = true;
+            self.anim_why |= why::LIVE;
             on.more = true;
             return;
         }
@@ -843,7 +843,7 @@ impl App {
             return;
         }
         if on.cursor_at.elapsed() < CURSOR_EVERY {
-            self.animating = true;
+            self.anim_why |= why::LIVE;
             on.more = true;
             return;
         }
@@ -1117,7 +1117,7 @@ impl App {
         let ids: HashSet<ItemId> = self.board.items().iter().map(|it| it.id).collect();
         self.selection.retain(|id| ids.contains(id));
         on.more = true; // ours is sent by the next `send_changes`
-        self.animating = true;
+        self.anim_why |= why::LIVE;
         if fresh {
             self.saved_revision = self.board.revision;
             self.fit_view();

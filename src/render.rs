@@ -59,6 +59,18 @@ pub struct GpuTexture {
     pub height: u32,
 }
 
+impl Drop for GpuTexture {
+    fn drop(&mut self) {
+        crate::stats::TEXTURES.fetch_sub(texture_bytes(&self.texture), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// (Mip levels: a third more.)
+fn texture_bytes(t: &wgpu::Texture) -> i64 {
+    let base = t.width() as i64 * t.height() as i64 * 4;
+    if t.mip_level_count() > 1 { base * 4 / 3 } else { base }
+}
+
 pub struct Renderer {
     grid_pipeline: wgpu::RenderPipeline,
     quad_pipeline: wgpu::RenderPipeline,
@@ -355,6 +367,7 @@ fn build_texture(
     for (level, (w, h, data)) in levels.iter().enumerate() {
         write_level(queue, &texture, level as u32, *w, *h, data);
     }
+    crate::stats::TEXTURES.fetch_add(texture_bytes(&texture), std::sync::atomic::Ordering::Relaxed);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("media"),
@@ -368,6 +381,7 @@ fn build_texture(
 }
 
 fn write_level(queue: &wgpu::Queue, texture: &wgpu::Texture, level: u32, w: u32, h: u32, data: &[u8]) {
+    crate::stats::uploaded(data.len());
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture,

@@ -671,7 +671,9 @@ fn rounds(path: &Path, len: f64) -> String {
 pub fn spawn_decoder(ff: &Path, path: &Path, start: f64, len: Option<f64>, w: u32, h: u32, fps: f64, how: Decode) -> Result<Child, String> {
     use std::io::Write;
     let mut c = command(ff);
-    c.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", SAFE_PROTOCOLS]);
+    // (On the card: its messages say whether it really got the card, `video::DecodeSession::on_card`.)
+    let level = if how == Decode::Gpu { "verbose" } else { "error" };
+    c.args(["-hide_banner", "-loglevel", level, "-nostdin", "-protocol_whitelist", SAFE_PROTOCOLS]);
     match how {
         Decode::Small => c.args(["-threads", "1", "-filter_threads", "1"]),
         Decode::Soft => c.args(["-threads", "4"]),
@@ -684,7 +686,8 @@ pub fn spawn_decoder(ff: &Path, path: &Path, start: f64, len: Option<f64>, w: u3
     };
     c.args(["-map", "0:v:0", "-an", "-sn", "-dn", "-vf", &format!("scale={w}:{h}:flags=bilinear")]);
     c.args(["-pix_fmt", "rgba", "-fps_mode", "cfr", "-r", &format!("{fps:.3}"), "-f", "rawvideo", "pipe:1"]);
-    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    let err = if how == Decode::Gpu { Stdio::piped() } else { Stdio::null() };
+    let mut child = c.stdout(Stdio::piped()).stderr(err).spawn().map_err(|e| e.to_string())?;
     if let (Some(len), Some(mut list)) = (len, child.stdin.take()) {
         let _ = list.write_all(rounds(path, len).as_bytes()); // (ended already: there's no picture either)
     }

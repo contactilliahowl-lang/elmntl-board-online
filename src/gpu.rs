@@ -38,7 +38,8 @@ impl Gpu {
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("elmntl-board device"),
-            required_features: wgpu::Features::empty(),
+            // (The F3 overlay's frame time on the card, where it has the clock: `stats::GpuTimer`.)
+            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
             required_limits: adapter.limits(),
             ..Default::default()
         }))

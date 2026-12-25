@@ -54,10 +54,18 @@ pub struct Prefs {
     /// New pictures and videos come in sized to the view (at most 60 % of the window, never
     /// bigger than real). Off: at 100 %, their real size (Illia, 21 Dec).
     pub fit_new: bool,
+    /// Another app in front: at most this many frames per second (0 = as when in front). Videos
+    /// still play (25 Dec: the PC stuttered with the app open).
+    pub background_fps: u32,
+    /// Videos decoding at once, at most (the biggest on screen first; the rest keep their picture).
+    pub max_videos: u32,
 }
 
 /// The frame rate caps to pick from (Illia, 21 Dec).
 pub const FPS_CAPS: [u32; 6] = [60, 90, 120, 180, 240, 360];
+/// In the background: 30, 60 or no cap of its own (0).
+pub const BACKGROUND_FPS: [u32; 3] = [30, 60, 0];
+pub const MAX_VIDEOS: [u32; 4] = [12, 24, 36, 60];
 
 /// The sizes there are.
 pub const HUD_SIZES: std::ops::RangeInclusive<u32> = 50..=200;
@@ -66,7 +74,7 @@ const HUD_WAIT: f64 = 0.6;
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { splash: true, smooth: true, snap: true, messages: true, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0, shape_round: 0.0, shape_size: 4.0, seq_fps: 30, frame: crate::frames::WIDE, hud: 100, fps: 120, many_windows: false, fit_new: true }
+        Prefs { splash: true, smooth: true, snap: true, messages: true, pen_color: [0xff; 3], pen_size: 4.0, eraser_size: 20.0, shape_round: 0.0, shape_size: 4.0, seq_fps: 30, frame: crate::frames::WIDE, hud: 100, fps: 120, many_windows: false, fit_new: true, background_fps: 30, max_videos: 24 }
     }
 }
 
@@ -83,6 +91,17 @@ impl Prefs {
     pub fn min_frame(&self) -> std::time::Duration {
         let fps = if FPS_CAPS.contains(&self.fps) { self.fps } else { 120 };
         std::time::Duration::from_nanos(1_000_000_000 / fps as u64)
+    }
+
+    /// Another app in front: the time between two frames at least (None: no cap of its own).
+    pub fn background_frame(&self) -> Option<std::time::Duration> {
+        let fps = if BACKGROUND_FPS.contains(&self.background_fps) { self.background_fps } else { 30 };
+        (fps > 0).then(|| std::time::Duration::from_nanos(1_000_000_000 / fps as u64))
+    }
+
+    /// Videos decoding at once, at most.
+    pub fn decoders(&self) -> usize {
+        if MAX_VIDEOS.contains(&self.max_videos) { self.max_videos as usize } else { 24 }
     }
 
     pub fn save(&self) {
@@ -201,7 +220,7 @@ impl Dialog {
 }
 
 const WIDTH: f32 = 492.0;
-const HEIGHT: f32 = 576.0; // (the General tab, all its rows)
+const HEIGHT: f32 = 700.0; // (the General tab, all its rows)
 
 pub fn draw(app: &mut App, ctx: &egui::Context) {
     let Some(mut d) = app.prefs_dialog.take() else { return };
@@ -291,31 +310,36 @@ fn general(app: &mut App, ui: &mut egui::Ui, d: &mut Dialog) {
     toggle(ui, "Several windows at once", "Each one joins live as another person. Off = shows the open one", &mut p.many_windows);
     toggle(ui, "New pictures fit the view", "Their size follows your zoom. Off = they come in at 100%", &mut p.fit_new);
     hud_size(ui, p.hud, &mut d.hud);
-    fps_cap(ui, &mut p.fps);
+    choices(ui, "Frame rate cap", "Frames per second, at most", &FPS_CAPS.map(|c| (c, c.to_string())), 40.0, &mut p.fps);
+    let bg = BACKGROUND_FPS.map(|c| (c, if c == 0 { "No cap".to_string() } else { c.to_string() }));
+    choices(ui, "In the background", "Frames per second while another app is in front", &bg, 58.0, &mut p.background_fps);
+    let videos = MAX_VIDEOS.map(|c| (c, c.to_string()));
+    choices(ui, "Videos at once", "The biggest on screen play, the rest keep their picture", &videos, 40.0, &mut p.max_videos);
 }
 
-/// Frame rate cap: one small button per choice, the one in use filled.
-fn fps_cap(ui: &mut egui::Ui, fps: &mut u32) {
+/// A setting with a few choices: one small button each, the one in use filled.
+fn choices(ui: &mut egui::Ui, title: &str, about: &str, options: &[(u32, String)], w: f32, value: &mut u32) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::hover());
     let ctx = ui.ctx().clone();
     let p = ui.painter();
-    p.galley(r.min + Vec2::new(0.0, 8.0), galley(&ctx, "Frame rate cap", theme::rubik(15.0), theme::WHITE), theme::WHITE);
-    p.galley(r.min + Vec2::new(0.0, 30.0), galley(&ctx, "Frames per second, at most", theme::rubik(12.5), theme::GREY), theme::GREY);
-    let (w, gap) = (40.0, 4.0);
-    let mut x = r.right() - (w + gap) * FPS_CAPS.len() as f32 + gap;
-    for cap in FPS_CAPS {
+    p.galley(r.min + Vec2::new(0.0, 8.0), galley(&ctx, title, theme::rubik(15.0), theme::WHITE), theme::WHITE);
+    p.galley(r.min + Vec2::new(0.0, 30.0), galley(&ctx, about, theme::rubik(12.5), theme::GREY), theme::GREY);
+    let gap = 4.0;
+    let mut x = r.right() - (w + gap) * options.len() as f32 + gap;
+    for (cap, label) in options {
+        let cap = *cap;
         let cell = Rect::from_min_size(Pos2::new(x, r.center().y - 14.0), Vec2::new(w, 28.0));
         x += w + gap;
-        let resp = ui.interact(cell, egui::Id::unique(("fps-cap", cap)), Sense::click());
-        let on = *fps == cap;
+        let resp = ui.interact(cell, egui::Id::unique((title, cap)), Sense::click());
+        let on = *value == cap;
         let t = hover_t(&ctx, &resp);
         let p = ui.painter();
         p.rect_filled(cell, 8.0, if on { theme::LILAC } else { theme::BUTTON_FILL.gamma_multiply(0.6 + 0.4 * t) });
         let ink = if on { Color32::from_rgb(0x14, 0x12, 0x22) } else { theme::lerp_color(theme::GREY, Color32::WHITE, t) };
-        let g = galley(&ctx, &cap.to_string(), theme::rubik(13.0), ink);
+        let g = galley(&ctx, label, theme::rubik(13.0), ink);
         p.galley(cell.center() - g.size() * 0.5, g, ink);
         if resp.clicked() {
-            *fps = cap;
+            *value = cap;
         }
     }
 }
