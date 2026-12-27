@@ -241,11 +241,29 @@ pub struct Dialog {
     /// The size that was just set, and when (not in use yet).
     hud: Option<(u32, f64)>,
     keys: KeysTab,
+    /// Switching tabs: the window's width and the tab highlight glide, the new tab fades in.
+    shown: Tab,
+    switch: Option<Switch>,
+    /// What was drawn last frame: content width, tab highlight, the content's height.
+    width_now: f32,
+    pill_now: Option<Rect>,
+    inner_h: f32,
 }
+
+/// A tab switch going on: from where, since when (egui time).
+struct Switch {
+    width: f32,
+    pill: Option<Rect>,
+    start: f64,
+}
+
+/// How long a tab switch glides (seconds).
+const SWITCH_SECS: f64 = 0.22;
 
 impl Dialog {
     pub fn new(name: &str) -> Dialog {
-        Dialog { tab: Tab::General, name: name.to_string(), hud: None, keys: KeysTab::default() }
+        let (shown, switch, width_now, pill_now, inner_h) = (Tab::General, None, WIDTH, None, HEIGHT);
+        Dialog { tab: Tab::General, name: name.to_string(), hud: None, keys: KeysTab::default(), shown, switch, width_now, pill_now, inner_h }
     }
 
     /// Hotkeys: a shortcut waits for keys (`App::on_window_event` hands them to `record_key`).
@@ -263,43 +281,93 @@ pub fn draw(app: &mut App, ctx: &egui::Context) {
     let Some(mut d) = app.prefs_dialog.take() else { return };
     let before = app.prefs.clone();
     let mut close = false;
-    let frame = egui::Frame::NONE
-        .fill(Color32::from_rgb(0x12, 0x13, 0x16))
-        .stroke(Stroke::new(1.0, theme::ZOOM_BORDER))
-        .corner_radius(20.0)
-        .inner_margin(egui::Margin::same(24));
-    let modal = egui::Modal::new(egui::Id::unique("preferences")).backdrop_color(Color32::from_black_alpha(150)).frame(frame);
+    let now = ctx.input(|i| i.time);
+    let width_of = |t: Tab| if t == Tab::Hotkeys { KEYS_WIDTH } else { WIDTH };
+    // A new tab (a click, or a test step): glide from what's showing now.
+    if d.tab != d.shown {
+        d.switch = Some(Switch { width: d.width_now, pill: d.pill_now, start: now });
+        d.shown = d.tab;
+    }
+    // Eased (fast, then settling): 0 -> 1.
+    let e = d.switch.as_ref().map_or(1.0, |s| {
+        let p = ((now - s.start) / SWITCH_SECS).clamp(0.0, 1.0) as f32;
+        1.0 - (1.0 - p).powi(3)
+    });
+    if e >= 1.0 {
+        d.switch = None;
+    } else {
+        ctx.request_repaint();
+    }
+    let target = width_of(d.tab);
+    let width = d.switch.as_ref().map_or(target, |s| egui::lerp(s.width..=target, e));
+    d.width_now = width;
+
+    // Placed by us, from sizes we know this frame (egui's centring uses last frame's size: a jump).
+    const PAD: f32 = 24.0;
+    let outer = Vec2::new(width + PAD * 2.0, d.inner_h + PAD * 2.0);
+    let screen = ctx.content_rect();
+    let min = (screen.center() - outer * 0.5).max(screen.min + Vec2::splat(8.0)).round();
+    let area = egui::Modal::default_area(egui::Id::unique("preferences")).anchor(Align2::LEFT_TOP, min - screen.min);
+    let modal = egui::Modal::new(egui::Id::unique("preferences")).area(area).backdrop_color(Color32::from_black_alpha(150)).frame(egui::Frame::NONE);
     let resp = modal.show(ctx, |ui| {
-        ui.set_width(if d.tab == Tab::Hotkeys { KEYS_WIDTH } else { WIDTH });
-        ui.set_min_height(HEIGHT); // (the same for both tabs)
-        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-        ui.horizontal(|ui| {
-            ui.label(text("Preferences", 18.0, theme::WHITE));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (r, x) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-                let c = theme::lerp_color(theme::GREY, Color32::WHITE, hover_t(ui.ctx(), &x));
-                for s in [-1.0, 1.0] {
-                    let v = Vec2::new(4.5, 4.5 * s);
-                    ui.painter().line_segment([r.center() - v, r.center() + v], Stroke::new(1.5, c));
-                }
-                close = x.clicked();
-            });
+        let (rect, _) = ui.allocate_exact_size(outer, Sense::hover());
+        ui.painter().rect_filled(rect, 20.0, Color32::from_rgb(0x12, 0x13, 0x16));
+        ui.painter().rect_stroke(rect, 20.0, Stroke::new(1.0, theme::ZOOM_BORDER), StrokeKind::Inside);
+        let inner = rect.shrink(PAD);
+        // The content at its own final width, cut off at the window's edge while it grows.
+        let clip = rect.shrink(1.0).intersect(ui.clip_rect());
+        let mut body = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(inner.min, Vec2::new(target, f32::INFINITY))));
+        body.set_clip_rect(clip);
+        body.set_width(target);
+        body.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        // Title and close at the window's width (the X rides on its edge).
+        let (head, _) = body.allocate_exact_size(Vec2::new(target, 24.0), Sense::hover());
+        let mut top = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(head.min, Vec2::new(width, head.height()))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        top.set_clip_rect(clip);
+        top.label(text("Preferences", 18.0, theme::WHITE));
+        top.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (r, x) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+            let c = theme::lerp_color(theme::GREY, Color32::WHITE, hover_t(ui.ctx(), &x));
+            for s in [-1.0, 1.0] {
+                let v = Vec2::new(4.5, 4.5 * s);
+                ui.painter().line_segment([r.center() - v, r.center() + v], Stroke::new(1.5, c));
+            }
+            close = x.clicked();
         });
+        let ui = &mut body;
         ui.add_space(4.0);
+        // The highlight goes under the labels, sliding from the old tab to the new one.
+        let pill_at = ui.painter().add(egui::Shape::Noop);
+        let mut pill = None;
         ui.horizontal(|ui| {
             for (tab, label) in [(Tab::General, "General"), (Tab::Profile, "Profile"), (Tab::Hotkeys, "Hotkeys")] {
-                if tab_button(ui, label, d.tab == tab).clicked() {
+                let (resp, r) = tab_button(ui, label, d.tab == tab, e);
+                if d.tab == tab {
+                    pill = Some(r);
+                }
+                if resp.clicked() && d.tab != tab {
                     d.tab = tab;
                     d.keys.rec = None;
                 }
             }
         });
+        if let Some(to) = pill {
+            let from = d.switch.as_ref().and_then(|s| s.pill).unwrap_or(to);
+            let r = Rect::from_min_max(from.min.lerp(to.min, e), from.max.lerp(to.max, e));
+            ui.painter().set(pill_at, egui::Shape::rect_filled(r, 9.0, theme::BUTTON_FILL));
+            d.pill_now = Some(r);
+        }
         ui.add_space(10.0);
+        // The new tab fades in.
+        ui.multiply_opacity(0.25 + 0.75 * e);
         match d.tab {
             Tab::General => general(app, ui, &mut d),
             Tab::Profile => profile(app, ui, &mut d),
             Tab::Hotkeys => hotkeys_tab(app, ui, &mut d),
         }
+        // (At least HEIGHT; it never shrinks while the window is open, so switching tabs can't
+        // move it up or down.)
+        d.inner_h = d.inner_h.max((ui.min_rect().bottom() - inner.top()).ceil());
     });
     if let Some((size, at)) = d.hud {
         let (busy, time) = ctx.input(|i| (i.pointer.any_down(), i.time));
@@ -329,15 +397,18 @@ fn text(s: &str, size: f32, color: Color32) -> egui::RichText {
     egui::RichText::new(s).font(theme::rubik(size)).color(color)
 }
 
-fn tab_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+/// A tab's label (the highlight under the active one is drawn by `draw`, sliding). `e`: how far
+/// a switch has come (0 -> 1), the active label turns white with it.
+fn tab_button(ui: &mut egui::Ui, label: &str, active: bool, e: f32) -> (egui::Response, Rect) {
     let g = galley(ui.ctx(), label, theme::rubik(14.0), Color32::PLACEHOLDER);
     let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 26.0, 30.0), Sense::click());
     let t = hover_t(ui.ctx(), &resp);
-    let fill = if active { 1.0 } else { 0.5 * t };
-    ui.painter().rect_filled(r, 9.0, theme::BUTTON_FILL.gamma_multiply(fill));
-    let color = if active { theme::WHITE } else { theme::lerp_color(theme::GREY, theme::WHITE, t) };
+    if !active {
+        ui.painter().rect_filled(r, 9.0, theme::BUTTON_FILL.gamma_multiply(0.5 * t));
+    }
+    let color = theme::lerp_color(theme::GREY, theme::WHITE, if active { e.max(t) } else { t });
     ui.painter().galley(r.center() - g.size() * 0.5, g, color);
-    resp
+    (resp, r)
 }
 
 fn general(app: &mut App, ui: &mut egui::Ui, d: &mut Dialog) {
