@@ -50,9 +50,6 @@ pub struct Peer {
     pub color: egui::Color32,
     /// Their cursor (`prefs::skin`).
     pub skin: Option<String>,
-    /// Their pet (`pets::kind`) and where it is.
-    pub pet: Option<String>,
-    pub buddy: crate::pets::Buddy,
     /// Where their cursor is (world), and where we draw it (eases after it).
     pub cursor: Option<DVec2>,
     pub shown: DVec2,
@@ -715,11 +712,8 @@ impl App {
         // Others' cursors glide to where they are.
         let dt = on.tick_at.elapsed().as_secs_f64().clamp(0.001, 0.1);
         on.tick_at = Instant::now();
-        let (now, ppp) = (crate::pets::now(), self.egui_ctx.pixels_per_point() as f64);
-        let mut pet_due: Option<f64> = None;
         for p in on.peers.values_mut().filter(|_| !self.in_background) {
             if let Some(c) = p.cursor {
-                let before = p.shown;
                 let d = c - p.shown;
                 if d.length() * self.camera.zoom > 0.5 {
                     p.shown += d * (1.0 - (-dt * 18.0).exp());
@@ -727,24 +721,8 @@ impl App {
                 } else {
                     p.shown = c;
                 }
-                // Their pet runs after it, only while it's on screen.
-                if p.pet.is_some() {
-                    let at = self.camera.world_to_screen(p.shown);
-                    let margin = 120.0 * ppp;
-                    let seen = at.x > -margin && at.y > -margin && at.x < self.camera.viewport.x + margin && at.y < self.camera.viewport.y + margin;
-                    let moved = (p.shown - before) * self.camera.zoom / ppp;
-                    if !seen {
-                        p.buddy.reset(now);
-                    } else if p.buddy.step(egui::vec2(moved.x as f32, moved.y as f32), now) {
-                        self.anim_why |= why::LIVE;
-                    }
-                    if let Some(s) = p.buddy.next_change(now) {
-                        pet_due = Some(pet_due.map_or(s, |d| d.min(s)));
-                    }
-                }
             }
         }
-        self.pet_due_in(pet_due);
         if on.has_copy() && self.board.edits != on.team_rev {
             if on.team_at.elapsed() > TEAM_SAVE_EVERY {
                 self.save_team(on);
@@ -841,11 +819,6 @@ impl App {
         on.me_at = Instant::now();
         on.me_sent = (self.profile.name.clone(), self.profile.look());
         on.send(&Msg::Me { name: on.me_sent.0.clone(), look: on.me_sent.1.clone() });
-    }
-
-    /// Others on this board won't see our pet: their server is older (the preferences say so).
-    pub fn old_server_pets(&self) -> bool {
-        self.online.as_ref().is_some_and(|o| o.link == Link::Live && o.server_feats & proto::FEAT_PETS == 0)
     }
 
     /// Others on this board won't see our new look yet (the preferences say so).
@@ -1064,7 +1037,7 @@ impl App {
                 let id = peer.id;
                 if let Some(p) = on.peers.get_mut(&id) {
                     let new = new_peer(peer);
-                    (p.name, p.color, p.skin, p.pet) = (new.name, new.color, new.skin, new.pet);
+                    (p.name, p.color, p.skin) = (new.name, new.color, new.skin);
                     if let Some(f) = self.follow.as_mut().filter(|f| f.tab == self.media.owner && f.peer == id) {
                         (f.name, f.color) = (p.name.clone(), p.color);
                     }
@@ -1086,7 +1059,6 @@ impl App {
                         && let Some(c) = pos
                     {
                         p.shown = c; // appears where it is, no glide in from elsewhere
-                        p.buddy.reset(crate::pets::now());
                     }
                     p.cursor = pos;
                     p.view = view
@@ -1489,8 +1461,7 @@ fn want(on: &mut Online, key: &str) {
 
 fn new_peer(p: proto::PeerInfo) -> Peer {
     let [r, g, b] = p.look.color.unwrap_or(crate::prefs::COLORS[p.id as usize % crate::prefs::COLORS.len()]);
-    let buddy = crate::pets::Buddy::default();
-    Peer { name: p.name, color: egui::Color32::from_rgb(r, g, b), skin: p.look.skin, pet: p.look.pet, buddy, cursor: None, shown: DVec2::ZERO, view: None, timeout_until: None }
+    Peer { name: p.name, color: egui::Color32::from_rgb(r, g, b), skin: p.look.skin, cursor: None, shown: DVec2::ZERO, view: None, timeout_until: None }
 }
 
 /// Where our camera goes to see what they see: all of it, as big as our window allows.

@@ -1696,38 +1696,24 @@ fn draw_timeout(app: &App, ctx: &egui::Context) {
     }
 }
 
-/// Teammates' cursors on the board, with their names or their pets (the name then shows when
-/// you point at them), and my own pet.
+/// Teammates' cursors on the board, with their names.
 fn draw_cursors(app: &App, ctx: &egui::Context) {
+    let Some(on) = app.online_here() else { return };
+    if on.peers.is_empty() {
+        return;
+    }
     let ppp = ctx.pixels_per_point() as f64;
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::unique("peer-cursors")));
     let screen = ctx.content_rect();
-    let now = crate::pets::now();
-    let pointer = ctx.pointer_hover_pos();
-    for p in app.online_here().map(|on| on.peers.values()).into_iter().flatten() {
+    for p in on.peers.values() {
         if p.cursor.is_none() {
             continue;
         }
         let at = pt(app.camera.world_to_screen(p.shown), ppp);
-        if !screen.expand(80.0).contains(at) {
+        if !screen.expand(40.0).contains(at) {
             continue;
         }
-        let skin = crate::prefs::skin(p.skin.as_deref());
-        match crate::pets::kind(p.pet.as_deref()) {
-            Some(kind) => {
-                crate::pets::paint(&painter, at, kind, &p.buddy, p.color, now);
-                crate::prefs::paint_pointer(&painter, at, p.color, skin);
-                let near = Rect::from_min_size(at - Vec2::splat(6.0), Vec2::splat(12.0)).union(p.buddy.rect(at));
-                if pointer.is_some_and(|m| near.contains(m)) {
-                    crate::prefs::paint_name(&painter, at, &p.name, p.color, skin);
-                }
-            }
-            None => crate::prefs::paint_cursor(&painter, at, &p.name, p.color, skin),
-        }
-    }
-    if let (Some(kind), Some(_)) = (crate::pets::kind(app.profile.pet.as_deref()), app.my_pet_at) {
-        let [r, g, b] = app.profile.color.unwrap_or(crate::prefs::MY_DEFAULT_COLOR);
-        crate::pets::paint(&painter, pt(app.cursor, ppp), kind, &app.my_pet, Color32::from_rgb(r, g, b), now);
+        crate::prefs::paint_cursor(&painter, at, &p.name, p.color, crate::prefs::skin(p.skin.as_deref()));
     }
 }
 

@@ -216,18 +216,8 @@ impl Skin {
 
 /// Someone's cursor with their name, its tip at `at`.
 pub fn paint_cursor(p: &egui::Painter, at: Pos2, name: &str, color: Color32, skin: &Skin) {
-    paint_pointer(p, at, color, skin);
-    paint_name(p, at, name, color, skin);
-}
-
-/// Just the cursor, its tip at `at`.
-pub fn paint_pointer(p: &egui::Painter, at: Pos2, color: Color32, skin: &Skin) {
-    skin.paint(p, Rect::from_min_size(at - Vec2::from(skin.tip), Vec2::splat(SKIN_SIZE)), color);
-}
-
-/// The name at the cursor's lower right.
-pub fn paint_name(p: &egui::Painter, at: Pos2, name: &str, color: Color32, skin: &Skin) {
     let corner = at - Vec2::from(skin.tip);
+    skin.paint(p, Rect::from_min_size(corner, Vec2::splat(SKIN_SIZE)), color);
     let ink = ink_on(color);
     let g = galley(p.ctx(), name, theme::rubik(12.0), ink);
     // The name at the picture's lower right corner.
@@ -498,55 +488,16 @@ fn profile(app: &mut App, ui: &mut egui::Ui, d: &mut Dialog) {
         }
     });
     toggle(ui, "My cursor for me too", "Your own pointer is this cursor too, not only for others", &mut app.profile.own_skin);
-    ui.add_space(2.0);
-    ui.label(text("Your pet (runs after your cursor, everyone sees it)", 13.0, theme::GREY));
-    let pet = crate::pets::kind(app.profile.pet.as_deref()).map(|k| k.id);
-    ui.horizontal_wrapped(|ui| {
-        let gap = ui.spacing().item_spacing.x;
-        let n = crate::pets::PETS.len() as f32 + 1.0;
-        let w = ((ui.available_width() - gap * (n - 1.0)) / n).floor().clamp(56.0, 90.0);
-        for k in std::iter::once(None).chain(crate::pets::PETS.iter().map(Some)) {
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 84.0), Sense::click());
-            let on = k.map(|k| k.id) == pet;
-            let t = hover_t(ui.ctx(), &resp);
-            let p = ui.painter();
-            p.rect_filled(r, 10.0, theme::BUTTON_FILL.gamma_multiply(if on { 0.9 } else { 0.35 + 0.4 * t }));
-            if on {
-                p.rect_stroke(r, 10.0, Stroke::new(1.5, theme::LILAC), StrokeKind::Inside);
-            }
-            let ink = if on { theme::WHITE } else { theme::GREY };
-            match k {
-                Some(k) => crate::pets::paint_still(p, Rect::from_center_size(r.center() - Vec2::new(0.0, 9.0), Vec2::splat(58.0)), k),
-                None => {
-                    p.text(r.center() - Vec2::new(0.0, 9.0), Align2::CENTER_CENTER, "-", theme::rubik(22.0), ink);
-                }
-            }
-            p.text(r.center_bottom() - Vec2::new(0.0, 8.0), Align2::CENTER_BOTTOM, k.map_or("None", |k| k.name), theme::rubik(12.0), ink);
-            if resp.clicked() {
-                app.profile.pet = k.map(|k| k.id.to_string());
-            }
-        }
-    });
     ui.add_space(4.0);
     // How it looks to them.
-    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 80.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 76.0), Sense::hover());
     let p = ui.painter().with_clip_rect(r);
     p.rect_filled(r, 10.0, theme::BG32);
     p.text(r.left_center() + Vec2::new(16.0, 0.0), Align2::LEFT_CENTER, "Teammates see", theme::rubik(13.0), theme::GREY);
     let shown = if d.name.trim().is_empty() { &app.profile.name } else { d.name.trim() };
-    let tip = r.center() - Vec2::new(40.0, 24.0);
-    match crate::pets::kind(app.profile.pet.as_deref()) {
-        Some(k) => {
-            crate::pets::paint_standing(&p, tip, k, color);
-            paint_pointer(&p, tip, color, skin(app.profile.skin.as_deref()));
-            p.text(r.right_center() - Vec2::new(16.0, 0.0), Align2::RIGHT_CENTER, "Your name shows when they point at it", theme::rubik(12.0), theme::GREY);
-        }
-        None => paint_cursor(&p, tip, shown, color, skin(app.profile.skin.as_deref())),
-    }
+    paint_cursor(&p, r.center() - Vec2::new(40.0, 20.0), shown, color, skin(app.profile.skin.as_deref()));
     if app.old_server_here() {
         ui.label(text("The board server is an older version: others see this once it's updated", 12.5, theme::LILAC));
-    } else if pet.is_some() && app.old_server_pets() {
-        ui.label(text("The board server is an older version: others see your pet once it's updated", 12.5, theme::LILAC));
     }
 }
 
@@ -1208,6 +1159,18 @@ fn record_popup(app: &mut App, ui: &mut egui::Ui, d: &mut Dialog, body: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_pointer_picture() {
+        // At 150 %: 48 px, the tip where the picture points, tinted parts in my colour.
+        let (rgba, [x, y]) = skin(Some("round")).pointer_image(48, [255, 0, 0]);
+        assert_eq!(rgba.len(), 48 * 48 * 4);
+        assert_eq!((x, y), (4, 4));
+        let seen: Vec<&[u8]> = rgba.chunks(4).filter(|p| p[3] == 255).collect();
+        assert!(!seen.is_empty() && seen.iter().all(|p| p[1] == 0 && p[2] == 0));
+        let (_, tip) = skin(Some("eduard")).pointer_image(32, [255, 255, 255]);
+        assert_eq!(tip, [5, 2]);
+    }
 
     #[test]
     fn cursors_are_fine() {

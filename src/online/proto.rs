@@ -33,7 +33,7 @@ pub const VERSION: u32 = 3;
 /// 128: `MakeInvite` / `Invite`: a link to just one board (its own code, `server::Gate`).
 /// 256: members (`Hello::member`, `Member`): each app has its own key for the studio, so the host sees who's in
 /// and can remove someone.
-pub const FEATS: u32 = FEAT_FILES | FEAT_CROP | FEAT_LOOKS | FEAT_DRAW | FEAT_COMMENT | FEAT_TIMEOUT | FEAT_LINKS | FEAT_INVITES | FEAT_MEMBERS | FEAT_PETS;
+pub const FEATS: u32 = FEAT_FILES | FEAT_CROP | FEAT_LOOKS | FEAT_DRAW | FEAT_COMMENT | FEAT_TIMEOUT | FEAT_LINKS | FEAT_INVITES | FEAT_MEMBERS;
 pub const FEAT_FILES: u32 = 1;
 pub const FEAT_CROP: u32 = 2;
 pub const FEAT_LOOKS: u32 = 4;
@@ -43,8 +43,6 @@ pub const FEAT_TIMEOUT: u32 = 32;
 pub const FEAT_LINKS: u32 = 64;
 pub const FEAT_INVITES: u32 = 128;
 pub const FEAT_MEMBERS: u32 = 256;
-/// The server passes `Look::pet` on (older ones drop it).
-pub const FEAT_PETS: u32 = 512;
 /// The web page an invite link opens (it hands the rest of the link to the app):
 /// `<JOIN_PAGE>#<address>/<code>`. The part after # never leaves the browser.
 pub const JOIN_PAGE: &str = "https://contactilliahowl-lang.github.io/elmntl-board-online/join/";
@@ -129,10 +127,6 @@ pub struct Look {
     /// Their cursor (`prefs::SKINS`; one we don't know is drawn as the arrow).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skin: Option<String>,
-    /// The pet by their cursor (`pets::PETS`; one we don't know isn't drawn). Older apps don't
-    /// look at it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pet: Option<String>,
 }
 
 impl Look {
@@ -140,7 +134,6 @@ impl Look {
     pub fn checked(mut self) -> Look {
         let fine = |s: &String| s.len() <= 32 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
         self.skin = self.skin.filter(fine);
-        self.pet = self.pet.filter(fine);
         self
     }
 }

@@ -974,7 +974,6 @@ impl App {
                 "closeprefs" => self.prefs_dialog = None,
                 "name" => self.set_profile_name(arg),
                 "skin" => self.profile.skin = Some(arg.into()),
-                "pet" => self.profile.pet = (arg != "none").then(|| arg.into()),
                 "ownskin" => self.profile.own_skin = arg == "1",
                 "color" => self.profile.color = u32::from_str_radix(arg, 16).ok().map(|c| [(c >> 16) as u8, (c >> 8) as u8, c as u8]),
                 "point" => {
