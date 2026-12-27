@@ -169,6 +169,12 @@ pub struct Profile {
     pub color: Option<[u8; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skin: Option<String>,
+    /// The pet that runs after my cursor (`pets::PETS`), seen by me and the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pet: Option<String>,
+    /// My own pointer is my cursor too (it's only for the others otherwise).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_skin: bool,
     /// As it is on disk.
     #[serde(skip)]
     saved: Option<Box<Profile>>,
@@ -191,7 +197,7 @@ impl Profile {
             return Profile { saved, ..p };
         }
         let name = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "Me".into());
-        let mut p = Profile { name, tag: random_u64() % ((1 << 23) - 1) + 1, color: None, skin: None, saved: None };
+        let mut p = Profile { name, tag: random_u64() % ((1 << 23) - 1) + 1, color: None, skin: None, pet: None, own_skin: false, saved: None };
         p.save();
         p
     }
@@ -216,7 +222,7 @@ impl Profile {
     }
 
     pub fn look(&self) -> proto::Look {
-        proto::Look { color: self.color, skin: self.skin.clone() }
+        proto::Look { color: self.color, skin: self.skin.clone(), pet: self.pet.clone() }
     }
 }
 

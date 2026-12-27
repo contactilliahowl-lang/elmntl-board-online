@@ -662,7 +662,7 @@ mod tests {
         let old = Conn::connect(Target { addr: format!("127.0.0.1:{}", s.port), find: false, lan: None }, hello, Arc::new(|| {}));
         msg(&old, |m| matches!(m, Msg::Welcome { .. }));
         let (max, _, _) = s.open("Max", false, &board);
-        let look = proto::Look { color: Some([1, 2, 3]), skin: Some("spark".into()) };
+        let look = proto::Look { color: Some([1, 2, 3]), skin: Some("spark".into()), pet: Some("red-panda".into()) };
         max.send(&Msg::Me { name: "Maxim".into(), look: look.clone() });
         let Msg::PeerChanged { peer } = msg(&host, |m| matches!(m, Msg::PeerChanged { .. })) else { unreachable!() };
         assert_eq!((peer.name.as_str(), &peer.look), ("Maxim", &look));
@@ -670,7 +670,7 @@ mod tests {
         let Msg::Welcome { peers, .. } = msg(&late, |m| matches!(m, Msg::Welcome { .. })) else { unreachable!() };
         assert!(peers.contains(&peer));
         // Strange cursor names and empty names aren't passed on.
-        max.send(&Msg::Me { name: " ".into(), look: proto::Look { color: None, skin: Some("../x".into()) } });
+        max.send(&Msg::Me { name: " ".into(), look: proto::Look { color: None, skin: Some("../x".into()), pet: Some("C:\\x".into()) } });
         let Msg::PeerChanged { peer } = msg(&host, |m| matches!(m, Msg::PeerChanged { .. })) else { unreachable!() };
         assert_eq!((peer.name.as_str(), peer.look), ("Maxim", proto::Look::default()));
         max.send(&Msg::Cursor { pos: None, view: None });

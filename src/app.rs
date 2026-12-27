@@ -288,6 +288,15 @@ pub struct App {
     /// When the next video frame / GIF frame is due (`about_to_wait` wakes then, one frame for all).
     video_due: Option<Instant>,
     gif_due: Option<Instant>,
+    /// A pet sits down or falls asleep then (`pets::Buddy::next_change`).
+    pet_due: Option<Instant>,
+    /// My own pet, and where the pointer was last frame (None: not shown).
+    pub my_pet: crate::pets::Buddy,
+    pub my_pet_at: Option<DVec2>,
+    /// My cursor as a Windows pointer (Profile "for me too"): made for this skin, colour and
+    /// size; and whether it's the one showing.
+    own_cursor: Option<((&'static str, [u8; 3], u32), winit::window::CustomCursor)>,
+    own_cursor_on: bool,
     /// egui wants a frame then (a tooltip after a delay, the text cursor blinking).
     ui_due: Option<Instant>,
     /// The window has the keyboard (another app is in front: false), is minimized.
@@ -517,6 +526,11 @@ impl App {
             gpu_timer: None,
             video_due: None,
             gif_due: None,
+            pet_due: None,
+            my_pet: Default::default(),
+            my_pet_at: None,
+            own_cursor: None,
+            own_cursor_on: false,
             ui_due: None,
             focused: true,
             minimized: false,
@@ -818,6 +832,7 @@ impl App {
     /// nothing drawn. An empty or paused board draws nothing at all.
     pub fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.tick_stats();
+        self.make_own_cursor(event_loop);
         let now = Instant::now();
         let work = self.loader.in_flight > 0
             || self.video_jobs.preparing > 0
@@ -860,6 +875,9 @@ impl App {
             if let Some(t) = self.gif_due {
                 wants.push((t.max(slow), why::MOTION));
             }
+            if let Some(t) = self.pet_due {
+                wants.push((t.max(slow), why::MOTION));
+            }
             if let Some(t) = self.ui_due {
                 wants.push((t.max(fast), why::UI));
             }
@@ -877,6 +895,77 @@ impl App {
             }
             Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(stats.map_or(t, |s| s.min(t)))),
             None => event_loop.set_control_flow(stats.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)),
+        }
+    }
+
+    /// A frame then, for a pet sitting down or falling asleep (`seconds` from now).
+    pub(crate) fn pet_due_in(&mut self, seconds: Option<f64>) {
+        if let Some(s) = seconds {
+            let at = Instant::now() + Duration::from_secs_f64(s.max(0.0));
+            self.pet_due = Some(self.pet_due.map_or(at, |d| d.min(at)));
+        }
+    }
+
+    /// My pet runs after my pointer (only drawn here: nothing to send but its name).
+    fn update_my_pet(&mut self) {
+        let shown = self.profile.pet.is_some() && self.cursor_in_window && self.splash.is_none() && !self.minimized;
+        if !shown {
+            self.my_pet_at = None;
+            return;
+        }
+        let now = crate::pets::now();
+        match self.my_pet_at {
+            None => self.my_pet.reset(now),
+            Some(last) => {
+                let moved = (self.cursor - last) / self.egui_ctx.pixels_per_point() as f64;
+                if self.my_pet.step(egui::vec2(moved.x as f32, moved.y as f32), now) {
+                    self.anim_why |= why::MOTION;
+                }
+            }
+        }
+        self.my_pet_at = Some(self.cursor);
+        self.pet_due_in(self.my_pet.next_change(now));
+    }
+
+    /// Profile "for me too": my cursor picture as the Windows pointer, made again when the
+    /// skin, colour or screen scale changes.
+    fn make_own_cursor(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.profile.own_skin {
+            return;
+        }
+        let skin = crate::prefs::skin(self.profile.skin.as_deref());
+        let color = self.profile.color.unwrap_or(crate::prefs::MY_DEFAULT_COLOR);
+        let px = (crate::prefs::SKIN_SIZE as f64 * self.window.scale_factor()).round().clamp(16.0, 256.0) as u32;
+        let key = (skin.id, color, px);
+        if self.own_cursor.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        let (rgba, [x, y]) = skin.pointer_image(px, color);
+        match winit::window::CustomCursor::from_rgba(rgba, px as u16, px as u16, x, y) {
+            Ok(source) => {
+                self.own_cursor = Some((key, event_loop.create_custom_cursor(source)));
+                self.own_cursor_on = false;
+                self.window.request_redraw();
+            }
+            Err(e) => log::warn!("own cursor: {e}"),
+        }
+    }
+
+    /// After egui set its pointer: where it's the plain arrow, mine instead.
+    fn show_own_cursor(&mut self, icon: egui::CursorIcon) {
+        let mine = self.profile.own_skin && icon == egui::CursorIcon::Default;
+        match &self.own_cursor {
+            // (Every frame: egui puts the arrow back when the pointer comes back in.)
+            Some((_, c)) if mine => {
+                self.window.set_cursor(c.clone());
+                self.own_cursor_on = true;
+            }
+            _ if self.own_cursor_on && icon == egui::CursorIcon::Default => {
+                // Just switched off: egui thinks the arrow is still showing.
+                self.window.set_cursor(winit::window::CursorIcon::Default);
+                self.own_cursor_on = false;
+            }
+            _ => self.own_cursor_on = false,
         }
     }
 
@@ -997,6 +1086,7 @@ impl App {
         stages.mark("prep");
 
         self.anim_why = 0;
+        self.pet_due = None;
         if let Some(s) = &mut self.splash {
             s.tick(dt);
             if s.animating() {
@@ -1020,6 +1110,7 @@ impl App {
             self.anim_why |= why::WORK; // keep polling the helper / cuts and moving the progress
         }
         self.pump_online();
+        self.update_my_pet();
         if let Some(msg) = self.updater.poll() {
             self.set_status(msg);
             if matches!(self.updater.state, crate::update::State::Installed) {
@@ -1063,7 +1154,9 @@ impl App {
         let mut actions = ui::UiActions::default();
         let mut full_output = ctx.run_ui(raw_input, |ui| actions = ui::build(self, ui, &visible));
         self.pending_textures.append(std::mem::take(&mut full_output.textures_delta));
+        let icon = full_output.platform_output.cursor_icon;
         self.egui_state.handle_platform_output(&self.window, full_output.platform_output);
+        self.show_own_cursor(icon);
         let ppp = full_output.pixels_per_point;
         let primitives = ctx.tessellate(full_output.shapes, ppp);
         stages.mark("ui");

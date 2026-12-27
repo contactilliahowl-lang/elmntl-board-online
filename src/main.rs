@@ -39,6 +39,7 @@ mod notes;
 mod picker;
 mod online;
 mod pdf;
+mod pets;
 mod project;
 mod recent;
 mod sequence;
