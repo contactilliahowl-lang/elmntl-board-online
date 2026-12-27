@@ -923,8 +923,39 @@ impl App {
                 },
                 "prefs" => {
                     self.open_prefs();
-                    if let Some(d) = self.prefs_dialog.as_mut().filter(|_| arg == "profile") {
-                        d.tab = crate::prefs::Tab::Profile;
+                    if let Some(d) = self.prefs_dialog.as_mut() {
+                        match arg {
+                            "profile" => d.tab = crate::prefs::Tab::Profile,
+                            "hotkeys" => d.tab = crate::prefs::Tab::Hotkeys,
+                            _ => {}
+                        }
+                    }
+                }
+                // Preferences > Hotkeys: "rec:pen,0" = that shortcut waits for keys.
+                "rec" => {
+                    let (id, slot) = arg.split_once(',').unwrap_or((arg, "0"));
+                    if let Some(d) = self.prefs_dialog.as_mut() {
+                        crate::prefs::test_record(d, id, slot.parse().unwrap_or(0));
+                    }
+                }
+                // Keys as if pressed ("key:Ctrl+Shift+Z"); while a shortcut waits, they're the new one.
+                "key" => {
+                    if let Some(c) = crate::hotkeys::Combo::parse(arg) {
+                        use winit::keyboard::ModifiersState as M;
+                        let mut m = M::empty();
+                        for (on, f) in [(c.ctrl, M::CONTROL), (c.shift, M::SHIFT), (c.alt, M::ALT)] {
+                            if on {
+                                m |= f;
+                            }
+                        }
+                        let was = std::mem::replace(&mut self.mods, m);
+                        if self.prefs_dialog.as_ref().is_some_and(|d| d.recording()) {
+                            crate::prefs::record_key(self, c.key);
+                        } else {
+                            self.key(c.key, true, false);
+                            self.key(c.key, false, false);
+                        }
+                        self.mods = was;
                     }
                 }
                 // The update button, as if a new version were there (nothing to download behind it).

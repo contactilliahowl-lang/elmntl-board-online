@@ -10,7 +10,7 @@ use egui::{Align2, Color32, Pos2, Rect, Stroke, Vec2};
 use crate::app::{App, Link, TabInfo};
 use crate::hud::{EDGE, panel};
 use crate::theme;
-use crate::ui::{Backdrop, UiActions, backdrop, bar_button, cmd_label, elide, galley, hover_t, ink_on};
+use crate::ui::{Backdrop, UiActions, backdrop, bar_button, elide, galley, hover_t, ink_on};
 
 /// An island's height, its inner padding, corners, and the space between islands.
 const BAR_H: f32 = 40.0;
@@ -301,7 +301,9 @@ fn draw_tabs(app: &mut App, ctx: &egui::Context, tex: &Backdrop, left: f32, righ
         ui.painter().add(panel(ctx, tex, island, ISLAND_R));
         let view = Rect::from_min_size(Pos2::new(island.left() + TABS_PAD_L, EDGE + PAD), Vec2::new(view_w, ITEM_H));
         if !tabs.is_empty() && view_w >= 20.0 {
-            tab_row(ui, view, &tabs, &x_tex, &mut app.tab_row, actions);
+            let keys = &app.prefs.hotkeys;
+            let tips = [keys.tip("Not saved yet", crate::hotkeys::Action::Save), keys.tip("Close", crate::hotkeys::Action::CloseTab)];
+            tab_row(ui, view, &tabs, &x_tex, &mut app.tab_row, &tips, actions);
         }
         let plus = Rect::from_min_size(Pos2::new(island.right() - PAD - ITEM_H, EDGE + PAD), Vec2::splat(ITEM_H));
         let resp = ui.interact(plus, egui::Id::unique("new-board"), egui::Sense::click());
@@ -311,7 +313,7 @@ fn draw_tabs(app: &mut App, ctx: &egui::Context, tex: &Backdrop, left: f32, righ
         let c = theme::lerp_color(theme::GREY, theme::WHITE, 0.6 + 0.4 * t);
         p.rect_filled(Rect::from_center_size(plus.center(), Vec2::new(10.0, 1.4)), 0.7, c);
         p.rect_filled(Rect::from_center_size(plus.center(), Vec2::new(1.4, 10.0)), 0.7, c);
-        if resp.on_hover_text(format!("New board ({}+N)", cmd_label())).clicked() {
+        if resp.on_hover_text(app.prefs.hotkeys.tip("New board", crate::hotkeys::Action::NewBoard)).clicked() {
             actions.new_board = true;
         }
     });
@@ -336,7 +338,8 @@ fn fit_widths(full: &[f32], room: f32) -> Vec<f32> {
 
 /// The tabs beside each other. One that's dragged follows the mouse and the others glide out of
 /// its way. The mouse wheel scrolls them when they don't fit.
-fn tab_row(ui: &mut egui::Ui, view: Rect, tabs: &[TabInfo], x_tex: &egui::TextureHandle, row: &mut TabRow, actions: &mut UiActions) {
+/// `tips`: a tab that isn't saved yet, the "x" (they name the shortcuts in use).
+fn tab_row(ui: &mut egui::Ui, view: Rect, tabs: &[TabInfo], x_tex: &egui::TextureHandle, row: &mut TabRow, tips: &[String; 2], actions: &mut UiActions) {
     let ctx = ui.ctx().clone();
     let font = theme::rubik(TAB_TEXT);
     let full: Vec<f32> = tabs.iter().map(|t| tab_width(&ctx, t)).collect();
@@ -419,7 +422,7 @@ fn tab_row(ui: &mut egui::Ui, view: Rect, tabs: &[TabInfo], x_tex: &egui::Textur
         }
         let mut tip = match &t.path {
             Some(p) => p.display().to_string(),
-            None => format!("Not saved yet ({}+S)", cmd_label()),
+            None => tips[0].clone(),
         };
         if t.saving {
             tip.push_str("\nsaving…");
@@ -428,7 +431,7 @@ fn tab_row(ui: &mut egui::Ui, view: Rect, tabs: &[TabInfo], x_tex: &egui::Textur
             tip.push_str("\nunsaved changes");
         }
         tab.body.on_hover_text(tip);
-        tab.close.on_hover_text(format!("Close ({}+W)", cmd_label()));
+        tab.close.on_hover_text(&tips[1]);
     }
 }
 
@@ -524,7 +527,7 @@ mod tests {
                 let view = Rect::from_min_size(Pos2::new(50.0, 20.0), Vec2::new(self.width, BAR_H));
                 egui::Area::new(egui::Id::unique("tabs")).fixed_pos(view.min).show(ui.ctx(), |ui| {
                     ui.allocate_exact_size(view.size(), egui::Sense::hover());
-                    tab_row(ui, view, &self.tabs, &x, &mut self.row, &mut actions);
+                    tab_row(ui, view, &self.tabs, &x, &mut self.row, &["Not saved yet".into(), "Close".into()], &mut actions);
                 });
             });
             out.textures_delta.clear();

@@ -8,8 +8,9 @@ use egui::{Align2, Color32, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
 use crate::app::{App, Link};
 use crate::draw::Pen;
+use crate::hotkeys::Action;
 use crate::theme::{self, Glyph};
-use crate::ui::{Backdrop, UiActions, backdrop, cmd_label, elide, follow_look, galley, glass, hover_t, rgb32, timeout_shown};
+use crate::ui::{Backdrop, UiActions, backdrop, elide, follow_look, galley, glass, hover_t, rgb32, timeout_shown};
 use crate::video::Tier;
 
 /// Everything keeps this far from the window's edges.
@@ -184,7 +185,7 @@ pub fn draw_menu(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
                         sub_row = Some(resp.rect);
                     }
                 };
-                if menu_row(ui, "New Project", "", false, None).on_hover_text(format!("{}+N", cmd_label())).clicked() {
+                if menu_row(ui, "New Project", "", false, None).on_hover_text(app.prefs.hotkeys.label(Action::NewBoard)).clicked() {
                     actions.new_board = true;
                     close = true;
                 }
@@ -351,7 +352,7 @@ fn draw_submenu(app: &App, ctx: &egui::Context, tex: &Backdrop, which: Sub, row:
         (SUB_W, 1.0, ctx.memory(|m| m.area_rect(id)).map_or(170.0, |r| r.height()))
     };
     let y = (row.top() - 15.0).min(screen.bottom() - height - EDGE).max(EDGE);
-    let cmd = cmd_label();
+    let key = |a: Action| app.prefs.hotkeys.label(a);
     let mut close = false;
     let on = app.online_here();
     let area = egui::Area::new(id).fixed_pos(Pos2::new(left, y)).constrain(false).order(egui::Order::Foreground).show(ctx, |ui| {
@@ -368,14 +369,14 @@ fn draw_submenu(app: &App, ctx: &egui::Context, tex: &Backdrop, which: Sub, row:
             match which {
                 Sub::File => {
                     menu_title(ui, "File");
-                    actions.open |= item(ui, "Open file", format!("{cmd}+O"), false);
-                    actions.save |= item(ui, "Save file", format!("{cmd}+S"), false);
+                    actions.open |= item(ui, "Open file", key(Action::Open), false);
+                    actions.save |= item(ui, "Save file", key(Action::Save), false);
                     // (The same thing. Online it's how you get a file of your own.)
                     if on.is_some() {
-                        let tip = format!("{cmd}+Shift+S\nA normal .elmb file on this PC, nothing goes to the server");
+                        let tip = format!("{}\nA normal .elmb file on this PC, nothing goes to the server", key(Action::SaveCopy));
                         actions.save_local_copy |= item(ui, "Save local copy", tip, false);
                     } else {
-                        actions.save_as |= item(ui, "Save as copy", format!("{cmd}+Shift+S"), false);
+                        actions.save_as |= item(ui, "Save as copy", key(Action::SaveCopy), false);
                         if app.studio_host() {
                             actions.share_online |= item(ui, "Share this file", SHARE_TIP.into(), false);
                         }
@@ -579,27 +580,29 @@ impl Tool {
         }
     }
 
-    /// Name, key, and what else there is to know.
-    fn text(self) -> (&'static str, &'static str, &'static str) {
+    /// Name, its shortcut (Preferences > Hotkeys), and what else there is to know.
+    fn text(self) -> (&'static str, Action, &'static str) {
         match self {
-            Tool::Select => ("Select", "V", "Select and move things"),
-            Tool::Frame => ("Frame", "R", "Shift+click places several"),
-            Tool::Pencil => ("Pencil", "B", "Ctrl+scroll = size, Shift = straight line, Alt+click = pick a colour"),
-            Tool::Eraser => ("Eraser", "E", "Takes away whole lines. Ctrl+scroll = size"),
-            Tool::Arrow => ("Arrow", "L", "Ctrl+scroll = thickness, Shift = straight"),
-            Tool::Circle => ("Circle", "O", "Shift = perfectly round"),
-            Tool::Square => ("Square", "Shift+R", "Ctrl+scroll = rounder corners, Shift = equal sides"),
-            Tool::Note => ("Text note", "T", "Click where it goes and type"),
-            Tool::Comment => ("Comment", "C", "Drag a box over what it's about"),
+            Tool::Select => ("Select", Action::Select, "Select and move things"),
+            Tool::Frame => ("Frame", Action::Frame, "Shift+click places several"),
+            Tool::Pencil => ("Pencil", Action::Pen, "Ctrl+scroll = size, Shift = straight line, Alt+click = pick a colour"),
+            Tool::Eraser => ("Eraser", Action::Eraser, "Takes away whole lines. Ctrl+scroll = size"),
+            Tool::Arrow => ("Arrow", Action::Arrow, "Ctrl+scroll = thickness, Shift = straight"),
+            Tool::Circle => ("Circle", Action::Ellipse, "Shift = perfectly round"),
+            Tool::Square => ("Square", Action::Rect, "Ctrl+scroll = rounder corners, Shift = equal sides"),
+            Tool::Note => ("Text note", Action::Note, "Click where it goes and type"),
+            Tool::Comment => ("Comment", Action::Comment, "Drag a box over what it's about"),
         }
     }
 
+    fn key(self, app: &App) -> String {
+        app.prefs.hotkeys.get(self.text().1)[0].map_or(String::new(), |c| c.label())
+    }
+
     fn tip(self, app: &App) -> String {
-        let (name, key, more) = self.text();
-        if self == Tool::Frame {
-            return format!("{name} {} ({key})\n{more}", app.frame_format().0);
-        }
-        format!("{name} ({key})\n{more}")
+        let (name, a, more) = self.text();
+        let name = if self == Tool::Frame { format!("{name} {}", app.frame_format().0) } else { name.to_string() };
+        format!("{}\n{more}", app.prefs.hotkeys.tip(&name, a))
     }
 }
 
@@ -752,7 +755,7 @@ pub fn draw_dock(app: &mut App, ctx: &egui::Context, actions: &mut UiActions) {
 fn clips_tip(app: &App, playing: bool) -> String {
     let s = &app.video_stats;
     let what = if playing { "Pause all" } else { "Play all" };
-    let mut tip = format!("{what} (Shift+P)\n{} of {} clips playing", s.playing.iter().sum::<usize>(), s.videos);
+    let mut tip = format!("{}\n{} of {} clips playing", app.prefs.hotkeys.tip(what, Action::PlayAll), s.playing.iter().sum::<usize>(), s.videos);
     for t in [Tier::P180, Tier::P360, Tier::P720, Tier::Full, Tier::Max] {
         let n = s.playing[t as usize];
         if n > 0 {
@@ -820,7 +823,7 @@ fn list_above(
 fn tool_list(app: &mut App, ctx: &egui::Context, tex: &Backdrop, icons: &theme::ToolIcons, g: usize, bottom: Pos2, now: Tool) -> Rect {
     let tools = GROUPS[g];
     let ink = rgb32(app.prefs.pen_color);
-    let row = |t: &Tool| ListRow { on: now == *t, name: t.text().0, right: t.text().1.into(), tip: t.tip(app) };
+    let row = |t: &Tool| ListRow { on: now == *t, name: t.text().0, right: t.key(app), tip: t.tip(app) };
     let rows = tools.iter().map(row).collect();
     let (rect, picked) = list_above(ctx, tex, g, (bottom, 110.0), rows, |p, i, at| icons.paint(p, tools[i].glyph(), at, false, [theme::WHITE; 2], ink));
     if let Some(i) = picked {

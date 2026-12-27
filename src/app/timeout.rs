@@ -56,11 +56,12 @@ impl App {
         self.window.request_redraw();
     }
 
-    /// In timeout only these keys work: looking around and copying.
+    /// In timeout only these keys work: looking around and copying (whatever keys they have).
     pub(super) fn key_in_timeout(&self, code: winit::keyboard::KeyCode) -> bool {
-        use winit::keyboard::KeyCode as K;
-        matches!(code, K::Space | K::Escape | K::KeyF | K::Digit0 | K::Numpad0)
-            || (code == K::KeyC && self.mods.control_key() && !self.mods.shift_key())
+        use crate::hotkeys::Action as A;
+        code == winit::keyboard::KeyCode::Escape
+            || self.prefs.hotkeys.is_pan_key(code)
+            || matches!(self.key_action(code), Some(A::Fit | A::RealSize | A::Copy))
     }
 
     /// Whatever we were doing to the board ends here (a line being drawn is kept).

@@ -29,6 +29,7 @@ mod ffmpeg;
 mod frames;
 mod gpu;
 mod grab;
+mod hotkeys;
 mod hud;
 mod grab_setup;
 mod inbox;

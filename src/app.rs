@@ -726,6 +726,20 @@ impl App {
                 return;
             }
         }
+        // Preferences > Hotkeys waiting for keys: they're the new shortcut. egui doesn't see them
+        // (its Esc would close the window, its Tab would move the focus).
+        if let WindowEvent::KeyboardInput { event: k, .. } = &event
+            && self.prefs_dialog.as_ref().is_some_and(|d| d.recording())
+        {
+            if k.state == winit::event::ElementState::Pressed
+                && !k.repeat
+                && let winit::keyboard::PhysicalKey::Code(code) = k.physical_key
+            {
+                crate::prefs::record_key(self, code);
+            }
+            self.window.request_redraw();
+            return;
+        }
         let response = self.egui_state.on_window_event(&self.window, &event);
         // (egui says "repaint" for RedrawRequested too: asking again there drew nonstop, at the frame
         // cap, on every board, also an empty one. Found 25 Dec with the F3 overlay.)

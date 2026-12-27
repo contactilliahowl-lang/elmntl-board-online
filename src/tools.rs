@@ -11,6 +11,7 @@ use crate::app::App;
 use crate::board::{Item, ItemId, MediaId};
 use crate::draw::Pen;
 use crate::frames::with_contents;
+use crate::hotkeys::{self, Action, Combo};
 use crate::shape_edit::{ArrowEnd, ShapeEdit, Turning};
 use crate::snap::{self, Guide, SnapDrag};
 
@@ -574,8 +575,21 @@ impl App {
 
     pub fn on_key(&mut self, event: &KeyEvent) {
         let PhysicalKey::Code(code) = event.physical_key else { return };
-        let pressed = event.state == ElementState::Pressed;
-        if code == KeyCode::Space {
+        self.key(code, event.state == ElementState::Pressed, event.repeat);
+    }
+
+    /// The pressed key with what's held now, as a shortcut (`hotkeys`).
+    pub(crate) fn combo(&self, code: KeyCode) -> Combo {
+        Combo::new(code, self.cmd(), self.mods.shift_key(), self.mods.alt_key())
+    }
+
+    /// Its action in Preferences > Hotkeys (not Pan: that one is held, `Hotkeys::is_pan_key`).
+    pub(crate) fn key_action(&self, code: KeyCode) -> Option<Action> {
+        self.prefs.hotkeys.action_for(self.combo(code))
+    }
+
+    pub(crate) fn key(&mut self, code: KeyCode, pressed: bool, repeat: bool) {
+        if self.prefs.hotkeys.is_pan_key(code) {
             self.space_down = pressed;
             self.window.request_redraw();
             return;
@@ -583,38 +597,43 @@ impl App {
         if !pressed {
             return;
         }
-        let cmd = self.cmd();
-        let shift = self.mods.shift_key();
-        let repeat_ok = matches!(code, KeyCode::KeyZ | KeyCode::KeyY | KeyCode::ArrowLeft | KeyCode::ArrowRight);
-        if event.repeat && !repeat_ok {
-            return;
+        if code == KeyCode::Escape {
+            if !repeat {
+                self.escape();
+            }
+        } else if let Some(a) = self.key_action(code)
+            && (!repeat || hotkeys::repeats(a))
+        {
+            self.run_action(a);
         }
+        self.window.request_redraw();
+    }
 
-        match code {
-            KeyCode::Delete | KeyCode::Backspace => self.delete_selection(),
-            KeyCode::KeyZ if cmd && shift => self.redo(),
-            KeyCode::KeyZ if cmd => self.undo(),
-            KeyCode::KeyY if cmd => self.redo(),
-            KeyCode::KeyA if cmd => self.selection = self.board.items().iter().filter(|it| !it.is_comment()).map(|it| it.id).collect(),
-            KeyCode::KeyD if cmd => self.duplicate_selection(),
-            KeyCode::KeyV if cmd => self.paste(),
-            KeyCode::KeyC if cmd && shift => self.copy_items(true),
-            KeyCode::KeyC if cmd => self.copy_selection(),
-            KeyCode::KeyO if cmd => self.open_dialog(),
-            KeyCode::KeyS if cmd && shift => self.save_as(),
-            KeyCode::KeyS if cmd => self.save(),
-            KeyCode::KeyN if cmd => self.new_board(),
-            KeyCode::KeyW if cmd => self.close_tab(self.active_tab),
-            KeyCode::Tab if cmd => self.cycle_tab(if shift { -1 } else { 1 }),
-            KeyCode::PageDown if cmd => self.cycle_tab(1),
-            KeyCode::PageUp if cmd => self.cycle_tab(-1),
-            KeyCode::KeyP if !cmd && shift => {
+    fn run_action(&mut self, a: Action) {
+        use Action as A;
+        match a {
+            A::Delete => self.delete_selection(),
+            A::Undo => self.undo(),
+            A::Redo => self.redo(),
+            A::SelectAll => self.selection = self.board.items().iter().filter(|it| !it.is_comment()).map(|it| it.id).collect(),
+            A::Duplicate => self.duplicate_selection(),
+            A::Paste => self.paste(),
+            A::CopyItems => self.copy_items(true),
+            A::Copy => self.copy_selection(),
+            A::Open => self.open_dialog(),
+            A::SaveCopy => self.save_as(),
+            A::Save => self.save(),
+            A::NewBoard => self.new_board(),
+            A::CloseTab => self.close_tab(self.active_tab),
+            A::NextTab => self.cycle_tab(1),
+            A::PrevTab => self.cycle_tab(-1),
+            A::PlayAll => {
                 let playing = self.any_video_playing();
                 self.set_all_paused(playing);
             }
-            KeyCode::KeyP if !cmd => self.toggle_pause_selected(),
-            // T: edit the selected note, otherwise start a new note at the cursor.
-            KeyCode::KeyT if !cmd => {
+            A::Play => self.toggle_pause_selected(),
+            // Edit the selected note, otherwise start a new note at the cursor.
+            A::Note => {
                 let selected_note = (self.selection.len() == 1)
                     .then(|| *self.selection.iter().next().expect("one selected"))
                     .filter(|id| self.board.get(*id).is_some_and(|it| it.is_note()));
@@ -626,7 +645,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::Enter | KeyCode::NumpadEnter if self.selection.len() == 1 => {
+            A::Edit if self.selection.len() == 1 => {
                 let id = *self.selection.iter().next().expect("one selected");
                 if self.board.get(id).is_some_and(|it| it.is_note()) {
                     self.start_edit(id);
@@ -634,66 +653,75 @@ impl App {
                     self.edit_arrow(id); // (if it's one)
                 }
             }
-            KeyCode::ArrowLeft | KeyCode::ArrowRight => {
+            A::Edit => {}
+            A::PrevFrame | A::NextFrame | A::Back1s | A::Fwd1s => {
                 if let Some((_, mid)) = self.selected_video() {
-                    let dir = if code == KeyCode::ArrowLeft { -1 } else { 1 };
-                    if shift {
-                        self.video_jump(mid, dir as f64);
-                    } else {
-                        self.video_step(mid, dir);
+                    match a {
+                        A::PrevFrame => self.video_step(mid, -1),
+                        A::NextFrame => self.video_step(mid, 1),
+                        A::Back1s => self.video_jump(mid, -1.0),
+                        _ => self.video_jump(mid, 1.0),
                     }
                 }
             }
-            KeyCode::Home => {
+            A::Start => {
                 if let Some((_, mid)) = self.selected_video() {
                     self.video_seek(mid, 0.0, true);
                 }
             }
-            KeyCode::F1 => self.show_help = !self.show_help,
+            A::Help => self.show_help = !self.show_help,
             // What the app draws and why, what video costs (`stats.rs`).
-            KeyCode::F3 => {
+            A::Stats => {
                 self.stats.overlay = !self.stats.overlay;
                 self.stats.shown = Default::default();
             }
-            KeyCode::KeyF if !cmd => self.fit_view(),
-            KeyCode::Digit0 | KeyCode::Numpad0 if !cmd => {
+            A::Fit => self.fit_view(),
+            A::RealSize => {
                 self.motion.stop();
                 let center = self.camera.viewport * 0.5;
                 self.camera.set_zoom_at(center, 1.0);
             }
-            KeyCode::BracketRight if !self.selection.is_empty() => {
+            A::Front | A::Back if self.selection.is_empty() => {}
+            A::Front => {
                 self.board.checkpoint();
                 self.board.bring_to_front(&self.selection);
             }
-            KeyCode::BracketLeft if !self.selection.is_empty() => {
+            A::Back => {
                 self.board.checkpoint();
                 self.board.send_to_back(&self.selection);
             }
-            KeyCode::KeyR if !cmd && shift => self.set_pen(Some(Pen::Rect)),
-            KeyCode::KeyO if !cmd => self.set_pen(Some(Pen::Ellipse)),
-            KeyCode::KeyL if !cmd => self.set_pen(Some(Pen::Arrow)),
-            KeyCode::KeyR if !cmd => {
-                self.set_frame_tool(true);
-            }
-            KeyCode::KeyB if !cmd => self.set_pen(Some(Pen::Draw)),
-            KeyCode::KeyE if !cmd => self.set_pen(Some(Pen::Erase)),
-            KeyCode::KeyC if !cmd => self.set_comment_tool(!self.tool.comment),
-            KeyCode::KeyV if !cmd => self.select_tool(),
-            KeyCode::Escape if self.editing_arrow().is_some() => self.tool.shape.arrow = None,
-            KeyCode::Escape if self.tool.note => self.select_tool(),
-            KeyCode::Escape if self.tool.comment => self.set_comment_tool(false),
-            KeyCode::Escape if self.tool.frame => self.set_frame_tool(false),
-            KeyCode::Escape if self.tool.pen.is_some() => self.set_pen(None),
-            KeyCode::Escape if self.follow.is_some() => self.stop_following(),
-            KeyCode::Escape => {
-                if self.selection.is_empty() && (self.grab.busy() || self.sequences.busy()) {
-                    self.cancel_grabs();
-                }
-                self.selection.clear()
-            }
-            _ => {}
+            A::Rect => self.set_pen(Some(Pen::Rect)),
+            A::Ellipse => self.set_pen(Some(Pen::Ellipse)),
+            A::Arrow => self.set_pen(Some(Pen::Arrow)),
+            A::Frame => self.set_frame_tool(true),
+            A::Pen => self.set_pen(Some(Pen::Draw)),
+            A::Eraser => self.set_pen(Some(Pen::Erase)),
+            A::Comment => self.set_comment_tool(!self.tool.comment),
+            A::Select => self.select_tool(),
+            A::Pan => {}
         }
-        self.window.request_redraw();
+    }
+
+    /// Esc (never changeable): the arrow being edited, a tool, following someone, the selection.
+    fn escape(&mut self) {
+        if self.editing_arrow().is_some() {
+            self.tool.shape.arrow = None;
+        } else if self.tool.note {
+            self.select_tool();
+        } else if self.tool.comment {
+            self.set_comment_tool(false);
+        } else if self.tool.frame {
+            self.set_frame_tool(false);
+        } else if self.tool.pen.is_some() {
+            self.set_pen(None);
+        } else if self.follow.is_some() {
+            self.stop_following();
+        } else {
+            if self.selection.is_empty() && (self.grab.busy() || self.sequences.busy()) {
+                self.cancel_grabs();
+            }
+            self.selection.clear()
+        }
     }
 
     pub fn delete_selection(&mut self) {

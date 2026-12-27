@@ -264,7 +264,7 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::RIGHT_TOP, [-35.0, 15.0])
-            .show(&ctx, |ui| help_grid(ui, cmd));
+            .show(&ctx, |ui| help_grid(ui, cmd, &app.prefs.hotkeys));
         app.show_help = open;
     }
 
@@ -391,7 +391,14 @@ pub(crate) fn elide(ctx: &egui::Context, text: &str, font: FontId, max: f32) -> 
     "…".into()
 }
 
-fn help_grid(ui: &mut egui::Ui, cmd: &str) {
+/// The keyboard rows name the shortcuts in use (Preferences > Hotkeys); "-" for none.
+fn help_grid(ui: &mut egui::Ui, cmd: &str, keys: &crate::hotkeys::Hotkeys) {
+    use crate::hotkeys::Action as A;
+    let k = |a: A| {
+        let l = keys.label(a);
+        if l.is_empty() { "-".to_string() } else { l }
+    };
+    let two = |a: A, b: A| format!("{} | {}", k(a), k(b));
     let rows: Vec<(String, &str)> = vec![
         ("Scroll / pinch".into(), "Zoom to cursor"),
         ("Middle / right drag, Space+drag".into(), "Pan"),
@@ -402,34 +409,35 @@ fn help_grid(ui: &mut egui::Ui, cmd: &str) {
         (format!("{cmd}+drag a side or corner of a photo"), "Crop it (drag back out to undo the crop)"),
         ("Drop one frame of a render".into(), "Adds the whole image sequence as a clip (Refresh loads the frames again)"),
         ("Export on a clip".into(), "Saves it as an mp4 and shows it in its folder (with Ctrl you choose where)"),
-        (format!("{cmd}+V"), "Paste image, files, text (as a note), or a post link (downloads it)"),
-        (format!("{cmd}+C"), "Copy the selected image in original quality (keeps transparency) / a note's text"),
-        (format!("{cmd}+Shift+C"), "Copy the selected things to paste on any board (photos, videos, frames, drawings)"),
+        (k(A::Paste), "Paste image, files, text (as a note), or a post link (downloads it)"),
+        (k(A::Copy), "Copy the selected image in original quality (keeps transparency) / a note's text"),
+        (k(A::CopyItems), "Copy the selected things to paste on any board (photos, videos, frames, drawings)"),
         ("Alt+click".into(), "Copy the color under the mouse as hex (without #); with the pen: its colour"),
-        (format!("{cmd}+O"), "Open board or add media"),
-        (format!("{cmd}+S"), "Save"),
-        (format!("{cmd}+Shift+S"), "Save a copy (compact, for sending)"),
-        (format!("{cmd}+N"), "New board (gets a tab once saved)"),
-        (format!("{cmd}+W"), "Close tab (middle-click a tab works too)"),
-        (format!("{cmd}+Tab / {cmd}+Shift+Tab"), "Next / previous tab (drag tabs to reorder them)"),
-        (format!("{cmd}+Z / {cmd}+Shift+Z"), "Undo / redo"),
-        (format!("{cmd}+A / {cmd}+D"), "Select all / duplicate"),
-        ("Delete".into(), "Delete selection"),
-        ("T".into(), "New note at the mouse (or edit the selected note)"),
-        ("R".into(), "Frame: click to place it (Shift+click: several). Other formats: the small arrow in the toolbar"),
+        (k(A::Open), "Open board or add media"),
+        (k(A::Save), "Save"),
+        (k(A::SaveCopy), "Save a copy (compact, for sending)"),
+        (k(A::NewBoard), "New board (gets a tab once saved)"),
+        (k(A::CloseTab), "Close tab (middle-click a tab works too)"),
+        (two(A::NextTab, A::PrevTab), "Next | previous tab (drag tabs to reorder them)"),
+        (two(A::Undo, A::Redo), "Undo | redo"),
+        (two(A::SelectAll, A::Duplicate), "Select all | duplicate"),
+        (k(A::Delete), "Delete selection"),
+        (k(A::Note), "New note at the mouse (or edit the selected note)"),
+        (k(A::Frame), "Frame: click to place it (Shift+click: several). Other formats: the small arrow in the toolbar"),
         (format!("{cmd}+drag a box"), "Select frames only"),
-        ("B".into(), "Pen: Shift = straight line, Alt+click = pick its colour"),
-        ("Shift+R / O / L".into(), "Rectangle / circle / arrow (Ctrl+scroll on the rectangle: rounder corners)"),
-        ("E".into(), "Eraser: takes away whole lines"),
+        (k(A::Pen), "Pen: Shift = straight line, Alt+click = pick its colour"),
+        (format!("{} | {} | {}", k(A::Rect), k(A::Ellipse), k(A::Arrow)), "Rectangle | circle | arrow (Ctrl+scroll on the rectangle: rounder corners)"),
+        (k(A::Eraser), "Eraser: takes away whole lines"),
         (format!("{cmd}+scroll (pen / eraser)"), "Its size"),
-        ("V / Esc".into(), "Back to the normal mouse"),
-        ("Enter".into(), "Edit selected note (Esc or click away to finish)"),
+        (format!("{} | Esc", k(A::Select)), "Back to the normal mouse"),
+        (k(A::Edit), "Edit selected note (Esc or click away to finish)"),
         (format!("{cmd}+click a link in a note"), "Open it in the browser"),
-        ("P / Shift+P".into(), "Pause/play selected videos / all videos"),
-        ("Left / Right".into(), "Previous / next frame (selected video)"),
-        ("Shift+Left / Right, Home".into(), "-1 s / +1 s, back to start"),
-        ("] / [".into(), "Bring to front / send to back"),
-        ("F / 0".into(), "Fit / actual size"),
+        (two(A::Play, A::PlayAll), "Pause/play selected videos | all videos"),
+        (two(A::PrevFrame, A::NextFrame), "Previous | next frame (selected video)"),
+        (format!("{} | {} | {}", k(A::Back1s), k(A::Fwd1s), k(A::Start)), "-1 s | +1 s | back to start"),
+        (two(A::Front, A::Back), "Bring to front | send to back"),
+        (two(A::Fit, A::RealSize), "Fit | actual size"),
+        ("Preferences > Hotkeys".into(), "Change any of these"),
     ];
     egui::Grid::new("help").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
         for (k, v) in rows {
@@ -1034,14 +1042,16 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
                 ui.set_width(bar_w - 16.0);
                 ui.horizontal(|ui| {
                     let playing = !v.paused;
-                    let (icon, tip) = if playing { (Icon::Pause, "Pause (P)") } else { (Icon::Play, "Play (P)") };
-                    if icon_button(ui, icon, tip).clicked() {
+                    use crate::hotkeys::Action as A;
+                    let keys = &app.prefs.hotkeys;
+                    let (icon, tip) = if playing { (Icon::Pause, keys.tip("Pause", A::Play)) } else { (Icon::Play, keys.tip("Play", A::Play)) };
+                    if icon_button(ui, icon, &tip).clicked() {
                         actions.playback.push(PlayAction::Toggle(mid));
                     }
-                    if icon_button(ui, Icon::StepBack, "Previous frame (Left)").clicked() {
+                    if icon_button(ui, Icon::StepBack, &keys.tip("Previous frame", A::PrevFrame)).clicked() {
                         actions.playback.push(PlayAction::Step(mid, -1));
                     }
-                    if icon_button(ui, Icon::StepFwd, "Next frame (Right)").clicked() {
+                    if icon_button(ui, Icon::StepFwd, &keys.tip("Next frame", A::NextFrame)).clicked() {
                         actions.playback.push(PlayAction::Step(mid, 1));
                     }
                     // Fixed-width labels (sized for the longest value this clip can show),
