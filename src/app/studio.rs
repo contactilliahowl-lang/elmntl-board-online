@@ -741,7 +741,7 @@ impl App {
                     }
                 }
                 "export" => {
-                    if let Some((_, mid)) = self.selected_video() {
+                    if let Some((_, mid)) = self.selected_video().or_else(|| self.selected_gif()) {
                         self.export_clip(mid, false);
                     }
                 }

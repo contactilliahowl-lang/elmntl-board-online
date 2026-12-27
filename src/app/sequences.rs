@@ -94,11 +94,18 @@ impl App {
     }
 
     /// "Export": the clip as an mp4, shown in Explorer. One made from frames goes beside them, any
-    /// other video into Downloads. `ask` (Ctrl): where to, and its name.
+    /// other video (and a GIF, made into an mp4) into Downloads. `ask` (Ctrl): where to, and its name.
     pub(super) fn export_clip(&mut self, mid: MediaId, ask: bool) {
         let Some(m) = self.media.get(mid) else { return };
-        let Some(clip) = m.video.as_ref().and_then(|v| v.play_path.clone()) else {
-            return self.set_status("This clip is still loading");
+        let clip: Box<dyn FnOnce() -> Result<PathBuf, String> + Send> = match m.video.as_ref() {
+            Some(v) => match v.play_path.clone() {
+                Some(p) => Box::new(move || Ok(p)),
+                None => return self.set_status("This clip is still loading"),
+            },
+            None => match gif_file(m) {
+                Some(get) => get,
+                None => return self.set_status("This GIF is still loading"),
+            },
         };
         if self.exporting.is_some() {
             return self.set_status("Another clip is still being exported"); // (one at a time)
@@ -125,6 +132,10 @@ impl App {
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.exporting = Some((mid, rx));
         let _ = std::thread::Builder::new().name("export".into()).spawn(move || {
+            let clip = match clip() {
+                Ok(c) => c,
+                Err(e) => return drop(tx.send(Err(e))),
+            };
             let _ = tx.send(match (picked, link) {
                 (Some(file), _) => export::save_as(&clip, &file),
                 (None, Some(l)) => sequence::export(&clip, &l.seq, l.fps),
@@ -132,6 +143,17 @@ impl App {
             });
         });
         self.window.request_redraw();
+    }
+
+    /// One GIF on its own is selected (it gets "Export" like a clip).
+    pub fn selected_gif(&self) -> Option<(ItemId, MediaId)> {
+        if self.selection.len() != 1 {
+            return None;
+        }
+        let id = *self.selection.iter().next()?;
+        let it = self.board.items().iter().find(|i| i.id == id)?;
+        let m = self.media.get(it.media)?;
+        (m.video.is_none() && m.ext == "gif" && m.texture.is_some()).then_some((id, it.media))
     }
 
     /// This clip is being exported.
@@ -297,5 +319,34 @@ impl App {
             }
             app.window.request_redraw();
         });
+    }
+}
+
+/// Where to get a GIF's file for "Export" (run on the export thread: it may copy it out of the
+/// board file first). None: not saved anywhere yet.
+fn gif_file(m: &crate::media::Media) -> Option<Box<dyn FnOnce() -> Result<PathBuf, String> + Send>> {
+    let hex = |h: &[u8; 32]| h.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    match &m.origin {
+        Origin::File(p) => {
+            let p = p.clone();
+            Some(Box::new(move || Ok(p)))
+        }
+        Origin::Elmb { path, offset, len } => {
+            let (path, offset, len, hash_hex) = (path.clone(), *offset, *len, hex(m.hash.as_ref()?));
+            Some(Box::new(move || video::extract_range(&path, offset, len, &hash_hex, "gif", "media")))
+        }
+        Origin::Memory(bytes) => {
+            let bytes = bytes.clone();
+            Some(Box::new(move || {
+                let dir = ffmpeg::cache_dir().join("media");
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let file = dir.join(format!("{}.gif", hex(blake3::hash(&bytes).as_bytes())));
+                if !file.is_file() {
+                    std::fs::write(&file, &bytes[..]).map_err(|e| e.to_string())?;
+                }
+                Ok(file)
+            }))
+        }
+        Origin::Pending => None,
     }
 }

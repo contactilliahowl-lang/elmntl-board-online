@@ -240,6 +240,7 @@ pub fn build(app: &mut App, ui: &mut egui::Ui, visible: &[Item]) -> UiActions {
     draw_notification(app, &ctx, &mut actions);
     if app.crop.is_none() {
         draw_playback_bar(app, &ctx, ppp, &mut actions);
+        draw_gif_export(app, &ctx, ppp, &mut actions);
     }
     draw_crop(app, &ctx, &mut actions);
     draw_cursors(app, &ctx);
@@ -1118,6 +1119,48 @@ fn draw_playback_bar(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiA
                 actions.open_crop = Some((item_id, mid));
             }
         });
+    });
+}
+
+/// "Export" on a selected GIF, where a clip has it: an mp4 of it (much smaller than the GIF, and it
+/// plays everywhere). Same fading as the clip's buttons.
+fn draw_gif_export(app: &App, ctx: &egui::Context, ppp: f64, actions: &mut UiActions) {
+    if !matches!(app.tool.drag, Drag::None) {
+        return;
+    }
+    let Some((item_id, mid)) = app.selected_gif() else { return };
+    let Some(it) = app.board.items().iter().find(|i| i.id == item_id) else { return };
+    let export_w = galley(ctx, "Export", theme::rubik(16.0), theme::WHITE).size().x + 30.0;
+    let (inside, show_from) = clip_ui(Vec2::new(it.size.x as f32, it.size.y as f32), export_w);
+    let on_screen = it.size * app.camera.zoom / ppp;
+    let on_screen = Vec2::new(on_screen.x as f32, on_screen.y as f32);
+    let fits = on_screen.max_elem() >= show_from && !zoomed_into(on_screen, ctx.content_rect().size());
+    let shown = ctx.animate_bool_with_time(egui::Id::unique(("clip-controls", item_id)), fits, CLIP_UI_FADE_SECS);
+    if shown <= 0.0 {
+        return;
+    }
+    let tl = pt(app.camera.world_to_screen(it.pos), ppp);
+    let br = pt(app.camera.world_to_screen(it.max()), ppp);
+    let screen = ctx.content_rect();
+    if !screen.intersects(Rect::from_min_max(tl, br)) {
+        return;
+    }
+    let tex = backdrop(app, false);
+    let pos = if inside {
+        Pos2::new(br.x - export_w - 10.0, tl.y + 10.0)
+    } else {
+        Pos2::new(br.x - export_w, tl.y - theme::BTN_H - 8.0)
+    };
+    let x = pos.x.min(screen.right() - export_w - 8.0).max(screen.left() + 8.0);
+    let pos = Pos2::new(x, pos.y.min(screen.bottom() - hud::DOCK_H - theme::BTN_H - 8.0).max(crate::topbar::BOTTOM + 8.0));
+    egui::Area::new(egui::Id::unique("gif-export")).fixed_pos(pos).constrain(false).order(egui::Order::Foreground).show(ctx, |ui| {
+        ui.multiply_opacity(shown);
+        let tip = format!("Save it as an mp4 in your Downloads folder and show it there\n{}+click: choose where", cmd_label());
+        let exporting = app.is_exporting(mid);
+        let label = if exporting { "Wait..." } else { "Export" };
+        if glass_button(ui, &tex, label, export_w).on_hover_text(tip).clicked() && !exporting {
+            actions.export = Some(mid);
+        }
     });
 }
 
