@@ -22,6 +22,10 @@ Files go to Downloads\ELMNTL Grabs.
 Behance, Instagram, X, Pinterest: pictures and videos get buttons:
 download, half size, copy (pictures only: paste it anywhere),
 and the arrow = send to ELMNTL Board.
+
+Any other site (experimental): click the ELMNTL Grab icon > "Pick from this page"
+(or press Alt+Shift+P). Pictures and videos get an outline as you hover;
+click one to send it to ELMNTL Board. Esc leaves.
 (The arrow needs ELMNTL Board Online 0.6 or newer.)
 
 Updating from an older version: replace the files in the folder you chose

@@ -71,7 +71,9 @@
     const candidates = out.slice(0, MAX_CANDIDATES);
     if (!candidates.length) return { kind: "none", rect, label: "This picture only lives in the page: can't be sent" };
     const w = img.naturalWidth, h = img.naturalHeight;
-    return { kind: "image", candidates, rect, label: w && h ? `Picture · ${w}×${h}` : "Picture" };
+    const most = sized[0] && sized[0].w > w && sized[0].w < 1000 * 1000 ? sized[0].w : 0; // a bigger "800w" exists
+    const size = w && h ? ` · ${w}×${h}` + (most && most % 1000 ? ` (up to ${most} wide)` : "") : "";
+    return { kind: "image", candidates, rect, label: `Picture${size}` };
   }
 
   function videoOf(v, rect) {
