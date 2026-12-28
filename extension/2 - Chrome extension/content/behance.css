@@ -53,19 +53,24 @@
 }
 .elmntl-dl .elmntl-board { padding: 0 11px 0 7px; color: #8a8f99; }
 .elmntl-dl .elmntl-board svg { display: block; width: 15px; height: 15px; }
+.elmntl-dl .elmntl-copy { padding: 0 6px 0 7px; color: #8a8f99; }
+.elmntl-dl .elmntl-copy svg { display: block; width: 15px; height: 15px; }
 .elmntl-dl button:hover { background: rgba(255, 255, 255, .08); color: #a7a0ed; }
 .elmntl-dl .elmntl-main svg { display: block; }
 .elmntl-pct { font: 600 11.5px/1 "ELMNTL Rubik", "Rubik", system-ui, sans-serif; color: #a7a0ed; }
 
 .elmntl-dl[data-state="running"] .elmntl-half,
 .elmntl-dl[data-state="running"] .elmntl-board,
+.elmntl-dl[data-state="running"] .elmntl-copy,
 .elmntl-dl[data-state="running"] .elmntl-main { pointer-events: none; }
 .elmntl-dl[data-state="done"] { background: rgba(167, 160, 237, .95); }
 .elmntl-dl[data-state="done"] .elmntl-main { color: #0a0c10; }
 .elmntl-dl[data-state="done"] .elmntl-half,
-.elmntl-dl[data-state="done"] .elmntl-board { color: rgba(10, 12, 16, .6); }
+.elmntl-dl[data-state="done"] .elmntl-board,
+.elmntl-dl[data-state="done"] .elmntl-copy { color: rgba(10, 12, 16, .6); }
 .elmntl-dl[data-state="error"] { background: rgba(120, 24, 24, .9); }
 .elmntl-dl[data-state="error"] .elmntl-pct { color: #ff5c5c; }
+.elmntl-dl[data-state="error"] .elmntl-label { color: #ffb3b3; }
 
 /* project-wide button */
 .elmntl-dl.elmntl-all {

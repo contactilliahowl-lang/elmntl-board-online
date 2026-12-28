@@ -19,8 +19,9 @@ If it's moved or deleted later, the extension stops working.
 Use it: open a post and press Alt+Shift+D, or right-click > ELMNTL Grab.
 Files go to Downloads\ELMNTL Grabs.
 
-Behance: every picture and video in a project gets three buttons:
-download, half size, and the arrow = send to ELMNTL Board.
+Behance, Instagram, X, Pinterest: pictures and videos get buttons:
+download, half size, copy (pictures only: paste it anywhere),
+and the arrow = send to ELMNTL Board.
 (The arrow needs ELMNTL Board Online 0.6 or newer.)
 
 Updating from an older version: replace the files in the folder you chose

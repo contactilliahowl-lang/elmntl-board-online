@@ -1,5 +1,5 @@
 /* ELMNTL Grab - Behance: adds a download button to every media block
-   (images, GIFs, Behance videos, Vimeo / YouTube embeds) inside a project.
+   (images, GIFs, Behance videos, Vimeo / YouTube embeds) inside a project; pictures also get Copy.
    Cover art is never touched: only project modules get buttons. */
 
 (() => {
@@ -106,6 +106,7 @@
   const PATHS = {
     down: ["M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19.5h14", "2.2"],
     board: ["M7 17L17 7M8.5 7H17v8.5", "2.2"],
+    copy: ["M9.5 9h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1zM15.5 5.5V5a1 1 0 0 0-1-1h-9a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h.5", "2"],
     check: ["M5 12.5l4.5 4.5L19 7.5", "2.4"]
   };
   function icon(name) {
@@ -145,6 +146,43 @@
     setMain(btn, { pct: "!" });
   }
 
+  /* Copy: the picture goes on the clipboard as PNG. The extension fetches it (the page may not
+     read other sites' pictures); the clipboard is written right in the click, with the picture
+     still on its way, because browsers only allow it straight after a click. */
+  function b64Blob(b64) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: "image/png" });
+  }
+  function copyImage(candidates, btn) {
+    btn.dataset.state = "running";
+    setMain(btn, { pct: "…" });
+    const png = browser.runtime.sendMessage({ cmd: "copyImage", candidates }).then(r => {
+      if (!r || !r.ok) throw new Error((r && r.error) || "Couldn't copy");
+      return b64Blob(r.data);
+    });
+    const back = (ms) => setTimeout(() => {
+      if (btn.dataset.state === "running") return;
+      delete btn.dataset.state; btn.title = ""; setMain(btn, { ic: "down" });
+    }, ms);
+    let written;
+    try { written = navigator.clipboard.write([new ClipboardItem({ "image/png": png })]); }
+    catch (e) { written = Promise.reject(e); }
+    written.then(() => {
+      btn.dataset.state = "done";
+      btn.title = "Copied: paste it anywhere";
+      setMain(btn, { ic: "check", label: "Copied" });
+      back(2500);
+    }, async (e) => {
+      // the picture's own reason first; else the clipboard was refused
+      const why = await png.then(() => null, (x) => x.message);
+      fail(btn, why ? `${why}. Use download or send instead.` : "The page didn't allow the clipboard. Click the page once and try again.");
+      setMain(btn, { pct: "!", label: "Can't copy" });
+      back(6000);
+    });
+  }
+
   /* All clicks on our buttons are caught on window in the capture phase - before Behance's
      preview modal (or anything else on the page) can swallow, cancel or re-route them. */
   const HANDLERS = new WeakMap();
@@ -164,7 +202,7 @@
     if (fn && box.dataset.state !== "running") fn(b.dataset.quality, box);
   }, true);
 
-  function makeButton(onClick, label) {
+  function makeButton(onClick, label, canCopy) {
     const box = document.createElement("div");
     box.className = "elmntl-dl";
     const main = document.createElement("button");
@@ -174,7 +212,14 @@
     const board = document.createElement("button");
     board.type = "button"; board.className = "elmntl-board"; board.dataset.quality = "board"; board.title = "Send to ELMNTL Board";
     board.appendChild(icon("board"));
-    box.append(main, half, board);
+    box.append(main, half);
+    if (canCopy) {
+      const copy = document.createElement("button");
+      copy.type = "button"; copy.className = "elmntl-copy"; copy.dataset.quality = "copy"; copy.title = "Copy the picture";
+      copy.appendChild(icon("copy"));
+      box.append(copy);
+    }
+    box.append(board);
     setMain(box, { ic: "down", label });
     HANDLERS.set(box, onClick);
     return box;
@@ -191,8 +236,9 @@
       host.classList.add("elmntl-hover");
       const btn = makeButton((q, b) => {
         const fresh = collectMedia().find(x => x.el === m.el) || m;
-        send([payload(fresh)], q, b);
-      });
+        if (q === "copy") copyImage(fresh.candidates, b);
+        else send([payload(fresh)], q, b);
+      }, undefined, m.kind === "image");
       if (m.kind === "video") btn.classList.add("elmntl-left");
       host.appendChild(btn);
     }

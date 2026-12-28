@@ -246,6 +246,62 @@ async function startMedia(page, title, media, quality, tabId) {
   return { ok: true, id: job.id };
 }
 
+/* ---------------- copy a picture ----------------
+   The page's buttons ask for a picture as PNG (the only picture type the clipboard takes).
+   Fetched here, not in the page: the extension may read any site (host_permissions), the page
+   may not read other sites' pictures. Biggest version first; the first one that loads wins. */
+
+const COPY_MAX_BYTES = 40 * 1024 * 1024;   // one downloaded picture
+const COPY_MAX_PIXELS = 50e6;              // bigger ones are scaled down to this
+const COPY_MAX_PNG = 48 * 1024 * 1024;     // what goes back to the page (messages stop at 64 MB)
+
+async function readCapped(resp, max) {
+  const len = Number(resp.headers.get("content-length") || 0);
+  if (len > max) throw new Error("Picture too big");
+  const reader = resp.body.getReader();
+  const parts = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) { try { reader.cancel(); } catch (e) {} throw new Error("Picture too big"); }
+    parts.push(value);
+  }
+  return new Blob(parts);
+}
+
+function toBase64(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+async function copyImage(candidates) {
+  const list = (Array.isArray(candidates) ? candidates : [])
+    .filter(u => typeof u === "string" && u.length < 4096 && /^https?:\/\//i.test(u)).slice(0, 24);
+  if (!list.length) return { ok: false, error: "No picture found" };
+  let why = "The site doesn't let the picture be read";
+  for (const url of list) {
+    try {
+      const resp = await fetch(url, { credentials: "include", cache: "force-cache" });
+      if (!resp.ok) { why = "The site doesn't let the picture be read"; continue; }
+      const bmp = await createImageBitmap(await readCapped(resp, COPY_MAX_BYTES));
+      const scale = Math.min(1, Math.sqrt(COPY_MAX_PIXELS / (bmp.width * bmp.height)));
+      const w = Math.max(1, Math.round(bmp.width * scale)), h = Math.max(1, Math.round(bmp.height * scale));
+      const canvas = new OffscreenCanvas(w, h);
+      canvas.getContext("2d").drawImage(bmp, 0, 0, w, h);
+      bmp.close();
+      const png = await canvas.convertToBlob({ type: "image/png" });
+      if (png.size > COPY_MAX_PNG) { why = "Picture too big to copy"; continue; }
+      return { ok: true, data: toBase64(new Uint8Array(await png.arrayBuffer())), width: w, height: h };
+    } catch (e) {
+      why = /too big/.test(e.message) ? "Picture too big to copy" : "The site doesn't let the picture be read";
+    }
+  }
+  return { ok: false, error: why };
+}
+
 function updateBadge() {
   const n = jobs.filter(j => j.state === "running").length;
   browser.action.setBadgeText({ text: n ? String(n) : "" });
@@ -284,10 +340,12 @@ async function handleMessage(msg, sender) {
   // Content scripts (tabs) may only submit picked page media or read quality preference;
   // privileged native-host commands (openFolder, reveal, pickFolder, update, etc.) are popup-only.
   const fromContentScript = Boolean(sender && sender.tab);
-  if (fromContentScript && msg.cmd !== "media" && msg.cmd !== "post" && msg.cmd !== "getQuality") {
+  if (fromContentScript && !["media", "post", "copyImage", "getQuality"].includes(msg.cmd)) {
     return { ok: false, error: "Unauthorized sender" };
   }
   switch (msg.cmd) {
+    case "copyImage":
+      return copyImage(msg.candidates);
     case "media":
       return startMedia(msg.page, msg.title, msg.media, msg.quality, sender.tab ? sender.tab.id : null);
     case "post": {

@@ -1,5 +1,5 @@
-/* ELMNTL Grab - Instagram, X and Pinterest: the same three buttons as on Behance (download,
-   half quality, send to ELMNTL Board) over the media of a post while the mouse is on it.
+/* ELMNTL Grab - Instagram, X and Pinterest: the same buttons as on Behance (download, half
+   quality, copy for pictures, send to ELMNTL Board) over the media of a post while the mouse is on it.
    They float above the page (fixed, in <body>) instead of going into the site's own layout,
    which these apps rebuild all the time; a button downloads the whole post by its link. */
 
@@ -64,12 +64,41 @@
 
   const postOf = { instagram: instagramPost, x: xPost, pinterest: pinterestPost }[site];
 
+  /* ---------- the biggest version of a picture, for Copy ---------- */
+
+  function imageCandidates(img) {
+    const sized = [];
+    const addSet = (set) => (set || "").split(",").forEach(part => {
+      const [u, d] = part.trim().split(/\s+/);
+      if (u) sized.push({ u, w: parseFloat(d) || 0 });
+    });
+    addSet(img.srcset);
+    const pic = img.closest("picture");
+    if (pic) pic.querySelectorAll("source").forEach(src => addSet(src.srcset));
+    sized.sort((a, b) => b.w - a.w);
+    const out = [];
+    const add = (u) => { const a = u && abs(u); if (a && /^https?:$/.test(a.protocol) && !out.includes(a.href)) out.push(a.href); };
+    const first = sized[0] ? sized[0].u : (img.currentSrc || img.src);
+    const a = abs(first);
+    if (a && /(^|\.)twimg\.com$/.test(a.hostname) && a.pathname.startsWith("/media/")) {
+      // X: name=small/medium/large -> the original upload
+      ["orig", "4096x4096", "large"].forEach(n => { const b = new URL(a); b.searchParams.set("name", n); add(b.href); });
+    } else if (a && /(^|\.)pinimg\.com$/.test(a.hostname)) {
+      // Pinterest: /236x/... -> /originals/... (not always there), then /736x/
+      ["originals", "736x"].forEach(n => add(a.href.replace(/\/(\d+x\d*|originals)\//, `/${n}/`)));
+    }
+    sized.forEach(x => add(x.u));
+    add(img.currentSrc); add(img.src);
+    return out;
+  }
+
   /* ---------- the buttons ---------- */
 
   const SVG_NS = "http://www.w3.org/2000/svg";
   const PATHS = {
     down: ["M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19.5h14", "2.2"],
     board: ["M7 17L17 7M8.5 7H17v8.5", "2.2"],
+    copy: ["M9.5 9h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1zM15.5 5.5V5a1 1 0 0 0-1-1h-9a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h.5", "2"],
     check: ["M5 12.5l4.5 4.5L19 7.5", "2.4"]
   };
   function icon(name) {
@@ -105,7 +134,14 @@
     const board = document.createElement("button");
     board.type = "button"; board.className = "elmntl-board"; board.dataset.quality = "board"; board.title = "Send to ELMNTL Board";
     board.appendChild(icon("board"));
-    box.append(main, half, board);
+    box.append(main, half);
+    if (el instanceof HTMLImageElement) {
+      const copy = document.createElement("button");
+      copy.type = "button"; copy.className = "elmntl-copy"; copy.dataset.quality = "copy"; copy.title = "Copy the picture";
+      copy.appendChild(icon("copy"));
+      box.append(copy);
+    }
+    box.append(board);
     setMain(box, { ic: "down" });
     document.body.appendChild(box);
     boxes.set(el, box);
@@ -181,6 +217,7 @@
     const box = b.closest(".elmntl-float");
     if (box.dataset.state === "running") return;
     const el = [...boxes].find(([, x]) => x === box)?.[0];
+    if (el && b.dataset.quality === "copy") { copyImage(imageCandidates(el), box); return; }
     const url = el && postOf(el);
     if (url) send(url, b.dataset.quality, box);
   }, true);
@@ -203,9 +240,41 @@
     later(box);
   }
 
+  /* Copy: the picture goes on the clipboard as PNG. The extension fetches it (the page may not
+     read other sites' pictures); the clipboard is written right in the click, with the picture
+     still on its way, because browsers only allow it straight after a click. */
+  function b64Blob(b64) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: "image/png" });
+  }
+  function copyImage(candidates, box) {
+    box.dataset.state = "running";
+    setMain(box, { pct: "…" });
+    const png = browser.runtime.sendMessage({ cmd: "copyImage", candidates }).then(r => {
+      if (!r || !r.ok) throw new Error((r && r.error) || "Couldn't copy");
+      return b64Blob(r.data);
+    });
+    let written;
+    try { written = navigator.clipboard.write([new ClipboardItem({ "image/png": png })]); }
+    catch (e) { written = Promise.reject(e); }
+    written.then(() => {
+      box.dataset.state = "done";
+      box.title = "Copied: paste it anywhere";
+      setMain(box, { ic: "check", label: "Copied" });
+      later(box, 2500);
+    }, async () => {
+      // the picture's own reason first; else the clipboard was refused
+      const why = await png.then(() => null, (x) => x.message);
+      fail(box, why ? `${why}. Use download or send instead.` : "The page didn't allow the clipboard. Click the page once and try again.");
+      setMain(box, { pct: "!", label: "Can't copy" });
+    }).finally(refresh);
+  }
+
   // a finished one shows its tick a while, then goes like the others
-  function later(box) {
-    setTimeout(() => { if (box.dataset.state !== "running") { delete box.dataset.state; box.title = ""; setMain(box, { ic: "down" }); refresh(); } }, 6000);
+  function later(box, ms = 6000) {
+    setTimeout(() => { if (box.dataset.state !== "running") { delete box.dataset.state; box.title = ""; setMain(box, { ic: "down" }); refresh(); } }, ms);
   }
 
   browser.runtime.onMessage.addListener((msg) => {
