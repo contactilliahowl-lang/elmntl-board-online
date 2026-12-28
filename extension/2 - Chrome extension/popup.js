@@ -126,6 +126,13 @@ async function currentTabUrl() {
   } catch (e) { return null; }
 }
 
+async function pickMode() {
+  $("msg").textContent = "";
+  const r = await send({ cmd: "pickMode" });
+  if (r && r.ok) window.close();
+  else $("msg").textContent = (r && r.error) || "Couldn't start pick mode";
+}
+
 /* ---------------- init ---------------- */
 
 async function init() {
@@ -156,6 +163,7 @@ document.querySelectorAll(".seg button").forEach(b => b.addEventListener("click"
 $("url").addEventListener("input", updateDetected);
 $("url").addEventListener("keydown", (e) => { if (e.key === "Enter" && !$("goBtn").disabled) go(); });
 $("goBtn").addEventListener("click", go);
+$("pickBtn").addEventListener("click", pickMode);
 $("clearBtn").addEventListener("click", () => send({ cmd: "clear" }));
 $("openFolder").addEventListener("click", () => send({ cmd: "openFolder" }));
 $("changeFolder").addEventListener("click", () => send({ cmd: "pickFolder" })); // popup may close when the dialog opens - that's fine

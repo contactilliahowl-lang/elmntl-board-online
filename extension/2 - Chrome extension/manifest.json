@@ -32,7 +32,8 @@
     "contextMenus",
     "notifications",
     "clipboardRead",
-    "cookies"
+    "cookies",
+    "scripting"
   ],
   "commands": {
     "_execute_action": {
@@ -41,6 +42,13 @@
         "mac": "Alt+Shift+D"
       },
       "description": "Open ELMNTL Grab"
+    },
+    "pick-mode": {
+      "suggested_key": {
+        "default": "Alt+Shift+P",
+        "mac": "Alt+Shift+P"
+      },
+      "description": "Pick from this page (send any picture or video to the board)"
     }
   },
   "content_scripts": [

@@ -302,6 +302,44 @@ async function copyImage(candidates) {
   return { ok: false, error: why };
 }
 
+/* ---------------- pick mode (experimental) ----------------
+   content/picker.js is put into the page on request (popup button or Alt+Shift+P): any picture
+   or video there can be clicked and sent to the board. Its clicks come back here as "pick". */
+
+const EMBED_PLAYERS = /^https:\/\/([\w-]+\.)*(player\.vimeo\.com|vimeo\.com|youtube\.com|youtube-nocookie\.com|youtu\.be|dailymotion\.com|wistia\.(com|net)|streamable\.com|loom\.com)\//i;
+const isHttp = (u) => typeof u === "string" && u.length < 4096 && /^https?:\/\//i.test(u);
+
+async function startPickMode(tab) {
+  if (!tab || !/^https?:\/\//i.test(tab.url || "")) return { ok: false, error: "Pick mode works on web pages only" };
+  try {
+    await browser.scripting.executeScript({ target: { tabId: tab.id }, files: ["content/picker.js"] });
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: "This page doesn't let extensions in" };
+  }
+}
+
+async function startPick(msg, tab) {
+  const page = tab && tab.url;
+  if (!isHttp(page)) return { ok: false, error: "Not a web page" };
+  const title = (String(msg.title || "").trim().slice(0, 90)) || platformOf(page);
+  if (msg.kind === "image") {
+    const candidates = (Array.isArray(msg.candidates) ? msg.candidates : []).filter(isHttp).slice(0, 24);
+    if (!candidates.length) return { ok: false, error: "No picture link found" };
+    return startMedia(page, title, [{ kind: "image", index: 1, candidates, referer: page }], "board", tab.id);
+  }
+  if (msg.kind === "video") {
+    if (!isHttp(msg.url)) return { ok: false, error: "No video link found" };
+    return startMedia(page, title, [{ kind: "video", index: 1, url: msg.url, referer: page }], "board", tab.id);
+  }
+  if (msg.kind === "link") {
+    // streamed videos: the page itself, or a known video player embedded in it
+    if (msg.url !== page && !EMBED_PLAYERS.test(String(msg.url))) return { ok: false, error: "Not a video link" };
+    return startDownload(msg.url, "board", tab.id);
+  }
+  return { ok: false, error: "Nothing to send" };
+}
+
 function updateBadge() {
   const n = jobs.filter(j => j.state === "running").length;
   browser.action.setBadgeText({ text: n ? String(n) : "" });
@@ -340,12 +378,18 @@ async function handleMessage(msg, sender) {
   // Content scripts (tabs) may only submit picked page media or read quality preference;
   // privileged native-host commands (openFolder, reveal, pickFolder, update, etc.) are popup-only.
   const fromContentScript = Boolean(sender && sender.tab);
-  if (fromContentScript && !["media", "post", "copyImage", "getQuality"].includes(msg.cmd)) {
+  if (fromContentScript && !["media", "post", "copyImage", "pick", "getQuality"].includes(msg.cmd)) {
     return { ok: false, error: "Unauthorized sender" };
   }
   switch (msg.cmd) {
     case "copyImage":
       return copyImage(msg.candidates);
+    case "pick":
+      return startPick(msg, sender.tab);
+    case "pickMode": {
+      const [tab] = await browser.tabs.query({ active: true, lastFocusedWindow: true });
+      return startPickMode(tab);
+    }
     case "media":
       return startMedia(msg.page, msg.title, msg.media, msg.quality, sender.tab ? sender.tab.id : null);
     case "post": {
@@ -442,4 +486,5 @@ browser.contextMenus.onClicked.addListener(async (info) => {
 
 const ready = loadJobs().then(() => { updateBadge(); });
 browser.runtime.onInstalled.addListener(setupMenus);
+browser.commands.onCommand.addListener((command, tab) => { if (command === "pick-mode") startPickMode(tab); });
 browser.runtime.onStartup.addListener(setupMenus);
