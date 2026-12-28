@@ -2951,8 +2951,7 @@ impl App {
         }
         let Some(m) = self.media.get(it.media) else { return };
         if m.kind != MediaKind::Image {
-            self.set_status("Only images can be copied (clips can't go on the clipboard)");
-            return;
+            return self.copy_video_frame(it.media, it.crop);
         }
         let name = m.name.clone();
         let status = format!("Copying {name}…");
@@ -2983,6 +2982,45 @@ impl App {
         });
         self.copy_rx = Some(rx);
         self.set_status(status);
+    }
+
+    /// Ctrl+C on a clip: the frame shown right now, in the clip's own size (cropped like it is
+    /// on the board), as a picture on the clipboard. (Test copies: `copied frame.png` in their
+    /// Downloads instead, so the clipboard stays alone.)
+    fn copy_video_frame(&mut self, mid: MediaId, crop: Option<[f64; 4]>) {
+        let Some(m) = self.media.get(mid) else { return };
+        let Some(v) = m.video.as_ref() else { return };
+        let (Some(path), Some(info)) = (v.play_path.clone(), v.info) else {
+            return self.set_status("This clip is still loading");
+        };
+        let at = v.media_time(Instant::now());
+        let name = m.name.clone();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let _ = std::thread::Builder::new().name("copy".into()).spawn(move || {
+            let r = (|| -> Result<(u32, u32), String> {
+                let ff = ffmpeg::wait_ready()?;
+                let (w, h) = (info.width.max(1), info.height.max(1));
+                let rgba = ffmpeg::extract_frame_exact(&ff, &path, at, w, h).or_else(|_| ffmpeg::extract_frame(&ff, &path, at, w, h))?;
+                let mut img = image::RgbaImage::from_raw(w, h, rgba).ok_or("bad frame")?;
+                if let Some([u0, v0, u1, v1]) = crop {
+                    let (fw, fh) = (w as f64, h as f64);
+                    let (x, y) = ((u0 * fw).round() as u32, (v0 * fh).round() as u32);
+                    let (x1, y1) = ((u1 * fw).round() as u32, (v1 * fh).round() as u32);
+                    img = image::imageops::crop_imm(&img, x, y, x1.saturating_sub(x).max(1), y1.saturating_sub(y).max(1)).to_image();
+                }
+                let (w, h) = img.dimensions();
+                if ffmpeg::test_copy() {
+                    img.save(ffmpeg::downloads_dir().join("copied frame.png")).map_err(|e| e.to_string())?;
+                } else {
+                    let data = arboard::ImageData { width: w as usize, height: h as usize, bytes: img.into_raw().into() };
+                    arboard::Clipboard::new().and_then(|mut cb| cb.set_image(data)).map_err(|e| e.to_string())?;
+                }
+                Ok((w, h))
+            })();
+            let _ = tx.send(r.map(|(w, h)| format!("Copied the frame of {name} ({w}×{h})")).map_err(|e| format!("Couldn't copy the frame: {e}")));
+        });
+        self.copy_rx = Some(rx);
+        self.set_status("Copying the frame…");
     }
 
     /// A photo or video of another board, for this one: its own copy, loaded from the same
