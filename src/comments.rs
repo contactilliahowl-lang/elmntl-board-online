@@ -254,12 +254,23 @@ const CARD_FILL: Color32 = Color32::from_rgba_premultiplied(0x1c, 0x1c, 0x21, 0x
 const DELETE_RED: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
 /// Zoomed out so far that what a comment is on is smaller than this (points): the card fades
 /// away and a dot in the writer's colour stays on its corner (click: zoom to it).
-/// (Was 120: Illia, 21 Dec, "the comments start to appear really late".)
-const SHOW_PT: f64 = 48.0;
+/// (Was 120: Illia, 21 Dec, "the comments start to appear really late". Then 48, and 64 since 29 Dec:
+/// "a lot of them overlap and they take a lot of space".)
+const SHOW_PT: f64 = 64.0;
+/// Cards get smaller as you zoom out: full size while what they're on is this big on screen
+/// (points), down to `MIN_SCALE` just before they turn into the dot.
+const FULL_PT: f64 = 360.0;
+const MIN_SCALE: f32 = 0.6;
 const DOT_PT: f32 = 12.0;
 const SHOW_FREE_PT: f64 = 24.0;
 const FADE_SECS: f32 = 0.25;
 const TEXT_PT: f32 = 14.0;
+
+/// How big a card is (1 = full) when what it's on is `on_pt` points on screen.
+fn card_scale(on_pt: f64) -> f32 {
+    let k = ((on_pt - SHOW_PT) / (FULL_PT - SHOW_PT)).clamp(0.0, 1.0) as f32;
+    MIN_SCALE + (1.0 - MIN_SCALE) * k
+}
 
 /// The text with its links (as in notes), wrapped to the card.
 fn text_job(text: &str, ppp: f32) -> egui::text::LayoutJob {
@@ -310,7 +321,6 @@ pub fn draw(app: &mut App, ctx: &egui::Context, ppp: f64) {
     let mut delete = false;
     for (id, c, min, max) in list {
         let area = Rect::from_two_pos(to_screen(app, min), to_screen(app, max));
-        let at = Pos2::new(area.right() + CARD_GAP, area.top());
         let mine = editing == Some(id);
         let area_id = egui::Id::unique(("comment", id));
         // Zoomed far out (what it's on is small): it fades away, and back in closer.
@@ -318,6 +328,9 @@ pub fn draw(app: &mut App, ctx: &egui::Context, ppp: f64) {
         let owner = c.owner.and_then(|o| app.board.get(o)).map(|o| o.size);
         let big = owner.unwrap_or(max - min).max_element() * app.camera.zoom / ppp >= if owner.is_some() { SHOW_PT } else { SHOW_FREE_PT };
         let t = ctx.animate_bool_with_time(area_id.with("shown"), mine || big, FADE_SECS);
+        // (The one being written stays full size.)
+        let on_pt = owner.unwrap_or(max - min).max_element() * app.camera.zoom / ppp;
+        let scale = if mine { 1.0 } else { card_scale(on_pt) };
         if t < 1.0 && id.is_some() {
             let r = DOT_PT * 0.5;
             let dot = Rect::from_center_size(Pos2::new(area.right() - r * 0.4, area.top() + r * 0.4), Vec2::splat(DOT_PT));
@@ -351,14 +364,19 @@ pub fn draw(app: &mut App, ctx: &egui::Context, ppp: f64) {
         if t <= 0.0 {
             continue;
         }
+        let at = Pos2::new(area.right() + CARD_GAP * scale, area.top());
         // (Off screen: a card reaches CARD_W to the right, and some way down.)
-        if !mine && !screen.intersects(Rect::from_min_max(area.min, Pos2::new(at.x + CARD_W, area.max.y.max(at.y + 200.0)))) {
+        if !mine && !screen.intersects(Rect::from_min_max(area.min, Pos2::new(at.x + CARD_W * scale, area.max.y.max(at.y + 200.0 * scale)))) {
             continue;
         }
         dashed_box(&painter, area, t);
         // (A card takes its clicks: they don't reach the board. Double-click: edit.)
         let sense = if mine || t < 1.0 { egui::Sense::hover() } else { egui::Sense::click() };
         let mut text_at: Option<(Pos2, Arc<egui::Galley>)> = None;
+        // Smaller: the card's layer is scaled around its corner (clicks follow it).
+        let layer = egui::LayerId::new(egui::Order::Background, area_id);
+        let zoomed = egui::emath::TSTransform::new(at.to_vec2() * (1.0 - scale), scale);
+        ctx.set_transform_layer(layer, zoomed);
         let shown = egui::Area::new(area_id).fixed_pos(at).constrain(false).order(egui::Order::Background).sense(sense).show(ctx, |ui| {
             ui.multiply_opacity(t);
             egui::Frame::new().fill(CARD_FILL).corner_radius(10.0).inner_margin(egui::Margin::symmetric(12, 9)).show(ui, |ui| {
@@ -405,7 +423,7 @@ pub fn draw(app: &mut App, ctx: &egui::Context, ppp: f64) {
                 }
             })
         });
-        let card = shown.response.rect;
+        let card = zoomed.mul_rect(shown.response.rect);
         app.comment_cards.push((card, mine));
         if !mine {
             if shown.response.double_clicked() {
@@ -413,7 +431,7 @@ pub fn draw(app: &mut App, ctx: &egui::Context, ppp: f64) {
             }
             // Ctrl+click on a link opens it (as on notes).
             if cmd
-                && let (Some(p), Some((pos, galley))) = (hover.filter(|p| card.contains(*p)), &text_at)
+                && let (Some(p), Some((pos, galley))) = (hover.filter(|p| card.contains(*p)).map(|p| zoomed.inverse() * p), &text_at)
                 && galley.rect.translate(pos.to_vec2()).contains(p)
             {
                 let ch = galley.cursor_from_pos(p - *pos).index.0;
@@ -544,6 +562,15 @@ mod tests {
 
     fn item_at(x: f64) -> Item {
         item(0, x, 0.0, 100.0, 100.0)
+    }
+
+    #[test]
+    fn cards_shrink_when_zoomed_out() {
+        assert_eq!(card_scale(1000.0), 1.0);
+        assert_eq!(card_scale(FULL_PT), 1.0);
+        assert_eq!(card_scale(SHOW_PT), MIN_SCALE);
+        let mid = card_scale((SHOW_PT + FULL_PT) / 2.0);
+        assert!(mid > MIN_SCALE && mid < 1.0);
     }
 
     #[test]
